@@ -133,6 +133,16 @@ export function buildConversationDraftStorageKey(
   return `conv:${conversationId}`
 }
 
+/** Draft key for a personal assistant's input box: one draft per assistant,
+ *  by its uid where it has one — an id freed by a deleted assistant can be
+ *  handed to a new one, which must not open with the old one's text. */
+export function buildPersonalAgentDraftStorageKey(agent: {
+  id: number
+  uid: string | null
+}): string {
+  return agent.uid ? `pa:uid:${agent.uid}` : `pa:id:${agent.id}`
+}
+
 /** Draft key prefix for an unbound (new-conversation) tab. Split groups each own
  *  their own draft tab, so the composer text is keyed PER TAB — the old shared
  *  `"new"` key made two groups' drafts overwrite each other. Draft tab ids
@@ -358,4 +368,29 @@ export function clearMessageInputDraftV2(draftKey: string): void {
   } catch {
     /* ignore */
   }
+}
+
+/**
+ * Mounted composers holding content their saved draft may not show (yet):
+ * text still inside the save debounce, or image attachments, which are never
+ * saved. Keyed by draft key, then by composer, since two composers can share
+ * a key. Lets code that tidies drafts away tell a blank draft from one the
+ * user is writing in, which the saved draft alone cannot.
+ */
+const liveComposerContent = new Map<string, Set<string>>()
+
+export function setLiveComposerContent(
+  draftKey: string,
+  composerId: string,
+  hasContent: boolean
+): void {
+  const composers = liveComposerContent.get(draftKey) ?? new Set<string>()
+  if (hasContent) composers.add(composerId)
+  else composers.delete(composerId)
+  if (composers.size > 0) liveComposerContent.set(draftKey, composers)
+  else liveComposerContent.delete(draftKey)
+}
+
+export function hasLiveComposerContent(draftKey: string): boolean {
+  return liveComposerContent.has(draftKey)
 }

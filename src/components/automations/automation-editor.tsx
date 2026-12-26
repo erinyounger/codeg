@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react"
 import { getAgentLabel } from "@/lib/custom-agents"
-import { ArrowLeft, Folder, Globe, Wand2 } from "lucide-react"
+import { ArrowLeft, Globe, Wand2 } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { AgentSelector } from "@/components/chat/agent-selector"
@@ -10,19 +10,18 @@ import {
   RichComposer,
   type RichComposerHandle,
 } from "@/components/chat/composer/rich-composer"
-import {
-  useReferenceSearch,
-  type ReferenceGroupLabels,
-} from "@/components/chat/composer/use-reference-search"
+import { useReferenceSearch } from "@/components/chat/composer/use-reference-search"
+import { useComposerMentionLabels } from "@/components/chat/composer/use-composer-mention-labels"
 import { docToPromptBlocks } from "@/components/chat/composer/to-prompt-blocks"
-import { isComposerChromeClick } from "@/components/chat/composer/composer-commands"
-import type { MentionUiLabels } from "@/components/chat/composer/suggestion/types"
+import { useComposerChromeFocus } from "@/components/chat/composer/use-composer-chrome-focus"
+import { VoiceBar, VoiceButton } from "@/components/chat/composer/voice"
 import {
   AgentConfigSection,
   effectiveSelections,
   snapshotLabels,
+  useBooleanOptionLabels,
 } from "./agent-config-section"
-import { AutomationBranchPicker } from "./automation-branch-picker"
+import { BranchPicker } from "@/components/shared/branch-picker"
 import {
   ComposerInvocationsPopup,
   useComposerInvocations,
@@ -33,18 +32,16 @@ import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
-import { cn } from "@/lib/utils"
+import { FolderSelect } from "@/components/shared/folder-select"
+import { useMobileUi } from "@/contexts/mobile-ui-context"
+import { cn, randomUUID } from "@/lib/utils"
 import { automationComputeNextRun } from "@/lib/api"
+import { useVoiceShortcut } from "@/lib/voice/shortcut"
+import { useComposerVoice } from "@/lib/voice/use-composer-voice"
 import type {
   AgentType,
   Automation,
+  AutomationAction,
   AutomationDraft,
   AutomationIsolation,
   AutomationTriggerKind,
@@ -61,6 +58,10 @@ interface AutomationEditorProps {
   /** When present (the create-from-gallery flow), renders a "← Templates" link
    *  back to the picker. */
   onBackToTemplates?: () => void
+  /** The folder a BLANK create starts in — the one the page's list is narrowed
+   *  to. A template draft and an edit carry their own folder; without either,
+   *  the first folder. */
+  defaultFolderId?: number | null
 }
 
 const CRON_PRESETS = [
@@ -82,13 +83,15 @@ export function AutomationEditor({
   onSubmit,
   onCancel,
   onBackToTemplates,
+  defaultFolderId = null,
 }: AutomationEditorProps) {
   const t = useTranslations("Automations")
-  // The @-mention panel chrome reuses the chat composer's existing keys.
-  const tComposer = useTranslations("Folder.chat.messageInput")
   const folders = useAppWorkspaceStore((s) => s.folders)
 
   const [name, setName] = useState(automation?.name ?? "")
+  const [action, setAction] = useState<AutomationAction>(
+    automation?.config?.action ?? "launch_session"
+  )
   const [agentType, setAgentType] = useState<AgentType>(
     automation?.agent_type ?? "claude_code"
   )
@@ -97,7 +100,9 @@ export function AutomationEditor({
   // even before the user types — defaultText applies without firing onChange).
   const [prompt, setPrompt] = useState(automation?.config?.display_text ?? "")
   const [folderId, setFolderId] = useState<number | null>(
-    automation?.root_folder_id ?? folders[0]?.id ?? null
+    (automation == null ? defaultFolderId : automation.root_folder_id) ??
+      folders[0]?.id ??
+      null
   )
   const [isolation, setIsolation] = useState<AutomationIsolation>(
     automation?.isolation ?? "worktree_per_run"
@@ -127,6 +132,9 @@ export function AutomationEditor({
   const [cronBuilderOpen, setCronBuilderOpen] = useState(false)
 
   const editorRef = useRef<RichComposerHandle>(null)
+  const chromeFocus = useComposerChromeFocus(editorRef)
+  // The composer's outer box, so the `@` panel spans it like the `/` menu does.
+  const composerBoxRef = useRef<HTMLDivElement>(null)
   // True once the user explicitly picks an agent. A system fallback (saved agent
   // unavailable on this device) updates the displayed type via onFallback but
   // leaves this false, so submit can persist the original agent instead of
@@ -138,6 +146,28 @@ export function AutomationEditor({
     [folders, folderId]
   )
 
+  const phone = useMobileUi()
+  // The editor mounts anew for each automation, and for each new one.
+  const [voiceOwner] = useState(
+    () =>
+      `automation:${automation && "id" in automation ? automation.id : randomUUID()}`
+  )
+  const folderName = folders.find((f) => f.id === folderId)?.name
+  const voice = useComposerVoice({
+    editorRef,
+    ownerKey: voiceOwner,
+    hints: folderName ? [folderName] : [],
+  })
+  useVoiceShortcut(voice, composerBoxRef)
+
+  // Task boards bind to project roots only — the enqueue action narrows the
+  // folder choice accordingly (sessions can still target any folder).
+  const projectFolders = useMemo(
+    () => folders.filter((f) => f.parent_id == null && f.kind === "regular"),
+    [folders]
+  )
+  const selectableFolders = action === "enqueue_task" ? projectFolders : folders
+
   // A folder is selected but its path hasn't resolved yet (folders list still
   // hydrating, or the folder was removed): the agent-options probe would fall
   // back to a global (workingDir = null) snapshot and pin the wrong folder's
@@ -146,38 +176,31 @@ export function AutomationEditor({
   // config snapshot scoped to the right folder.
   const folderPathResolving = folderId != null && folderPath == null
 
-  const referenceGroupLabels = useMemo<ReferenceGroupLabels>(
-    () => ({
-      file: tComposer("mentionGroupFile"),
-      agent: tComposer("mentionGroupAgent"),
-      session: tComposer("mentionGroupSession"),
-      commit: tComposer("mentionGroupCommit"),
-      skill: tComposer("mentionGroupSkill"),
-    }),
-    [tComposer]
-  )
-  const mentionUiLabels = useMemo<MentionUiLabels>(
-    () => ({
-      empty: tComposer("mentionEmpty"),
-      loading: tComposer("mentionLoading"),
-      listbox: tComposer("mentionListLabel"),
-      more: tComposer("mentionMore"),
-      count: (count: number) => tComposer("mentionCount", { count }),
-    }),
-    [tComposer]
-  )
+  const {
+    groupLabels: referenceGroupLabels,
+    uiLabels: mentionUiLabels,
+    primaryAssistantName,
+  } = useComposerMentionLabels()
   // Live data sources for the @ panel (files/agents/sessions/commits). All
   // transport-only — no live ACP session needed; just the folder path.
   const referenceSearch = useReferenceSearch({
     defaultPath: folderPath,
     enabled: true,
     labels: referenceGroupLabels,
+
+    primaryAssistantName,
   })
 
   // One transient probe feeds both the config selectors and the `/` command menu
   // (the snapshot carries available_commands). `$` Codex skills load separately
   // (filesystem scan) inside the invocations hook.
-  const agentOptions = useAgentOptions(agentType, folderPath)
+  const agentOptions = useAgentOptions(
+    agentType,
+    folderPath,
+    true,
+    configValues
+  )
+  const booleanLabels = useBooleanOptionLabels()
   const invocations = useComposerInvocations({
     editorRef,
     agentType,
@@ -189,6 +212,7 @@ export function AutomationEditor({
   // uses, so the previewed time can never diverge from the actual fire.
   useEffect(() => {
     if (trigger !== "schedule" || !cron.trim()) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- clears the preview owned by the debounced backend query below
       setNextRun(null)
       return
     }
@@ -219,11 +243,12 @@ export function AutomationEditor({
     if (
       folderId == null &&
       automation?.root_folder_id == null &&
-      folders.length > 0
+      selectableFolders.length > 0
     ) {
-      setFolderId(folders[0].id)
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- one-shot backfill once folders hydrate, including on mount
+      setFolderId(selectableFolders[0].id)
     }
-  }, [folders, folderId, automation])
+  }, [selectableFolders, folderId, automation])
 
   const submit = async () => {
     setError(null)
@@ -258,7 +283,6 @@ export function AutomationEditor({
       // Capture friendly labels for the chosen agent/folder/mode/options so the
       // detail page renders names, not raw value ids — and keeps doing so if the
       // agent is later uninstalled or the folder removed.
-      const folderName = folders.find((f) => f.id === folderId)?.name
       // If the saved agent is unavailable on this device, AgentSelector shows a
       // substitute via onFallback. That swap is display-only: persisting it would
       // silently change the automation's agent (and invalidate its per-agent
@@ -275,9 +299,12 @@ export function AutomationEditor({
       const label_snapshot = {
         agent_label: getAgentLabel(agentType) ?? agentType,
         ...(folderName ? { folder_label: folderName } : {}),
-        ...snapshotLabels(snapshot, mode_id, config_values),
+        ...snapshotLabels(snapshot, mode_id, config_values, booleanLabels),
       }
 
+      // Enqueue-task automations never run in place: canonicalize the
+      // session-only fields so the stored row can't carry a stale branch.
+      const enqueue = action === "enqueue_task"
       const draft: AutomationDraft = {
         name: name.trim(),
         // Enable/disable lives on the detail header + row menu now; preserve an
@@ -288,19 +315,20 @@ export function AutomationEditor({
         timezone,
         agent_type: persistedAgentType,
         root_folder_id: folderId,
-        isolation,
+        isolation: enqueue ? "worktree_per_run" : isolation,
         branch:
-          isolation === "shared_in_root" && branch.trim()
+          !enqueue && isolation === "shared_in_root" && branch.trim()
             ? branch.trim()
             : null,
         is_remote_branch:
-          isolation === "shared_in_root" && branch.trim()
+          !enqueue && isolation === "shared_in_root" && branch.trim()
             ? isRemoteBranch
             : false,
         config: fellBackToSubstitute
           ? {
               // Preserve the original agent's saved config verbatim; only the
               // user-editable prompt is refreshed.
+              action,
               prompt_blocks: blocks,
               display_text: displayText,
               mode_id: automation.config?.mode_id ?? null,
@@ -309,6 +337,7 @@ export function AutomationEditor({
                 automation.config?.label_snapshot ?? label_snapshot,
             }
           : {
+              action,
               prompt_blocks: blocks,
               display_text: displayText,
               mode_id,
@@ -366,16 +395,14 @@ export function AutomationEditor({
       {/* The real conversation composer (rich text + @-mentions) plus an inline
           config bottom bar, matching the new-conversation input. */}
       <div
-        // Clicking the box's blank chrome (padding, the dead space below a short
-        // prompt, the config-bar gaps) focuses the editor at the click point —
-        // same affordance as the chat composer. Interactive controls, badges and
-        // the editor surface exclude themselves via NON_CHROME_SELECTOR;
-        // `codeg-composer-chrome` paints the text I-beam over the dead space.
-        onMouseDown={(e) => {
-          if (!isComposerChromeClick(e.target)) return
-          e.preventDefault()
-          editorRef.current?.focusAtCoords(e.clientX, e.clientY)
-        }}
+        ref={composerBoxRef}
+        // Clicking or tapping the box's blank chrome (padding, the dead space
+        // below a short prompt, the config-bar gaps) focuses the editor at that
+        // point — same affordance as the chat composer. Interactive controls,
+        // badges and the editor surface exclude themselves via
+        // NON_CHROME_SELECTOR; `codeg-composer-chrome` paints the text I-beam
+        // over the dead space.
+        {...chromeFocus}
         className="codeg-composer-chrome relative rounded-xl border border-input bg-background transition-colors focus-within:border-ring focus-within:ring-[3px] focus-within:ring-inset focus-within:ring-ring/50"
       >
         <ComposerInvocationsPopup inv={invocations} />
@@ -384,9 +411,14 @@ export function AutomationEditor({
           defaultText={automation?.config?.display_text ?? ""}
           placeholder={t("promptPlaceholder")}
           ariaLabel={t("prompt")}
+          disabled={voice.sendPending}
+          // A phone has no pointer coming near the microphone first.
+          onFocus={phone ? voice.prewarm : undefined}
           referenceSearch={referenceSearch}
           mentionUiLabels={mentionUiLabels}
           tabLabels={referenceGroupLabels}
+          mentionAnchorRef={composerBoxRef}
+          knownInvocations={invocations.knownInvocations}
           onChange={(text) => {
             setPrompt(text)
             invocations.detect()
@@ -395,26 +427,90 @@ export function AutomationEditor({
           onExternalMenuKeyDown={invocations.onKeyDown}
           className="max-h-[18rem] min-h-[7.5rem]"
         />
-        <div className="px-2 pb-2 pt-1">
-          <AgentConfigSection
-            snapshot={agentOptions.snapshot}
-            loading={agentOptions.loading}
-            error={agentOptions.error}
-            onReload={agentOptions.reload}
-            modeId={modeId}
-            configValues={configValues}
-            layout="inline"
-            onModeChange={setModeId}
-            onConfigChange={(optionId, valueId) =>
-              setConfigValues((prev) => {
-                const next = { ...prev }
-                if (valueId === null) delete next[optionId]
-                else next[optionId] = valueId
-                return next
-              })
-            }
-          />
+        <div className="flex items-center gap-1 px-2 pb-2 pt-1">
+          {voice.phase === "idle" ? (
+            <>
+              <div className="min-w-0 flex-1">
+                <AgentConfigSection
+                  agentType={agentOptions.snapshotAgentType}
+                  snapshot={agentOptions.snapshot}
+                  loading={agentOptions.loading}
+                  stale={!agentOptions.current}
+                  error={agentOptions.error}
+                  onReload={agentOptions.reload}
+                  modeId={modeId}
+                  configValues={configValues}
+                  layout="inline"
+                  onModeChange={setModeId}
+                  onConfigChange={(optionId, valueId) =>
+                    setConfigValues((prev) => {
+                      const next = { ...prev }
+                      if (valueId === null) delete next[optionId]
+                      else next[optionId] = valueId
+                      return next
+                    })
+                  }
+                />
+              </div>
+              <VoiceButton voice={voice} />
+            </>
+          ) : (
+            <VoiceBar voice={voice} />
+          )}
         </div>
+      </div>
+
+      {/* Action — what a fire does: launch a session (legacy) or enqueue a
+          task on the folder's board. */}
+      <div className="flex flex-col gap-2">
+        <h3 className="text-[0.6875rem] font-medium uppercase tracking-wide text-muted-foreground">
+          {t("sectionAction")}
+        </h3>
+        <div
+          role="group"
+          aria-label={t("sectionAction")}
+          className="inline-flex w-fit rounded-lg border border-border bg-card/40 p-0.5"
+        >
+          {(
+            [
+              { value: "launch_session", label: t("actionLaunchSession") },
+              { value: "enqueue_task", label: t("actionEnqueueTask") },
+            ] as Array<{ value: AutomationAction; label: string }>
+          ).map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              aria-pressed={action === opt.value}
+              onClick={() => {
+                setAction(opt.value)
+                // The board only accepts project roots; drop a now-invalid
+                // folder selection instead of saving a doomed draft.
+                if (
+                  opt.value === "enqueue_task" &&
+                  folderId != null &&
+                  !projectFolders.some((f) => f.id === folderId)
+                ) {
+                  setFolderId(projectFolders[0]?.id ?? null)
+                  setBranch("")
+                  setIsRemoteBranch(false)
+                }
+              }}
+              className={cn(
+                "rounded-md px-3 py-1 text-xs font-medium transition-colors",
+                action === opt.value
+                  ? "bg-background text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+        {action === "enqueue_task" ? (
+          <p className="text-xs text-muted-foreground">
+            {t("actionEnqueueTaskHint")}
+          </p>
+        ) : null}
       </div>
 
       {/* Target — where the run happens: workspace folder, isolation, branch. */}
@@ -423,40 +519,30 @@ export function AutomationEditor({
           {t("sectionTarget")}
         </h3>
         <div className="flex flex-wrap items-center gap-2">
-          <Select
-            value={folderId != null ? String(folderId) : undefined}
+          <FolderSelect
+            variant="field"
+            folders={selectableFolders}
+            value={folderId}
             // A branch belongs to a specific repo, so switching folders must drop
             // the previous folder's branch (else it'd be saved against the new
             // one). Done in this user-action handler, not a folderId effect, so
             // the initial hydrate/backfill never wipes a seeded branch on edit.
-            onValueChange={(v) => {
-              setFolderId(Number(v))
+            onChange={(id) => {
+              setFolderId(id)
               setBranch("")
               setIsRemoteBranch(false)
             }}
-          >
-            <SelectTrigger size="sm" className="h-7 gap-1.5 text-xs">
-              <Folder
-                className="size-3.5 text-muted-foreground"
-                aria-hidden="true"
-              />
-              <SelectValue placeholder={t("folderPlaceholder")} />
-            </SelectTrigger>
-            <SelectContent>
-              {folders.map((f) => (
-                <SelectItem key={f.id} value={String(f.id)}>
-                  {f.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+            placeholder={t("folderPlaceholder")}
+            title={t("folder")}
+          />
 
           {/* A worktree run gets its own fresh tree, so a branch only applies to
               the shared-folder case — the picker shows there and the checkbox
               sits after it. Ticking the checkbox switches to worktree isolation
-              and hides the picker. */}
-          {isolation === "shared_in_root" ? (
-            <AutomationBranchPicker
+              and hides the picker. Enqueued tasks mint their own worktree in
+              the work-task engine, so neither control applies. */}
+          {action === "launch_session" && isolation === "shared_in_root" ? (
+            <BranchPicker
               folderPath={folderPath}
               value={branch}
               onChange={(b, isRemote) => {
@@ -464,6 +550,7 @@ export function AutomationEditor({
                 setIsRemoteBranch(isRemote)
               }}
               placeholder={t("branchPlaceholder")}
+              defaultLabel={t("branchDefault")}
               disabled={folderId == null}
               // shared_in_root checks the branch out in the root tree, which
               // can't track a remote-only branch — the backend rejects that
@@ -472,19 +559,23 @@ export function AutomationEditor({
             />
           ) : null}
 
-          <Label className="h-7 text-xs font-normal text-muted-foreground">
-            <Checkbox
-              checked={isolation === "worktree_per_run"}
-              onCheckedChange={(v) =>
-                setIsolation(v === true ? "worktree_per_run" : "shared_in_root")
-              }
-            />
-            {t("isolationWorktree")}
-          </Label>
+          {action === "launch_session" ? (
+            <Label className="h-7 text-xs font-normal text-muted-foreground">
+              <Checkbox
+                checked={isolation === "worktree_per_run"}
+                onCheckedChange={(v) =>
+                  setIsolation(
+                    v === true ? "worktree_per_run" : "shared_in_root"
+                  )
+                }
+              />
+              {t("isolationWorktree")}
+            </Label>
+          ) : null}
         </div>
         {/* Running in the folder shares the user's working tree (and any
             concurrent shared run); surface that trade-off where it's chosen. */}
-        {isolation === "shared_in_root" ? (
+        {action === "launch_session" && isolation === "shared_in_root" ? (
           <p className="text-xs text-muted-foreground">
             {t("isolationSharedCaveat")}
           </p>
@@ -605,7 +696,10 @@ export function AutomationEditor({
         </Button>
         <Button
           type="button"
-          onClick={submit}
+          onClick={() => {
+            const save = () => void submit()
+            if (!voice.interceptSend(save)) save()
+          }}
           disabled={saving || folderPathResolving}
         >
           {t("save")}

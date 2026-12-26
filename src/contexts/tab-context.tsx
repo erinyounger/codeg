@@ -1,18 +1,26 @@
 "use client"
 
-import { useEffect, type ReactNode } from "react"
+import { useCallback, useEffect, useRef, type ReactNode } from "react"
 import { useTranslations } from "next-intl"
 import { useShallow } from "zustand/react/shallow"
+import {
+  followStoredFolderTabsPreference,
+  useFolderTabsStore,
+  shouldSeedConversation,
+} from "@/stores/folder-tabs-store"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useAcpActions } from "@/contexts/acp-connections-context"
 import { useWorkspaceActions } from "@/contexts/workspace-context"
 import { useSortedAvailableAgents } from "@/hooks/use-sorted-available-agents"
 import { onTransportReconnect, subscribe } from "@/lib/platform"
 import {
+  dropParkedFolderGroupViews,
   pruneOrphanDraftsOnce,
   runCorrectionOnce,
   runRecoveryOnce,
+  tabStoreSyncModeMatches,
   useTabStore,
+  type OpenedDraftTarget,
   type TabItem,
 } from "@/stores/tab-store"
 import {
@@ -22,11 +30,17 @@ import {
   type TabsChanged,
 } from "@/lib/types"
 
-export type { TabItem }
+export type { OpenedDraftTarget, TabItem }
 export { useTabStore, useTabActions } from "@/stores/tab-store"
 
 interface TabProviderProps {
   children: ReactNode
+  /**
+   * "server" (the desktop workspace) keeps the open tabs in step with every
+   * client through `opened_tabs`; "local" (the phone UI) keeps them to this
+   * page — see `localMode` in the tab store.
+   */
+  sync?: "server" | "local"
 }
 
 /**
@@ -38,10 +52,41 @@ interface TabProviderProps {
  * correction gate, and post-hydration recovery. All state and logic live in the
  * store; this component renders nothing but `children`.
  */
-export function TabProvider({ children }: TabProviderProps) {
+export function TabProvider({ children, sync = "server" }: TabProviderProps) {
+  // The store's mode is fixed when the page loads. Arriving here with it in
+  // the other mode means a client-side navigation crossed between the two
+  // UIs; running on would let the phone's tabs reach the shared tab set (or
+  // the shared set land in the phone's store), so the page reloads into the
+  // right mode — and until it does, none of the tab lifecycle below runs:
+  // no hydration, save, subscription or storage write, and no children.
+  const modeMatches = tabStoreSyncModeMatches(sync)
+  useEffect(() => {
+    if (!modeMatches) window.location.reload()
+  }, [modeMatches])
+  if (!modeMatches) return null
+  return <TabLifecycle sync={sync}>{children}</TabLifecycle>
+}
+
+function TabLifecycle({
+  children,
+  sync,
+}: {
+  children: ReactNode
+  sync: "server" | "local"
+}) {
+  const local = sync === "local"
   const t = useTranslations("Folder.tabContext")
   const { activateConversationPane } = useWorkspaceActions()
-  const { disconnect: acpDisconnect } = useAcpActions()
+  const { disconnect } = useAcpActions()
+  // Tab teardown closes the surface either way, so the store's side effect
+  // stays `Promise<void>` and drops `disconnect`'s teardown-confirmed flag —
+  // that answer only matters to callers that report a restart to the user.
+  const acpDisconnect = useCallback(
+    async (contextKey: string) => {
+      await disconnect(contextKey)
+    },
+    [disconnect]
+  )
   const { sortedTypes: sortedAvailableAgents, fresh: agentsFresh } =
     useSortedAvailableAgents()
 
@@ -54,6 +99,7 @@ export function TabProvider({ children }: TabProviderProps) {
 
   // Tab-store slices used only as effect dependencies (this component renders
   // nothing, so subscribing here doesn't cascade to any consumer).
+  const tabsFollowFolder = useFolderTabsStore((s) => s.enabled)
   const rawTabs = useTabStore((s) => s.rawTabs)
   const activeTabId = useTabStore((s) => s.activeTabId)
   const previewReplacedTabIds = useTabStore((s) => s.previewReplacedTabIds)
@@ -61,6 +107,26 @@ export function TabProvider({ children }: TabProviderProps) {
   const tabsHydrated = useTabStore((s) => s.tabsHydrated)
   const saveReconcileTick = useTabStore((s) => s.saveReconcileTick)
   const reseedTick = useTabStore((s) => s.reseedTick)
+
+  const preferenceHydrated = useRef(false)
+  useEffect(() => {
+    if (!tabsHydrated || !foldersHydrated || preferenceHydrated.current) return
+    preferenceHydrated.current = true
+    useTabStore.getState().syncActiveFolderId()
+    // "Tabs follow the folder" is a desktop tab-bar preference; the phone has
+    // no tab bar and shows exactly the conversation it pushed.
+    if (local) return
+    useFolderTabsStore.getState().hydratePreference()
+    dropParkedFolderGroupViews()
+  }, [tabsHydrated, foldersHydrated, local])
+  // From then on, a switch made in another window applies here too.
+  useEffect(() => {
+    if (local) return
+    if (!tabsHydrated || !foldersHydrated) return
+    window.addEventListener("storage", followStoredFolderTabsPreference)
+    return () =>
+      window.removeEventListener("storage", followStoredFolderTabsPreference)
+  }, [tabsHydrated, foldersHydrated, local])
 
   // ── Runtime dependency injection ─────────────────────────────────────────────
   // Labels first (declared before hydrate) so seed titles are translated before
@@ -139,8 +205,10 @@ export function TabProvider({ children }: TabProviderProps) {
     }
   }, [])
 
-  // Subscribe to the global `tabs://changed` side-channel.
+  // Subscribe to the global `tabs://changed` side-channel. The phone's tabs
+  // are its own (local mode), so it neither listens nor refetches.
   useEffect(() => {
+    if (local) return
     let disposed = false
     let unlisten: (() => void) | undefined
     void (async () => {
@@ -166,7 +234,7 @@ export function TabProvider({ children }: TabProviderProps) {
       unlisten?.()
       offReconnect?.()
     }
-  }, [])
+  }, [local])
 
   // Correction must wait for the fresh agent list, hydrated tabs, and hydrated
   // folders (so folder defaults resolve). One-shot per session via the store.
@@ -185,9 +253,15 @@ export function TabProvider({ children }: TabProviderProps) {
   useEffect(() => {
     if (!tabsHydrated || !foldersHydrated) return
     pruneOrphanDraftsOnce()
-    if (useTabStore.getState().rawTabs.length > 0) return
+    if (
+      !shouldSeedConversation(
+        useFolderTabsStore.getState().enabled,
+        useTabStore.getState().rawTabs.length === 0
+      )
+    )
+      return
     runRecoveryOnce()
-  }, [tabsHydrated, foldersHydrated, rawTabs])
+  }, [tabsHydrated, foldersHydrated, rawTabs, tabsFollowFolder])
 
   // Persist the active draft's context for the next cold start.
   useEffect(() => {
@@ -209,7 +283,8 @@ export interface TabContextValue {
     pin?: boolean,
     title?: string
   ) => void
-  closeTab: (tabId: string) => void
+  /** See `TabStoreState.closeTab` for `recordForReopen`. */
+  closeTab: (tabId: string, options?: { recordForReopen?: boolean }) => void
   closeConversationTab: (
     folderId: number,
     conversationId: number,
@@ -229,9 +304,17 @@ export interface TabContextValue {
       inheritFromActive?: boolean
       folderDefaultAgent?: TabItem["agentType"] | null
       targetGroup?: string
+      forceAgent?: TabItem["agentType"]
+      /** See the tab store's `openNewConversationTab`. */
+      retargetTabId?: string
     }
-  ) => void
-  openChatModeTab: (options?: { targetGroup?: string }) => void
+  ) => OpenedDraftTarget
+  openChatModeTab: (options?: {
+    targetGroup?: string
+    forceAgent?: TabItem["agentType"]
+    /** See the tab store's `openNewConversationTab`. */
+    retargetTabId?: string
+  }) => OpenedDraftTarget
   setChatDraftWorkingDir: (tabId: string, workingDir: string) => void
   confirmDraftAgent: (tabId: string, agentType: TabItem["agentType"]) => void
   setDraftAgentFromFallback: (
@@ -249,7 +332,7 @@ export interface TabContextValue {
   ) => void
   setTabRuntimeConversationId: (
     tabId: string,
-    runtimeConversationId: number
+    runtimeConversationId: number | undefined
   ) => void
   reorderTabs: (reorderedTabs: TabItem[]) => void
   onPreviewTabReplaced: (callback: (tabId: string) => void) => () => void

@@ -9,6 +9,10 @@
 @import "@fontsource-variable/fira-code";
 @import "@fontsource-variable/geist-mono";
 @custom-variant dark (&:is(.dark *));
+/* json-render's shadcn components (the cards in components/message/
+   json-render-block.tsx) carry their Tailwind classes in node_modules, which
+   Tailwind v4 does not scan. */
+@source "../../node_modules/@json-render/shadcn/dist";
 
 :root {
   /* 默认界面字体 = Inter（与 DEFAULT_UI_FONT_ID = "inter" 一致，须等于
@@ -21,7 +25,20 @@
 
   font-family: var(--font-sans);
   font-size: 16px;
-  line-height: 24px;
+  /* 这条行高被所有没自带 line-height 的文字继承，必须跟着根字号一起放大：写死 24px
+     的话缩放到 300% 时字长到 42px、行盒却仍是 24px，`truncate` 的 overflow:hidden
+     会把侧栏导航标签、会话标题、文件夹选择器的汉字上下各切掉几像素。
+
+     em 而非 rem：**根元素上的 rem 在 WebKit 里不解析为根字号，而是解析为 font-size
+     的初始值 16px**。缩放是 AppearanceProvider 往 <html> 上写 font-size 实现的，
+     于是 `1.5rem` 在这里被永久钉死在 24px —— 不是失效竞态，300% 冷启动同样是 24px。
+     Chromium 按规范解析为 1.5×根字号，所以这个 bug 只在桌面端（Tauri = WKWebView）
+     出现，浏览器里跑 server 模式看不到。根元素上的 em 就是它自己的 font-size，两个
+     引擎都实时解析：100% 下算出 24px（与旧写法逐像素相同），300% 下 72px。
+
+     `calc(1.5 * 1rem)` 和 `var(--lh)`（值为 1.5rem）在 WebKit 上同样被钉死，换写法
+     绕不过去；要留在 :root 上就只能用 em。 */
+  line-height: 1.5em;
   font-weight: 400;
 
   font-synthesis: none;
@@ -30,6 +47,9 @@
   -moz-osx-font-smoothing: grayscale;
   -webkit-text-size-adjust: 100%;
   --radius: 0.625rem;
+  /* 画布板内把 --radius 重定义成「板单位」，要拿外观里的真实值得换个名字转手（同名自引用会失效）。
+     --ui-zoom 是缩放档位的无单位倍数，由外观脚本写在 <html> 上。 */
+  --app-radius: var(--radius);
 
   /* Workspace 背景图片：面板半透明度与磨砂强度。仅当 <html data-workspace-bg="on">
      时下方 .ws-surface* 规则才消费它们；未启用背景图时这些变量存在但无副作用。
@@ -968,8 +988,212 @@
   }
 }
 
+/* ===========================================================================
+   Activity timeline tokens（会话消息「执行过程」时间线）
+   语义色只在这里定义一份（亮/暗各一），不进 12 套主题预设：预设只换中性色和主色，
+   成败的颜色与主色解耦，失败独占红色。主色只落在「在动」的地方 —— 运行中圆环转动
+   的那段弧、运行中标题的流光 —— 和 MCP 徽标上（--activity-accent，见下方按预设的
+   一段）。red / rose 预设的主色色相（25° / 16°）几乎等于 --destructive（27°）：
+   那里的弧和失败同色，靠转动和只有一小段跟整圈红环分开。中性部分（轨道、圆环）从
+   --foreground 混色，跟随每套预设的明暗反转。
+   混色一律在 oklab（直角坐标）里做：在 oklch 里和 transparent / 白色这类无色相的
+   颜色混，旧内核会把缺失的色相当 0°（红）插值，绿色的 diff 底会混成粉色。
+   对比度按 12 套预设 × 明暗实测：文字 ≥ 4.5:1，圆环和图标 ≥ 3:1。亮色下绿 / 琥珀
+   压得比直觉深，是为了在自己的 10% 底色上仍过 4.5；圆环 45% 是过 3:1 的下限。
+   ========================================================================= */
+:root {
+  --activity-rail: color-mix(in oklab, var(--foreground) 12%, transparent);
+  --activity-ring: color-mix(in oklab, var(--foreground) 45%, transparent);
+  --activity-ring-done: color-mix(in oklab, var(--foreground) 22%, transparent);
+  --activity-ring-live: var(--activity-accent);
+  /* 没有 data-theme 时的兜底；各预设的值在 .dark 之后那段。 */
+  --activity-accent: var(--primary);
+  --activity-surface: var(--muted);
+  /* --muted-foreground 在 --muted 底上只有约 4.3:1：详情框和灰底小标签里的次要文字
+     改用它（向前景色略收），见下方 .activity-detail-box。 */
+  --activity-muted-strong: color-mix(
+    in oklab,
+    var(--muted-foreground) 88%,
+    var(--foreground)
+  );
+  /* 非文本步骤的标签、描述、命令行、路径和数字：保留半透明的次要层级，
+     比原先的 85% 略清楚；标签用字重区分，避免抢过正文。 */
+  --activity-secondary: color-mix(
+    in oklab,
+    var(--muted-foreground) 90%,
+    transparent
+  );
+  /* 「执行过程」头部胶囊的底：同用户消息气泡（bg-secondary），彩色预设下跟气泡一样带
+     主题色调。悬停是同一种颜色向前景色收 6%（亮色加深、暗色提亮），不换成别的灰；再深
+     胶囊里的次要文字就不到 4.5:1 了。开图时同气泡一样转半透明，见
+     [data-workspace-bg="on"]。胶囊里的次要文字用 --activity-muted-strong，12 套预设明暗
+     下静止 ≥ 5.3:1、悬停 ≥ 4.6:1。 */
+  --activity-capsule: var(--secondary);
+  --activity-capsule-hover: color-mix(
+    in oklab,
+    var(--secondary),
+    var(--foreground) 6%
+  );
+  /* 胶囊里「N 次失败」的红：--destructive 在气泡底上只有约 4.3:1，向前景色收 15%
+     （暗色下是提亮），胶囊静止和悬停时都 ≥ 4.9:1。 */
+  --activity-capsule-danger: color-mix(
+    in oklab,
+    var(--tone-danger) 85%,
+    var(--foreground)
+  );
+  --tone-success: oklch(0.52 0.13 150);
+  --tone-danger: var(--destructive);
+  --tone-danger-surface: color-mix(
+    in oklab,
+    var(--destructive) 8%,
+    var(--background)
+  );
+  --tone-warning: oklch(0.53 0.12 65);
+  --tone-info: oklch(0.58 0.13 255);
+  --diff-added-bg: color-mix(in oklab, var(--tone-success) 10%, transparent);
+  --diff-deleted-bg: color-mix(in oklab, var(--tone-danger) 10%, transparent);
+  --diff-modified-bg: color-mix(in oklab, var(--tone-info) 10%, transparent);
+  /* diff 行首的 + / −：画在同色系的行底上，向前景色收两成才够 4.5:1
+     （暗色下是提亮）。 */
+  --diff-added-fg: color-mix(
+    in oklab,
+    var(--tone-success) 80%,
+    var(--foreground)
+  );
+  --diff-deleted-fg: color-mix(
+    in oklab,
+    var(--tone-danger) 80%,
+    var(--foreground)
+  );
+}
+
+.dark {
+  --tone-success: oklch(0.74 0.15 150);
+  --tone-danger-surface: color-mix(
+    in oklab,
+    var(--destructive) 12%,
+    var(--background)
+  );
+  --tone-warning: oklch(0.8 0.14 80);
+  --tone-info: oklch(0.74 0.12 255);
+  --diff-added-bg: color-mix(in oklab, var(--tone-success) 14%, transparent);
+  --diff-deleted-bg: color-mix(in oklab, var(--tone-danger) 14%, transparent);
+  --diff-modified-bg: color-mix(in oklab, var(--tone-info) 14%, transparent);
+}
+
+/* 时间线里的主题色（--activity-accent）：运行中圆环转动的那段弧、运行中标题的流光、
+   MCP 徽标。不直接用 --primary —— 黄 / 绿 / 橙的亮色主色在白底上不到 3:1。取侧边栏
+   文件夹标题同一张表（theme-presets.ts 的 THEME_COLOR_TITLE：亮色明度压到 0.5、暗色
+   抬到 0.8，彩度收在 sRGB 里；灰阶五套就是主色本身），两处一起改，
+   globals-activity-accent.test.ts 逐值对账。实测在底上 ≥ 5.5:1，MCP 徽标自己 10%
+   的底色上 ≥ 4.8:1。自定义样式里设了主色时，appearance-provider 按同一规则
+   （readable-accent.ts）算出它的那份写到 <html> 行内，盖过这里。 */
+[data-theme="neutral"] {
+  --activity-accent: oklch(0.205 0 0);
+}
+[data-theme="neutral"].dark {
+  --activity-accent: oklch(0.87 0 0);
+}
+[data-theme="zinc"] {
+  --activity-accent: oklch(0.21 0.006 285.885);
+}
+[data-theme="zinc"].dark {
+  --activity-accent: oklch(0.92 0.004 286.32);
+}
+[data-theme="slate"] {
+  --activity-accent: oklch(0.208 0.042 265.755);
+}
+[data-theme="slate"].dark {
+  --activity-accent: oklch(0.929 0.013 255.508);
+}
+[data-theme="stone"] {
+  --activity-accent: oklch(0.216 0.006 56.043);
+}
+[data-theme="stone"].dark {
+  --activity-accent: oklch(0.923 0.003 48.717);
+}
+[data-theme="gray"] {
+  --activity-accent: oklch(0.21 0.034 264.665);
+}
+[data-theme="gray"].dark {
+  --activity-accent: oklch(0.928 0.006 264.531);
+}
+[data-theme="red"] {
+  --activity-accent: oklch(0.5 0.203 25.331);
+}
+[data-theme="red"].dark {
+  --activity-accent: oklch(0.8 0.114 25.331);
+}
+[data-theme="rose"] {
+  --activity-accent: oklch(0.5 0.2 16.439);
+}
+[data-theme="rose"].dark {
+  --activity-accent: oklch(0.8 0.115 16.439);
+}
+[data-theme="orange"] {
+  --activity-accent: oklch(0.5 0.137 47.604);
+}
+[data-theme="orange"].dark {
+  --activity-accent: oklch(0.8 0.119 41.116);
+}
+[data-theme="green"] {
+  --activity-accent: oklch(0.5 0.139 149.579);
+}
+[data-theme="green"].dark {
+  --activity-accent: oklch(0.8 0.17 162.48);
+}
+[data-theme="blue"] {
+  --activity-accent: oklch(0.5 0.245 262.881);
+}
+[data-theme="blue"].dark {
+  --activity-accent: oklch(0.8 0.1 259.815);
+}
+[data-theme="yellow"] {
+  --activity-accent: oklch(0.5 0.102 86.047);
+}
+[data-theme="yellow"].dark {
+  --activity-accent: oklch(0.8 0.163 86.047);
+}
+[data-theme="violet"] {
+  --activity-accent: oklch(0.5 0.25 292.717);
+}
+[data-theme="violet"].dark {
+  --activity-accent: oklch(0.8 0.111 293.009);
+}
+
 @theme inline {
   --font-sans: var(--font-sans);
+  /* An emoji's own fonts (`font-emoji`), and no generic family after them:
+     with `sans-serif` anywhere in its stack — the interface's ends on it —
+     WebKit took six seconds to first draw the two dozen emoji of the face
+     editor's page in the desktop's webview, even with the emoji font named
+     first; without it, milliseconds. A glyph none of these has still falls
+     back to the system's. */
+  --font-emoji:
+    "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji",
+    "Segoe UI Symbol", system-ui;
+  --color-canvas: var(--canvas);
+  --color-activity-rail: var(--activity-rail);
+  --color-activity-ring: var(--activity-ring);
+  --color-activity-ring-done: var(--activity-ring-done);
+  --color-activity-ring-live: var(--activity-ring-live);
+  --color-activity-accent: var(--activity-accent);
+  --color-activity-surface: var(--activity-surface);
+  --color-activity-muted-strong: var(--activity-muted-strong);
+  --color-activity-secondary: var(--activity-secondary);
+  --color-activity-capsule: var(--activity-capsule);
+  --color-activity-capsule-hover: var(--activity-capsule-hover);
+  --color-activity-capsule-danger: var(--activity-capsule-danger);
+  --color-tone-success: var(--tone-success);
+  --color-tone-danger: var(--tone-danger);
+  --color-tone-danger-surface: var(--tone-danger-surface);
+  --color-tone-warning: var(--tone-warning);
+  --color-tone-info: var(--tone-info);
+  --color-diff-added: var(--diff-added-bg);
+  --color-diff-deleted: var(--diff-deleted-bg);
+  --color-diff-modified: var(--diff-modified-bg);
+  --color-diff-added-fg: var(--diff-added-fg);
+  --color-diff-deleted-fg: var(--diff-deleted-fg);
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -1001,18 +1225,119 @@
   --color-card: var(--card);
   --color-foreground: var(--foreground);
   --color-background: var(--background);
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
+  /* 圆角刻度采用 shadcn 现行的**乘法式**（旧版是 calc(var(--radius) ± Npx) 的加减法）。
+     换过来有两个理由：
+     1. 外观设置页的圆角滑块会把 --radius 调到任意值，加减法在小值处会算出负数
+        （--radius: 0 → --radius-sm: -4px），比例整个失真；乘法式全程等比、永不越界。
+     2. 缩放档位（80%–150%）会改 html 的 font-size，而 --radius 是 rem 单位。加减法
+        混用 rem 与固定 px，缩放时圆角比例会漂；乘法式让圆角随缩放等比放大。
+     在默认 --radius: 0.625rem、100% 缩放下两种写法逐像素相同（6/8/10/14/18/22/26px），
+     所以这次迁移在默认配置上零视觉差异。
+     xs 和不带尺寸的 `rounded` 也要接上：Tailwind 默认把它们写死成 2px / 4px，滑块拉到 0
+     时它们还是圆的。`rounded` 的取值键就叫 --radius，见下方单独的 reference 块。
+     胶囊/圆形控件一律用 rounded-4xl（shadcn Button/Badge 同款）而不是 rounded-full：
+     默认下 ≤52px 高的元素逐像素同样是胶囊，滑块拉到 0 时变方角。rounded-full 只留给
+     「圆就是含义」的几何圆：状态点、头像、转圈、单选点、光晕。 */
+  --radius-xs: calc(var(--radius) * 0.2);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
   --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
-  --radius-2xl: calc(var(--radius) + 8px);
-  --radius-3xl: calc(var(--radius) + 12px);
-  --radius-4xl: calc(var(--radius) + 16px);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+/* 不带尺寸的 `rounded`（及 rounded-t / rounded-l…）取的是主题键 --radius 本身，与
+   :root 上的运行时变量 --radius 同名。必须 `reference`：只给工具类内联取值、不往 :root
+   输出变量，否则会生成 `--radius: calc(var(--radius) * 0.4)` 自引用，整个圆角体系失效。 */
+@theme inline reference {
+  --radius: calc(var(--radius) * 0.4);
+}
+
+/* 比 text-xs(12px) 更小的两档字号。缩放档位（80%–150%）改的是 html 的 font-size，
+   所以只有 rem 会跟着放大 —— 全仓原先散落的 `text-[11px]` / `text-[10px]` 在缩放到
+   150% 时仍是 11px/10px，旁边的 text-sm 却涨到 21px，小字被压得越来越不成比例。
+   刻意只声明 font-size、不声明 line-height：被它们替换掉的 `text-[Npx]` 任意值同样
+   只写 font-size，行高照旧由 leading-* 或继承决定，换过来在 100% 缩放下零视觉差异。 */
+@utility text-2xs {
+  font-size: 0.6875rem; /* 11px @100% */
+}
+@utility text-3xs {
+  font-size: 0.625rem; /* 10px @100% */
+}
+
+/* The chat column's max width: the user's dragged width (see
+   `ChatWidthHandles`), else 48rem (= the old `max-w-3xl`). Capped at the parent
+   minus `--chat-gutter` on each side — a relative ceiling, so it follows the
+   window, and the column never runs edge to edge (the conversation shell sets
+   the gutter, which keeps the drag handles off the window's resize border;
+   elsewhere it is 0). Shared by the transcript rows and the composer dock so
+   they stay aligned. */
+@utility chat-content-w {
+  max-width: min(
+    var(--chat-content-width, 48rem),
+    100% - 2 * var(--chat-gutter, 0px)
+  );
+}
+
+/* The same column for a transcript row, which sits inside the scrollport. The
+   scrollport keeps room for its scrollbar on both sides (`scrollbar-gutter:
+   stable both-edges`), so its content box is already narrower than the
+   transcript; capping at that box less the gutter took the window-edge
+   strip twice, and in a narrow window the text sat well inside the composer.
+   Here the cap is the transcript's full width (`100cqw`: `MessageListView`
+   makes the thread the query container) less the gutter — the composer's
+   own sum, so both share one centre line and one width; the row's box still
+   never outgrows the scrollport. Without a container `cqw` falls back to the
+   viewport, and the box's own width caps it as before. */
+@utility chat-row-w {
+  max-width: min(
+    var(--chat-content-width, 48rem),
+    100cqw - 2 * var(--chat-gutter, 0px)
+  );
+}
+
+/* Where machine text (a path, a package, an address — see `MachineText`) may
+   break between lines, and where the browser may not break it by itself: an
+   empty mark between two characters, whose generated zero-width space allows
+   a break and whose word joiner forbids one. Generated text is not copied,
+   and its empty alternative text (after the "/") keeps it out of what is read
+   out, of a link's name and of find-in-page.
+
+   That syntax is the only declaration, with no fallback: an engine without
+   it drops the rule and generates nothing, rather than slip a character into
+   names. Chrome 77+ (Windows' WebView2, browsers) has it; so does WebKit from
+   Safari 17.4 — the macOS webview is the system WebKit, which Safari updates:
+   macOS 14.4+, and macOS 12–13 with Safari 17.4+ installed. Codeg declares
+   macOS 10.13 as its minimum (Tauri's default; the config sets none), so on
+   10.13–11, or 12–13 without that update, the marks are inert and machine
+   text simply breaks where its line runs out (`overflow-wrap: anywhere`,
+   which `MachineText` always sets). */
+@utility wrap-point {
+  &::after {
+    content: "\200B" / "";
+  }
+}
+@utility wrap-hold {
+  &::after {
+    content: "\2060" / "";
+  }
 }
 
 @layer base {
   * {
     @apply border-border outline-ring/50;
+  }
+  /* Lucide draws on a 24px grid with a 2px stroke. Most icons here render at
+     12–16px, where that stroke lands at ~1–1.3 CSS px and reads heavy next to
+     12–14px text, so the library default is lightened to 1.75. Any other
+     `strokeWidth` keeps its weight. An explicit `strokeWidth={2}` renders the
+     same attribute as the default, so it is lightened too; pin a real 2 with
+     the `stroke-2` utility, which outranks this base-layer rule. Hand-written
+     lucide SVGs need the `lucide` class to pick this up. */
+  svg.lucide[stroke-width="2"] {
+    stroke-width: 1.75;
   }
   html,
   body {
@@ -1040,9 +1365,6 @@
 .ws-surface-muted {
   background-color: var(--muted);
 }
-.ws-surface-sidebar {
-  background-color: var(--sidebar);
-}
 
 [data-workspace-bg="on"] .ws-surface {
   background-color: color-mix(
@@ -1057,15 +1379,6 @@
   background-color: color-mix(
     in oklch,
     var(--muted) calc(var(--ws-surface-alpha) * 100%),
-    transparent
-  );
-  -webkit-backdrop-filter: blur(var(--ws-surface-blur));
-  backdrop-filter: blur(var(--ws-surface-blur));
-}
-[data-workspace-bg="on"] .ws-surface-sidebar {
-  background-color: color-mix(
-    in oklch,
-    var(--sidebar) calc(var(--ws-surface-alpha) * 100%),
     transparent
   );
   -webkit-backdrop-filter: blur(var(--ws-surface-blur));
@@ -1091,7 +1404,7 @@
    inline-code 是行内元素，跨行折断时默认(slice)会把底色/ring/圆角当一个盒切开、断处露豁口，clone
    让每段行片各自成完整圆角 pill。属性选择器(unlayered)压过 streamdown 的 layered rounded/px-1.5。 */
 [data-streamdown="inline-code"] {
-  border-radius: 9999px;
+  border-radius: var(--radius-4xl);
   padding-inline: 0.5rem;
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
@@ -1124,7 +1437,7 @@
 }
 
 /* 折叠态内容底部渐隐（会话用户消息、提交 tab 的提交信息…）：遮罩内容本身而非叠加层，跟
-   .qa-marquee-viewport / .browser-tab-label 同技术，天然适配纯色 bg-secondary 或开工作区
+   .browser-tab-label 同技术，天然适配纯色 bg-secondary 或开工作区
    背景图后的半透明 ws-msg-secondary。不属于下面的 ws- 门控家族，始终生效。 */
 .collapsed-content-fade {
   -webkit-mask-image: linear-gradient(
@@ -1165,9 +1478,32 @@
   box-shadow: inset 0 0 0 1px var(--border);
 }
 
+/* 「执行过程」头部胶囊（元素自带 bg-activity-capsule）：开图时同用户消息气泡（上面的
+   .is-user .ws-msg-secondary）——同一句半透明 --muted 加 inset 细线。悬停在同样的透明度上
+   向前景色收一档：叠在图上的那一层深 6%（--muted 收 12%、只铺一半），同关图时一样是加深，
+   图照样透出来。改的是令牌、不是 background-color：直接写 unlayered 的 background-color 会
+   盖掉元素上的 hover:bg-activity-capsule-hover，开图就没了悬停反馈。 */
+[data-workspace-bg="on"] {
+  --activity-capsule: color-mix(
+    in oklch,
+    var(--muted) calc(var(--ws-msg-alpha) * 100%),
+    transparent
+  );
+  --activity-capsule-hover: color-mix(
+    in oklab,
+    color-mix(in oklab, var(--muted), var(--foreground) 12%)
+      calc(var(--ws-msg-alpha) * 100%),
+    transparent
+  );
+}
+[data-workspace-bg="on"] .activity-capsule {
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
 /* 会话表格（Streamdown 内部渲染）：表格整体做成圆角半透明卡片——圆角/边框挂在滚动容器上（见
    下方 table-wrapper 区块，不磨砂），thead/tbody 只上半透明中性染色。表头比表体略深保层级；关图
-   回落各自 bg-muted/80·bg-muted/40（属性选择器 unlayered 压过 streamdown 的 layered 值）。 */
+   回落表头自带的 bg-muted/80、表体下方补的 muted 40%（属性选择器 unlayered 压过 streamdown 的
+   layered 值）。 */
 [data-workspace-bg="on"] [data-streamdown="table-header"] {
   background-color: color-mix(in oklch, var(--muted) 65%, transparent);
 }
@@ -1179,13 +1515,65 @@
   );
 }
 
-/* 围栏代码块标题栏（Streamdown 的 code-block-header，元素自带 bg-muted/80）：转半透明中性染色
-   （不磨砂），与其它 muted 标题栏统一。代码块根自带 rounded-xl border 作边界。代码正文
-   （code-block-body）有 shiki 底色、保持不透明（护可读性），不在此列。 */
+/* 围栏代码块（Streamdown 的 code-block）：标题栏（关图时是下方「Streamdown code blocks」区块
+   给的 muted 80%）和代码正文（关图时是 Streamdown 自带的不透明 bg-background）开图都转同一种
+   半透明中性染色（不磨砂），跟消息里其它表面一样透出背景图。两者底色一样了，标题栏底边补一条
+   inset 1px 分隔线（纯色 var(--border)，不改盒模型；关图两者底色不同，不需要）。代码块根自带
+   rounded-xl border 作外边界。 */
 [data-workspace-bg="on"] [data-streamdown="code-block-header"] {
   background-color: color-mix(
     in oklch,
     var(--muted) calc(var(--ws-msg-alpha) * 100%),
+    transparent
+  );
+  box-shadow: inset 0 -1px 0 var(--border);
+}
+[data-workspace-bg="on"] [data-streamdown="code-block-body"] {
+  background-color: color-mix(
+    in oklch,
+    var(--muted) calc(var(--ws-msg-alpha) * 100%),
+    transparent
+  );
+}
+
+/* 消息里的细线，开图时加深。消息里的描边（「执行过程」胶囊、代码块和它标题栏的底边、表格、
+   内联代码、用户气泡、卡片和详情面板的 border-border……）都是主题 --border：一种不透明的浅灰
+   （深色主题是白 10%）。压在被遮罩冲淡的背景图上，它和线两侧的颜色差不多，线就看不出来了。
+   开图时在消息范围里把 --border 换成前景色的一层薄染色 --ws-msg-border：它按「比下面深多少」
+   画，压在图的哪种颜色上都一样看得出（深色主题是提亮），深浅同 chrome 分隔线。范围 = 消息
+   （.is-user / .is-assistant，会话和子会话抽屉里的都是）+ 显式的 .ws-msg-scope（消息之间的上下文
+   压缩分隔线、会话详情的消息导航）：任务、自动化等页面复用的 ws-msg-* 表面不在范围里，不受
+   影响。混色用 oklab：在 oklch 里和 transparent 混，旧内核会把缺失的色相按 0°（红）插值。 */
+[data-workspace-bg="on"] {
+  --ws-msg-border: color-mix(in oklab, var(--foreground) 18%, transparent);
+}
+[data-workspace-bg="on"] :is(.is-user, .is-assistant, .ws-msg-scope) {
+  --border: var(--ws-msg-border);
+}
+
+/* 面板：执行过程里步骤展开后的详情框（DetailBox）这类关图时无边框的浅底面板，开图后底色
+   半透明，和背景图分不开——补一圈上面那种细线。失败的面板（data-tone="danger"）关图是不透明
+   的浅红底，开图也换成半透明（消息表面同一种染色里调进一点红），线也带红。两处都只设自定义
+   属性、不直接写 color-mix 的颜色声明：构建会在直接写的 color-mix 前面补一条取第一种颜色的
+   回落声明（这里就是纯红的 --destructive），不认识 color-mix 的老内核丢掉后一条、用那条回落，
+   会把失败面板整块涂红；自定义属性的两条声明在任何内核里都是后一条生效，那条回落等于没有，
+   老内核里它在用处作废——底色同关图（老内核本就算不出 --tone-danger-surface），线不画。 */
+[data-workspace-bg="on"] .ws-msg-panel {
+  border: 1px solid var(--ws-msg-panel-border, var(--border));
+}
+[data-workspace-bg="on"] .ws-msg-panel[data-tone="danger"] {
+  --tone-danger-surface: color-mix(
+    in oklab,
+    var(--destructive) 10%,
+    color-mix(
+      in oklab,
+      var(--muted) calc(var(--ws-msg-alpha) * 100%),
+      transparent
+    )
+  );
+  --ws-msg-panel-border: color-mix(
+    in oklab,
+    var(--tone-danger) 35%,
     transparent
   );
 }
@@ -1198,6 +1586,13 @@
   background-color: transparent;
 }
 
+/* 渐隐到页面底色的遮挡（bg-gradient-to-* from-background）：开图时那一截渐变是一条不透明的
+   底色带，压在背景图上。去掉它，浮在上面的东西自己带磨砂底（会话详情消息导航底部的「当前
+   消息」按钮）。无 base 规则，关图零回归。 */
+[data-workspace-bg="on"] .ws-no-fade {
+  background-image: none;
+}
+
 /* 终端画布：让 xterm 视口透出所属 ws-surface 面板的磨砂表面（而非黑块）。xterm 6 的视口
    分两层——外层 .xterm-viewport（xterm.css 硬编码 background-color:#000，且不随主题变化）
    套着内层 SmoothScrollableElement 节点（终端主题背景色应用在这层）。terminal-view.tsx 已把
@@ -1207,6 +1602,13 @@
    零回归。 */
 [data-workspace-bg="on"] .xterm .xterm-viewport {
   background-color: transparent;
+  /* Its native scrollbar is redundant (xterm draws its own over the canvas),
+     and its track — invisible on an opaque terminal — showed as a solid bar
+     down the terminal's edge over the image. */
+  scrollbar-width: none;
+}
+[data-workspace-bg="on"] .xterm .xterm-viewport::-webkit-scrollbar {
+  display: none;
 }
 
 /* Monaco sticky scroll（钉住的父级作用域行）：开背景图时编辑器画布透明（WSBG_CANVAS_ALPHA=0），
@@ -1237,27 +1639,34 @@
   backdrop-filter: blur(var(--ws-surface-blur));
 }
 
-/* 顶部标签条「浏览器拱门」下边框（组合式，无 base 规则，关图零回归）。整条标签条 +
-   所有 tab 开图皆透明（透出真背景图）；靠一条细下边框把标签条与下方内容分隔，唯独激活
-   tab 处开口——线绕到激活 tab 顶部走一圈（拱门轮廓），激活 tab 靠这圈描边区分而非填充色。
-   连续下边框无法在激活 tab 处「开口」（透明子元素盖不住祖先画的线），故平线逐段画在激活
-   tab 的兄弟区域（预留区/非激活 tab/按钮/拖拽填充），激活 tab 及其祖先不画。拱门轮廓（顶 +
-   两侧 + 反向圆角脚）与两端 group px-2 补缝都在下方 .browser-tab-item 区块。色 =
-   var(--ws-chrome-border)（下方定义的加强色，与状态栏/header 等所有 chrome 分隔线统一）。 */
-
 /* ===== 结构性 chrome 分隔线加强色 --ws-chrome-border =====
-   状态栏顶边 / 会话·文件 header 底边 / 移动端标题栏·aux 标签条底边 / 标签条平线 + 激活 tab 拱门——
+   挂 .ws-chrome-border 的 chrome 细分隔线：文件夹标题栏·窄屏路由条·aux 标签条底边、状态栏顶边、
+   自动化页的外框与分节线等。岛里的分割线（border-border/50）不在此列：
+   开图时岛把 --border 换成 --ws-island-line（见下方 Islands 一节），跟着岛里的其它分割线走。
    这些持久的 chrome 细分隔线原本用主题 --border（浅色主题=0.922 灰，在浅色磨砂面上几乎看不见；深色
    主题=白/10%）。开启背景图后（默认遮罩 0.82 把画面veil向 --background），它们常被冲淡看不清（用户
    反馈「边框很多时候不清楚」）。这里给它们一个 foreground 染色的加强 hairline：浅色主题转深、深色主题
-   转浅，自动在两侧都有对比；alpha 低只描出一条清晰细线。仅 bg-on 生效，关图零回归。单一变量=一处调深浅。 */
+   转浅，自动在两侧都有对比；alpha 低只描出一条清晰细线。仅 bg-on 生效，关图零回归。单一变量=一处调深浅。
+   **R2 13%→18%**：13% 在**浅色**背景图（暖白/高亮度照片）上仍旧糊掉——遮罩把画面 veil 向 --background
+   后，13% 的 foreground 线与被 veil 的浅色画面亮度差太小（用户二次反馈「都看不清，特别是边界」）。18%
+   仍是 hairline（不发黑、不抢内容），但在浅图上有可辨亮度差；深色主题白线同步提亮一档。 */
 [data-workspace-bg="on"] {
-  --ws-chrome-border: color-mix(in oklch, var(--foreground) 13%, transparent);
+  --ws-chrome-border: color-mix(in oklch, var(--foreground) 18%, transparent);
 }
-/* 老引擎无 color-mix 时回落到主题 --border（仍随主题，至少不崩）。 */
+/* 老引擎无 color-mix 时回落到主题 --border（仍随主题，至少不崩）。消息细线 --ws-msg-border 同理：
+   不回落的话，消息里的 --border 会是一句作废的 color-mix，边框退成 currentColor 的黑线。 */
 @supports not (background: color-mix(in oklch, white, transparent)) {
+  /* 「执行过程」胶囊同理：令牌作废的话底色是透明的，退回气泡的 --secondary（气泡在这里
+     也是它，开图那句 color-mix 被丢掉了），悬停不再变深。 */
+  :root {
+    --activity-capsule-hover: var(--secondary);
+    --activity-capsule-danger: var(--tone-danger);
+  }
   [data-workspace-bg="on"] {
     --ws-chrome-border: var(--border);
+    --ws-msg-border: var(--border);
+    --activity-capsule: var(--secondary);
+    --activity-capsule-hover: var(--secondary);
   }
 }
 /* 组合式 utility（无 base 规则）：挂在已带 border-* / border-border* 的 chrome 元素上，开图时用加强色
@@ -1267,20 +1676,375 @@
   border-color: var(--ws-chrome-border);
 }
 
-/* 平线：挂到激活 tab 的兄弟/非祖先区域，逐段 border-bottom 连成一条线（各兄弟 h-full，
-   底都落在 strip 底 y=40）。激活 tab 不挂 → 留缺口给拱门。色随 --ws-chrome-border（同上加强色，
-   与状态栏/header 分隔线统一）。 */
-[data-workspace-bg="on"] .ws-strip-line {
-  border-bottom: 1px solid var(--ws-chrome-border);
+/* 分栏拖拽把手的静止细线（会话↔文件、自动化列表↔详情…）：ResizableHandle 的 `before:bg-border` 在
+   背景图上同样被冲淡，两栏之间没了边界。只把 **inactive** 态换成加强色——hover/drag 态那两档是
+   Tailwind layered 工具类，无条件覆盖会被 unlayered 规则静默吃掉、丢掉拖拽反馈，故用 state 属性
+   精确限定。关图无此规则 → 仍是 bg-border，零回归。 */
+[data-workspace-bg="on"]
+  [data-resize-handle-state="inactive"]:not(.resize-gap)::before {
+  background-color: var(--ws-chrome-border);
 }
 
+/* ===== 分栏拖拽把手 hover/drag 的**实色** =====
+   这两档原本是 `bg-foreground/40` / `/60`（半透明）。把手盒子本身只有 1px 宽，加粗后的 5px 线
+   居中压过去 → 两侧各 2px 骑在相邻面板上，正中 1px 却是两个面板都够不到的缝，透出的是面板组
+   底下的页面底色。于是只要两栏的背景不是页面底色（会话↔文件分栏顶部那条 `bg-muted` 标签条就是
+   典型），半透明线在缝上会亮一档，整条线读成「两条竖线中间夹一道缝」（用户反馈「顶部有两个边框
+   竖线重叠」）。实色取「40%/60% foreground 压在 --background 上」的同一个合成值：页面底色上与
+   原来逐像素一致（`in srgb` 而非 oklab——alpha 合成就是在 sRGB 分量上线性插值，oklab 混出来会
+   暗一档），换到标签条那种别的底色上也不再变调，缝随之消失。随主题走：自定义属性里的 var() 是在
+   **声明它的那个元素**上代入的（不是使用处），而主题的 --foreground/--background 正是由
+   `[data-theme=…]` / `.dark` 写在根元素上的（见 appearance-provider 的 documentElement），
+   和这条 :root 同一个元素 ⇒ 深色主题、强调色主题自动跟随。要把主题挪到子树上，这两行得跟着挪。
+   color-mix 不是新依赖——Tailwind v4 的 `/40` 透明度修饰符本身就是 color-mix。 */
+:root {
+  /* 手机界面（src/components/mobile）的安全区：取系统给的 env(safe-area-inset-*)
+     与 Codeg 移动 App 报的系统栏遮挡（--native-safe-*，lib/native-shell.ts；Android
+     全面屏下 WebView 不一定给 env）中较大者。两者都给时是同一个值，不会叠加。 */
+  --safe-top: max(env(safe-area-inset-top), var(--native-safe-top, 0px));
+  --safe-right: max(env(safe-area-inset-right), var(--native-safe-right, 0px));
+  --safe-bottom: max(
+    env(safe-area-inset-bottom),
+    var(--native-safe-bottom, 0px)
+  );
+  --safe-left: max(env(safe-area-inset-left), var(--native-safe-left, 0px));
+  --resize-handle-hover: color-mix(
+    in srgb,
+    var(--foreground) 40%,
+    var(--background)
+  );
+  --resize-handle-drag: color-mix(
+    in srgb,
+    var(--foreground) 60%,
+    var(--background)
+  );
+}
+
+/* 断线提示胶囊（components/connection/connection-notice.tsx）浮在输入框上方时，会话末尾多留
+   一段可滚动的空间，最后一行能滚到胶囊之上。用滚动容器的伪元素而不是内容的内边距：内容和
+   视口的尺寸都不变，贴底跟随不会触发，画面上什么都不动。 */
+[role="log"] > div:first-of-type::after {
+  content: "";
+  display: block;
+  height: var(--connection-notice-room, 0px);
+}
+
+/* ===== 桌面工作区的 Islands 布局 =====
+   工作区底下是一层底色（canvas），会话、文件、终端、右栏、整页路由各是一座圆角的岛，
+   岛与岛之间隔一道缝（--island-gap），缝本身就是拖拽把手（ResizableHandle variant="gap"）。
+   侧栏、标签条、状态栏直接画在底色上；右栏图标栏和右栏同在一座岛里，中间一道分割线。
+
+   - 岛 = 原来内容区的 --background，岛里的组件（输入框、吸顶头、消息卡）照旧用 bg-background。
+   - 颜色全取主题色板，按层级往上走：亮色底色 --muted（改造前标签条、状态栏的颜色）、岛
+     --background；暗色底色 --background、岛 --card（见 --island-surface），和弹层 --popover
+     同一层。每套主题、明暗、自定义配色都跟着走。
+   - 岛描一圈 --border 细边（--island-edge，见下方描边一节）：底色和岛只差一档，单靠明暗
+     分不清轮廓，加深底色又显得沉；边线和卡片、分割线是同一种线。
+     var() 在声明它的元素上代入：主题变量写在根元素上，这几行也写在根元素上，所以能跟随。
+   - 缝在悬停 / 拖动时正中浮出一枚小握把（--gap-hover / --gap-drag），缝本身不染色、不画线。
+   - 岛的圆角是 --radius-xl，跟随外观里的圆角滑块（0 时是方角）。
+   - 缝用 rem，随缩放档位等比；默认是适中档，紧凑 / 宽松由 <html data-island-gap> 切换（外观设置）。 */
+:root {
+  --island-gap: 0.375rem;
+  --canvas: var(--muted);
+  /* 岛的描边。在根上代入，开背景图时岛里把 --border 换成半透明线也不影响它。 */
+  --island-edge: var(--border);
+  --gap-hover: color-mix(in oklch, var(--foreground) 22%, transparent);
+  --gap-drag: color-mix(in oklch, var(--foreground) 40%, transparent);
+  /* Under a background image: the islands' outline, and the dividers and
+     card borders inside them (see the outline rules below). */
+  --ws-island-edge: color-mix(in oklch, var(--foreground) 16%, transparent);
+  --ws-island-line: color-mix(in oklch, var(--foreground) 24%, transparent);
+}
+:root[data-island-gap="compact"] {
+  --island-gap: 0.25rem;
+}
+:root[data-island-gap="roomy"] {
+  --island-gap: 0.5rem;
+}
+/* 暗色的 --background 本身已经接近黑（L≈0.13–0.15），再往黑里压拉不开差距——岛和底色
+   几乎同色。所以暗色反过来：底色就是 --background，岛往上一层用 --card（和弹层、卡片
+   同一层，菜单浮在岛上不会显得比岛还暗）。
+   岛里的东西照旧画 --background：岛上把它指向岛色（见下），输入框、吸顶头、渐隐
+   这些都跟着岛走；编辑器画布只认 hex，由 monaco-themes 解析岛色后跟上。亮色岛色就是
+   --background。 */
+:root {
+  --island-surface: var(--background);
+}
+.dark {
+  --canvas: var(--background);
+  --island-surface: var(--card);
+}
+
+/* 岛的底色。挂在岛本身和选中的会话/文件标签上（标签的反向圆角脚见 .browser-tab-seat），
+   让标签和下面的岛是同一块颜色。
+
+   开背景图时岛是内容区，岛以外的底色是面板（和没有岛时「内容区透图、侧栏/标签条/状态栏
+   是面板」同一个定义）：根上铺图、面纱，再铺一层满窗的面板（.ws-canvas-panel：底色 ×
+   「面板不透明度」+ 磨砂）；岛自己不透明度为零，在 ::before 衬底上把同一张图和面纱按窗口
+   坐标（background-attachment: fixed）重画一遍，盖住身后的面板层，和根上那张严丝合缝。
+   图、铺法、模糊、面纱、图下的根底色由工作区根元素的 --ws-image* / --ws-veil 给出
+   （workspace/layout.tsx）。
+   - 图的模糊是衬底上的 filter，边缘会虚成半透明，所以衬底四周各放出两倍模糊半径，由岛的
+     overflow-hidden（连圆角）裁掉；挂 island-bg 的元素都是 overflow-hidden + relative。
+     模糊为 0 时（根上没有 data-ws-blur="on"，AppearanceProvider 按设置写）不挂 filter、
+     不放外圈：blur(0px) 也照样单独起一层，拖缝、滑面板时每帧重新栅格化。
+   - iOS / iPadOS 的 WebKit 不认 background-attachment: fixed（按 scroll 算），每座岛会把图
+     按自己的盒子缩放，和根上那张对不齐。根上标了 data-fixed-bg="off" 时岛不重画图，衬底
+     只铺岛的面纱，透出身后的面板层（底色 × 面板不透明度 + 磨砂）。
+   - 衬底 z-index -1，垫在岛的内容下面，不另起层叠上下文，所以溢出岛的 fixed 浮层照旧压在
+     相邻的岛上面；filter 挂在衬底上而不是岛上，岛里就地 fixed 定位的东西（终端链接菜单的
+     锚点、Monaco diff 编辑器强制打开的 fixedOverflowWidgets 悬浮窗）不会改认它当包含块。 */
+:is([data-island], .island-bg) {
+  --background: var(--island-surface);
+}
+.island-bg {
+  background-color: var(--island-surface);
+}
+[data-workspace-bg="on"] .island-bg {
+  background-color: transparent;
+  /* Clip, not hide: the backing below reaches past the island, and a hidden
+     overflow is still a scroll container — a descendant's scrollIntoView
+     (picking a tiled conversation, jumping to a failed step) would scroll
+     the whole island, header and all, into that overhang. */
+  overflow: clip;
+}
+[data-workspace-bg="on"]
+  :is(.island-bg, [data-island] .island-backdrop)::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  /* The root's own colour under the image (shows where a contained/centred
+     image leaves the window bare). Until the image has loaded the root sets
+     no variables, the image declaration drops out, and the island is plain
+     --background rather than vanishing into the canvas. */
+  background-color: var(--ws-image-base, var(--background));
+  background-image:
+    linear-gradient(var(--ws-veil), var(--ws-veil)), var(--ws-image, none);
+  background-position: center;
+  background-size: auto, var(--ws-image-size, cover);
+  background-repeat: no-repeat, var(--ws-image-repeat, no-repeat);
+  background-attachment: fixed;
+}
+[data-workspace-bg="on"][data-ws-blur="on"]:not([data-fixed-bg="off"])
+  :is(.island-bg, [data-island] .island-backdrop)::before {
+  inset: calc(var(--ws-image-blur, 0px) * -2);
+  filter: blur(var(--ws-image-blur, 0px));
+}
+[data-workspace-bg="on"][data-fixed-bg="off"]
+  :is(.island-bg, [data-island] .island-backdrop)::before {
+  background-color: var(--ws-veil, var(--background));
+  background-image: none;
+}
+/* 岛里吸顶的标题（会话详情的分组标题）：同样按窗口坐标重画岛的图和面纱，停在原位时和岛
+   一模一样，吸顶时盖住滚到它底下的行。只磨砂的话，停在原位也是横在清晰图上的一条糊带。
+   它不裁剪溢出（裁掉会切掉按钮的焦点环），所以模糊放出去的那圈由遮罩收回到标题本身——
+   遮罩在滤镜之后生效。不重画图的引擎（data-fixed-bg="off"）上衬底只有面纱，盖不住滚到
+   底下的行，标题退回磨砂。 */
+[data-workspace-bg="on"] [data-island] .island-backdrop {
+  background-color: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+[data-workspace-bg="on"][data-fixed-bg="off"] [data-island] .island-backdrop {
+  -webkit-backdrop-filter: blur(var(--ws-surface-blur));
+  backdrop-filter: blur(var(--ws-surface-blur));
+}
+[data-workspace-bg="on"][data-ws-blur="on"]:not([data-fixed-bg="off"])
+  [data-island]
+  .island-backdrop::before {
+  -webkit-mask-image: linear-gradient(#000, #000);
+  mask-image: linear-gradient(#000, #000);
+  -webkit-mask-size: calc(100% - var(--ws-image-blur, 0px) * 4)
+    calc(100% - var(--ws-image-blur, 0px) * 4);
+  mask-size: calc(100% - var(--ws-image-blur, 0px) * 4)
+    calc(100% - var(--ws-image-blur, 0px) * 4);
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+}
+/* 岛以外的面板层（只在桌面工作区开背景图时由根元素挂出）。底色、标签条、状态栏自己都是
+   透明的，透出的就是它。 */
+.ws-canvas-panel {
+  background-color: color-mix(
+    in oklch,
+    var(--canvas) calc(var(--ws-surface-alpha) * 100%),
+    transparent
+  );
+  -webkit-backdrop-filter: blur(var(--ws-surface-blur));
+  backdrop-filter: blur(var(--ws-surface-blur));
+}
+/* 岛描一圈边（--island-edge）：底色和岛只差一档明暗，轮廓要靠这条线。开背景图时图上的岛
+   只靠清晰和磨砂分开，图淡或图花时边界就没了，线换成随前景色的半透明加强色
+   （--ws-island-edge）。
+   描边画在 ::after 上（开图时 ::before 是重画的图），压在岛的内容上面，不吃指针。
+   - 分组会话的岛是上下两块（会话头 + 内容，data-island-part），各自在相接的那条边上
+     不描：伸出去的那截被岛的 overflow: clip 裁掉。
+   - 选中的标签和岛连成一块：标签描上、左、右三边（底下伸出去裁掉，脚那一截遮掉），
+     脚上沿着反向圆角描一段弧（.browser-tab-seat），标签条压住岛的最上一排像素
+     （.island-strip），岛顶上那条边在标签和脚底下就被盖住了，外轮廓是一整条线。
+     弧的圆心比脚高 1px，要往下约 2px 才走出标签的边（标签盖在脚的弧上面），所以标签
+     两侧的线比脚顶再多描 2px（遮罩停在离底 --radius-md 处，盒子本身往下伸了 2px），
+     不然高分屏上两边各露一道缺口。
+   开图时岛里的分割线、卡片边框（--border，原来是不透明的浅灰，半透明一用就看不见了）
+   一起换成随前景色的半透明加强色。 */
+[data-workspace-bg="on"] {
+  --island-edge: var(--ws-island-edge);
+}
+.island-bg::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 1px var(--island-edge);
+}
+.island-bg[data-island-part="top"]::after {
+  bottom: -2px;
+}
+.island-bg[data-island-part="bottom"]::after {
+  top: -2px;
+}
+.browser-tab-content.island-bg::after {
+  bottom: -2px;
+  -webkit-mask-image: linear-gradient(
+    #000 calc(100% - var(--radius-md)),
+    transparent 0
+  );
+  mask-image: linear-gradient(
+    #000 calc(100% - var(--radius-md)),
+    transparent 0
+  );
+}
+.island-strip {
+  position: relative;
+  z-index: 1;
+  margin-bottom: -1px;
+}
+@supports (color: color-mix(in oklch, white, transparent)) {
+  [data-workspace-bg="on"] :is([data-island], .island-bg) {
+    --border: var(--ws-island-line);
+  }
+}
+/* Inside an island a `ws-surface` (the sticky section titles of the aux
+   tabs) only blurs what scrolls under it: a panel fill of its own would read
+   as a band across the clear image the island shows. */
+[data-workspace-bg="on"] [data-island] .ws-surface {
+  background-color: transparent;
+}
+/* The sidebar's assistant set-up card: at rest, the same translucent tint as
+   the cards in a conversation (`.ws-msg-card`) instead of opaque white over
+   the image. Its selected state takes the selected rows' tint (`bg-accent` is
+   opaque). The tint is mixed on the root, from the theme's --muted: inside
+   the sidebar island --muted is itself a faint foreground wash (below), and
+   mixing that again would leave the card at half of it. */
+[data-workspace-bg="on"] {
+  --ws-msg-tint: color-mix(
+    in oklch,
+    var(--muted) calc(var(--ws-msg-alpha) * 100%),
+    transparent
+  );
+}
+[data-workspace-bg="on"]
+  .sidebar-island
+  [data-pa-roster-setup]:not(:hover, .bg-accent) {
+  background-color: var(--ws-msg-tint);
+}
+[data-workspace-bg="on"] .sidebar-island [data-pa-roster-setup].bg-accent {
+  background-color: color-mix(in srgb, var(--primary) 15%, transparent);
+}
+
+/* 岛里首行（终端标签条、驾驭工程的分区标签）左右的留白：圆角大时跟着加大，标题和按钮不会压到圆弧上。 */
+.island-px {
+  padding-inline-start: max(0.75rem, calc(var(--radius-xl) * 0.6));
+  padding-inline-end: max(0.5rem, calc(var(--radius-xl) * 0.45));
+}
+
+/* The desktop sidebar's island (below the window-chrome row, sidebar.tsx).
+   Its internals keep painting the sidebar palette (row backgrounds, the sticky
+   folder header's occluding fill, row hovers), so the palette is pointed at
+   the island's here and they follow without a class change each. Only the
+   desktop wrapper (workspace layout) carries the class, so the narrow-screen
+   drawer keeps its own colours. */
+.sidebar-island {
+  --sidebar: var(--island-surface);
+}
+/* The selected row (conversation, folder while tabs follow it, nav route,
+   assistant): a tint of the theme's primary, as the aux rail's selected tab —
+   no border, no shadow. A step deeper than the drawer's 8%, so it doesn't read
+   like a hover. */
+.sidebar-island
+  :is(.sidebar-row-selected, [data-pa-roster-bot][aria-current="page"]) {
+  /* sRGB, not oklch: mixed toward `transparent` in oklch, Chromium swings
+     a saturated primary's hue (blue came out pink). */
+  background-color: color-mix(in srgb, var(--primary) 11%, transparent);
+}
+/* Over a background image the island is see-through, so the sidebar is too:
+   hovers become a light foreground wash, and the selected row's tint deepens
+   a little to hold up over the image. */
+[data-workspace-bg="on"] .sidebar-island {
+  --sidebar: transparent;
+  --sidebar-accent: color-mix(in oklch, var(--foreground) 7%, transparent);
+  --muted: color-mix(in oklch, var(--foreground) 7%, transparent);
+}
+[data-workspace-bg="on"]
+  .sidebar-island
+  :is(.sidebar-row-selected, [data-pa-roster-bot][aria-current="page"]) {
+  background-color: color-mix(in srgb, var(--primary) 15%, transparent);
+}
+/* With no opaque fill, the sticky folder header can't hide the rows scrolling
+   under it, and an opaque band would sit on the image. Instead the list's
+   viewport is masked over exactly the band the header covers (--sticky-cover,
+   kept in step with the header by the list), so the rows vanish beneath it. */
+[data-workspace-bg="on"] .sidebar-island [data-sidebar-list-viewport] {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent var(--sticky-cover, 0px),
+    #000 var(--sticky-cover, 0px)
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent var(--sticky-cover, 0px),
+    #000 var(--sticky-cover, 0px)
+  );
+}
 /* 旧 WebKitGTK 无 color-mix 时降级为不透明（背景图仅在透明内容区透出，不崩）。 */
 @supports not (background: color-mix(in oklch, white, transparent)) {
+  /* 侧栏岛：悬停、选中行退回主题的 --accent。开图时选中行那句 color-mix 作废后是透明，
+     所以开图的选中行也要在这里点名（特异性要压过它）。 */
+  [data-workspace-bg="on"] .sidebar-island {
+    --sidebar-accent: var(--accent);
+    --muted: var(--accent);
+  }
+  .sidebar-island
+    :is(.sidebar-row-selected, [data-pa-roster-bot][aria-current="page"]),
+  [data-workspace-bg="on"]
+    .sidebar-island
+    :is(.sidebar-row-selected, [data-pa-roster-bot][aria-current="page"]) {
+    background-color: var(--accent);
+  }
+  /* 岛：缝的握把退回纯色，开图时岛不透明。岛色（亮 --background、暗 --card）本来就是
+     主题色，不用 color-mix，照旧。 */
+  :root,
+  .dark,
+  [data-workspace-bg="on"] {
+    --gap-hover: var(--border);
+    --gap-drag: var(--muted-foreground);
+  }
+  /* 开图时岛的描边是半透明的 color-mix，这里退回不透明的 --border。 */
+  [data-workspace-bg="on"] {
+    --island-edge: var(--border);
+  }
+  [data-workspace-bg="on"] .island-bg {
+    background-color: var(--background);
+  }
   /* 老引擎关掉面板 chrome 的背景模糊（背景色 color-mix 已作废回落到不透明 bg-*）。消息内表面
      现已不磨砂（只半透明染色 + 纯色 var(--border) 描边），无 backdrop-filter 可关，故不在此列。 */
   [data-workspace-bg="on"] .ws-surface,
   [data-workspace-bg="on"] .ws-surface-muted,
-  [data-workspace-bg="on"] .ws-surface-sidebar,
   [data-workspace-bg="on"] .ws-surface-card {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
@@ -1293,15 +2057,61 @@
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
-  /* 标签条拱门/平线（ws-strip-line、.browser-tab-item 的拱门 ::after / 首末 tab 补缝
-     ::after / seat 描边）只画纯色 var(--border) 边框——无 color-mix、无 backdrop-filter，
-     故不进本 @supports，老引擎照常渲染。 */
 }
 
 /* Native fallback for containers that cannot use OverlayScrollbars (e.g. virtua) */
 .scrollbar-thin {
   scrollbar-width: thin;
   scrollbar-color: var(--border) transparent;
+}
+
+/* A text field that scrolls inside its own box (a commit message): the
+   OverlayScrollbars look — a 6px rounded thumb on a clear track, 8px under the
+   pointer — instead of the platform's boxy bar, which squares off a rounded
+   field's corners. Drawn the same in both webview engines (WebKit, Chromium)
+   through their scrollbar pseudo-elements, which Chromium only honours while
+   the standard properties are unset; engines without them get those. The
+   gutter is kept, so the text does not re-wrap when the bar appears. */
+.field-scrollbar {
+  scrollbar-gutter: stable;
+}
+.field-scrollbar::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+.field-scrollbar::-webkit-scrollbar-track,
+.field-scrollbar::-webkit-scrollbar-corner {
+  background: transparent;
+}
+.field-scrollbar::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background-color: var(--border);
+  background-clip: padding-box;
+}
+.field-scrollbar::-webkit-scrollbar-thumb:hover {
+  border-width: 1px;
+  background-color: var(--muted-foreground);
+}
+@supports not selector(::-webkit-scrollbar) {
+  .field-scrollbar {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+}
+
+/* A borderless scrolling field (the Changes tab's commit box): text scrolled
+   under its 0.5rem padding fades out instead of being cut at the box's edge.
+   At rest only padding is under the fade. Not for bordered fields: the mask
+   would take their border and focus ring with it. */
+.field-fade-y {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent,
+    #000 0.5rem,
+    #000 calc(100% - 0.5rem),
+    transparent
+  );
 }
 
 /* OverlayScrollbars custom theme — 6px track, grows to 8px on hover.
@@ -1323,10 +2133,161 @@
   --os-size: 8px;
 }
 
-/* Streamdown code blocks: dark mode via shiki dual-theme CSS variables */
-.dark [data-streamdown="code-block-body"] {
-  background-color: var(--shiki-dark-bg, var(--sdm-bg, transparent)) !important;
-  color: var(--shiki-dark, var(--sdm-fg, inherit)) !important;
+/* A dialog's own scrollbar (in its rail, see DialogContent): kept off the
+   round corners along its length, and 2px in from the edge — the padding is
+   inside the strip, so it grows by 4px to keep the 6px (8px) thumb. */
+[data-slot="dialog-scrollbar-rail"] > .os-scrollbar.os-theme-codeg {
+  --os-size: 10px;
+  --os-padding-perpendicular: 2px;
+  --os-padding-axis: 1.25rem;
+}
+[data-slot="dialog-scrollbar-rail"] > .os-scrollbar.os-theme-codeg:hover {
+  --os-size: 12px;
+}
+
+/* Forge label chips. The six values come from `labelSwatch()` as inline custom
+   properties (both themes at once); this picks which set applies, because the
+   theme is a class on the root and an inline style cannot see it. Unlayered on
+   purpose — Tailwind's utilities live in a layer, so a `text-*` on the same
+   element would otherwise win and the chip would lose its own colour. */
+.forge-label {
+  background-color: var(--fl-bg);
+  color: var(--fl-fg);
+  border-color: var(--fl-border);
+}
+
+.dark .forge-label {
+  background-color: var(--fl-bg-dark);
+  color: var(--fl-fg-dark);
+  border-color: var(--fl-border-dark);
+}
+
+/* System theme, no explicit class — the same pairing the code blocks above use. */
+@media (prefers-color-scheme: dark) {
+  :root:not(.light) .forge-label {
+    background-color: var(--fl-bg-dark);
+    color: var(--fl-fg-dark);
+    border-color: var(--fl-border-dark);
+  }
+}
+
+/* Sidebar folder / folder-group TITLES painted in the folder's chosen colour.
+   Same shape as `.forge-label` above: `folderTitleTintVars()` (theme-presets.ts)
+   writes BOTH themes' values as inline custom properties and these rules pick
+   the set, because an inline style cannot see the theme class on the root — and
+   because picking in JS would flash the light colour on every cold start in dark
+   mode. The colour deliberately lands on the title TEXT ONLY; the row around it
+   (hover pill, badges, and every conversation card under it) stays on the app
+   theme. Unlayered like the chips, so it beats a Tailwind `text-*` utility if
+   the two ever meet on one element. */
+.folder-title-tint {
+  color: var(--folder-title-light);
+}
+
+.dark .folder-title-tint {
+  color: var(--folder-title-dark);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(.light) .folder-title-tint {
+    color: var(--folder-title-dark);
+  }
+}
+
+/* The forge workbench's "a request is out" sweep (see `PendingBar`). Its own
+   keyframes rather than an animation utility: the travel is expressed in the
+   SWEEP's width, not the track's, so it has to run from fully off one edge
+   (-100%) to fully off the other (300% of a one-third-wide element). Not gated
+   on `prefers-reduced-motion` — it is the only thing on the page that says a
+   slow forge is still answering, and it moves along one axis at a constant
+   rate. */
+@keyframes forge-progress {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+
+.forge-progress {
+  animation: forge-progress 1.1s linear infinite;
+}
+
+/* Streamdown code blocks: one card.
+   Streamdown 2.7 renders the block as a padded `bg-sidebar` card (`rounded-xl
+   border p-2 gap-2`) holding a header row, a floating actions chip with a
+   frame of its own, and a body that is a second bordered card (`rounded-md
+   border bg-background p-4`). Lay it back to a single card: the root keeps
+   its rounded border and clips the corners, the header is a muted title bar
+   with the language on the left and the actions centred on its right, and
+   the body sits flush beneath it. */
+[data-streamdown="code-block"] {
+  --sd-code-header-height: 2.5rem;
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: transparent;
+}
+
+[data-streamdown="code-block-header"] {
+  height: var(--sd-code-header-height);
+  padding-inline: 0.75rem;
+  background-color: color-mix(in oklch, var(--muted) 80%, transparent);
+}
+
+/* A fence that names no language leaves the bar's language label empty, and
+   the bar bare on its left. A code glyph takes the label's place there: lucide
+   `code`, the icon of a script step, as big as the actions' icons across
+   the bar (so as heavy a stroke), in the bar's own ink. */
+[data-streamdown="code-block-header"] > span:empty::before {
+  content: "";
+  display: block;
+  width: 1rem;
+  height: 1rem;
+  background-color: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m16 18 6-6-6-6'/%3E%3Cpath d='m8 6-6 6 6 6'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m16 18 6-6-6-6'/%3E%3Cpath d='m8 6-6 6 6 6'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+
+/* The actions chip hangs off an `absolute top-2 right-2` positioner. Stretch
+   that over the title bar so the chip centres on it, inset like the language
+   label, and drop the chip's frame: it sits on the bar now. */
+[data-streamdown="code-block"]
+  > div:has(> [data-streamdown="code-block-actions"]) {
+  top: 0;
+  right: 0.75rem;
+  height: var(--sd-code-header-height);
+}
+
+[data-streamdown="code-block-actions"] {
+  padding: 0;
+  border: 0;
+  background-color: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+/* The body keeps Streamdown's own `bg-background p-4`, in both themes: there
+   is no shiki background to paint. With two themes shiki reports the block
+   background as one compound string (`#fff;--shiki-dark-bg:#24292e`), which
+   Streamdown writes into `--sdm-bg` whole; a custom property cannot hold a
+   top-level `;`, so the browser drops it and `--shiki-dark-bg` never exists.
+   The rule that used to read it here only ever resolved to `transparent`. */
+[data-streamdown="code-block-body"] {
+  border: 0;
+  border-radius: 0;
+}
+
+/* Token colours. Shiki sets each token's colours as separate properties, so
+   these do arrive: `--sdm-c` (light) and `--shiki-dark`. 2.7 paints the light
+   one with its own `text-[var(--sdm-c,inherit)]`, a class from node_modules
+   our Tailwind scan never generates, so without this rule every token drew in
+   the plain text colour. */
+[data-streamdown="code-block-body"] code > span > span {
+  color: var(--sdm-c, inherit);
 }
 
 .dark [data-streamdown="code-block-body"] code > span > span {
@@ -1334,14 +2295,6 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not(.light) [data-streamdown="code-block-body"] {
-    background-color: var(
-      --shiki-dark-bg,
-      var(--sdm-bg, transparent)
-    ) !important;
-    color: var(--shiki-dark, var(--sdm-fg, inherit)) !important;
-  }
-
   :root:not(.light) [data-streamdown="code-block-body"] code > span > span {
     color: var(--shiki-dark, var(--sdm-c, inherit)) !important;
   }
@@ -1359,13 +2312,69 @@
   display: inline;
 }
 
-/* Streamdown table overrides */
-[data-streamdown="table-wrapper"] {
-  position: relative;
+/* GFM task lists. remark-gfm marks a task item `task-list-item` and puts its
+   checkbox first in it (in its first paragraph, in a loose list). The checkbox
+   is the item's marker, so the bullet our inside-positioned lists would draw
+   beside it goes, and the box keeps a marker's room from the text. Plain items
+   in the same list keep their bullets. */
+[data-streamdown="list-item"].task-list-item {
+  list-style-type: none;
 }
 
-/* Toolbar: float over table top-right, no vertical space */
-[data-streamdown="table-wrapper"] > div:first-child:has(button) {
+[data-streamdown="list-item"].task-list-item > input[type="checkbox"],
+[data-streamdown="list-item"].task-list-item
+  > p:first-child
+  > input[type="checkbox"]:first-child {
+  margin-inline-end: 0.5em;
+  vertical-align: middle;
+}
+
+/* A plan in its card is a document inside the reply, often inside the
+   timeline: its headings step down from a reply's own (Streamdown's 1.875rem
+   h1 would tower over the 0.875rem text around the card). */
+.plan-markdown [data-streamdown="heading-1"] {
+  font-size: 1.125rem;
+  line-height: 1.75rem;
+}
+
+.plan-markdown [data-streamdown="heading-2"] {
+  font-size: 1rem;
+  line-height: 1.5rem;
+}
+
+.plan-markdown
+  :is(
+    [data-streamdown="heading-3"],
+    [data-streamdown="heading-4"],
+    [data-streamdown="heading-5"],
+    [data-streamdown="heading-6"]
+  ) {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+}
+
+/* Streamdown table overrides.
+   Streamdown 2.7 makes the wrapper a card of its own (`rounded-lg border
+   bg-sidebar p-2 gap-2`) around a scroll container it frames again
+   (`rounded-md border bg-background`), which draws two nested borders. Only
+   the scroll container is the card here (below), so the wrapper goes back to a
+   plain box. The wrapper inside the fullscreen view carries none of this, so
+   the reset is a no-op there. */
+[data-streamdown="table-wrapper"] {
+  position: relative;
+  gap: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+}
+
+/* Toolbar: float over table top-right, no vertical space. Inline tables only:
+   the fullscreen view (`table-fullscreen`, portaled to <body>) reuses the
+   wrapper attribute, and floating its toolbar there lifts the exit button
+   above the top of the screen. */
+[data-streamdown="table-wrapper"]:not([data-streamdown="table-fullscreen"] > *)
+  > div:first-child:has(button) {
   position: absolute;
   top: -2rem;
   right: 0;
@@ -1374,10 +2383,53 @@
 
 /* 表格圆角卡片化（与背景图无关，始终生效·点③·参考委派卡）：把圆角 + 边框挂在滚动容器
    （直接包着 <table> 的 overflow-x-auto div）——它已有 overflow(auto)，border-radius 会把表格裁到
-   圆角；复制工具条是 table-wrapper 的兄弟、不在此容器内，故不被裁（无需搬动）。 */
+   圆角；复制工具条是 table-wrapper 的兄弟、不在此容器内，故不被裁（无需搬动）。底色透明：
+   2.7 给它加了不透明的 bg-background，会把开图时 thead/tbody 的半透明染色垫成实底。 */
 [data-streamdown="table-wrapper"] > div:has(> [data-streamdown="table"]) {
-  border-radius: 0.5rem;
+  border-radius: var(--radius-md);
   border: 1px solid var(--border);
+  background-color: transparent;
+}
+/* 表体浅染色：2.7 去掉了 tbody 自带的 bg-muted/40，补回来让表体仍比表头浅一级（关图时的
+   底色；开图走上方 [data-workspace-bg="on"] 的半透明规则，选择器更具体，照样压过这条）。 */
+[data-streamdown="table-body"] {
+  background-color: color-mix(in oklch, var(--muted) 40%, transparent);
+}
+/* 表头/表体分隔线：行内表格靠 2.7 给 <table> 的 divide-y 画出，全屏视图的 <table> 没有这个类、
+   只剩底色区分。这里统一补上（与 divide-y 同样跳过末尾子元素：只有表头的表格不画，免得和卡片
+   底边叠成双线）。 */
+[data-streamdown="table-header"]:not(:last-child) {
+  border-bottom: 1px solid var(--border);
+}
+/* 全屏表格（2.7 的 table-fullscreen）：滚动容器是 flex-1 + p-4 pt-0，上面那条卡片边框会沿着
+   整块屏幕画框、表格缩在框里。改成贴着表格：去掉内边距换成外边距，按内容高度撑开。
+   高度不设上限（行内表格的 tableMaxHeight 同样关掉）：卡片不再缩到一屏、在卡片内竖向滚动，
+   而是整个全屏层竖向滚动；卡片只管横向滚动。工具条（复制/下载/退出）贴在顶部不随之滚走。
+   表头的 sticky 以卡片为滚动容器，卡片不再竖向滚动后表头随表格一起滚走。 */
+[data-streamdown="table-fullscreen"] {
+  overflow-y: auto;
+}
+/* flex: none——否则它在全屏层（flex 列）里会被压回 100% 高，表格溢出它，粘顶的工具条
+   随它的底边一起滚走。 */
+[data-streamdown="table-fullscreen"] > [data-streamdown="table-wrapper"] {
+  flex: none;
+  height: auto;
+  min-height: 100%;
+}
+[data-streamdown="table-fullscreen"]
+  > [data-streamdown="table-wrapper"]
+  > div:first-child:has(button) {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background-color: var(--background);
+}
+[data-streamdown="table-fullscreen"]
+  > [data-streamdown="table-wrapper"]
+  > div:has(> [data-streamdown="table"]) {
+  flex: none;
+  margin: 0 1rem 1rem;
+  padding: 0;
 }
 /* 表格自带外边框归 0，避免与容器边框双线；内部行线（tr border-b / tbody divide-y）保留。 */
 [data-streamdown="table"] {
@@ -1424,22 +2476,30 @@
 }
 
 /* Streamdown mermaid: keep diagrams crisp when zoomed.
-   The pan/zoom container applies `transform: scale()` together with an inline
-   `will-change: transform`. That pins it to a composited layer rasterized once
-   at 1x, and the GPU then upscales that bitmap on zoom — in WKWebView (Tauri)
-   this blurs the whole SVG (shapes + labels), worst at max zoom. Dropping
-   will-change lets the browser repaint the SVG vectors at the actual zoom level.
-   The component's inline style is not !important, so this rule wins the cascade.
-   Covers both the inline and fullscreen views (both render the same container). */
+
+   FALLBACK ONLY. Every `<Streamdown>` in the app installs `mermaidComponents`
+   (see components/ai-elements/mermaid-block.tsx), which claims ```mermaid
+   fences before Streamdown's own renderer ever sees them — precisely because
+   the problems below cannot be fixed properly from a stylesheet. This rule
+   stays for a consumer that forgets to install it.
+
+   Streamdown's pan/zoom container applies `transform: scale()` with an inline
+   `will-change: transform` AND a 150ms `transition-transform`. Either one pins
+   the element to a composited layer rasterized once at 1x, which the GPU then
+   upscales — in WKWebView (Tauri) that blurs the whole SVG, shapes and labels
+   alike. The transition is the worse half during a drag: every pointermove
+   restarts it, so the layer never leaves the compositor and the diagram smears
+   as it moves. Dropping both makes the browser repaint the vectors at the real
+   zoom level. The inline styles are not `!important`, so these win the cascade.
+   Covers the inline and fullscreen views alike (same container in both). */
 [data-streamdown="mermaid"] [role="application"] {
   will-change: auto !important;
+  transition: none !important;
 }
 
-/* Tool collapsible: fade-in on expand (height must change instantly for virtualizer) */
-.tool-collapsible-content[data-state="open"] > * {
-  animation: tool-content-fade 150ms ease-out;
-}
-
+/* A fade for content that appears under a timeline row without moving it
+   (a running command's live tail, a thought's first text): opacity only, so
+   the row's height changes at once and the virtual list measures it right. */
 @keyframes tool-content-fade {
   from {
     opacity: 0;
@@ -1449,59 +2509,902 @@
   }
 }
 
-/* Welcome-page quick actions: single-row seamless marquee. The motion is driven
-   by a JS requestAnimationFrame loop (see quick-actions.tsx) that sets the track
-   transform every frame — NOT a CSS animation. A CSS transform animation gets
-   composited, and on hover-pause WebKit reverts to the (slightly-behind)
-   main-thread clock, snapping the row backwards; setting the transform
-   explicitly each frame means pausing just stops updating, so it freezes in
-   place. CSS here only does the visuals + the reduced-motion fallback. */
+/* Reply fold body — the activity header's progress section
+   (`CompletedTurnContent`). Unlike the row fades above, this one DOES
+   animate its height: it is the one fold per reply the reader toggles by hand,
+   and the answer below reading as pushed down / pulled back up is the whole
+   point of the affordance.
 
-/* Both-edge fade so bars scroll in/out softly instead of clipping at a hard
-   border. Background-agnostic (masks the content itself, not an overlay). */
-.qa-marquee-viewport {
-  -webkit-mask-image: linear-gradient(
-    to right,
-    transparent,
-    #000 1.5rem,
-    #000 calc(100% - 1.5rem),
-    transparent
-  );
-  mask-image: linear-gradient(
-    to right,
-    transparent,
-    #000 1.5rem,
-    #000 calc(100% - 1.5rem),
-    transparent
-  );
+   Driven by `grid-template-rows: 0fr ↔ 1fr`, never by a measured pixel height.
+   `instant-collapsible` exists precisely because Radix measured content height
+   on every open-on-mount and turned a long history into a forced-layout storm;
+   this keeps that promise — no JS reads layout, the engine interpolates the
+   track. The single child carries the clipping (and all the padding, so the
+   collapsed track really reaches zero instead of stalling at its own padding).
+
+   Kept as a CSS animation rather than a transition because `instant-collapsible`
+   holds closing content mounted by watching `animationName` / `animationend`. */
+.reply-fold-body {
+  display: grid;
+  grid-template-rows: 1fr;
 }
 
-/* Reduced motion: the rAF loop bails, so drop the transform and turn the
-   viewport into a normal horizontal scroller with the duplicate copy hidden. */
-@media (prefers-reduced-motion: reduce) {
-  .qa-marquee-viewport {
-    overflow-x: auto;
+.reply-fold-body > * {
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* easeOutCubic opening (the body decelerates into place as it pushes the answer
+   down) against easeInCubic closing (it accelerates away as it folds up). A
+   single sharp ease-out on both ends made the open read as a snap.
+
+   The enter animation is opt-in via `.reply-fold-enter`, which the component
+   adds only for a real closed→open toggle. A body that MOUNTS open — the row
+   key flipping at settlement, the detail refetch, the virtualizer recycling the
+   row — must paint expanded rather than replay the unfold. The exit animation
+   is unconditional: it is what unmounts the content. */
+.reply-fold-body[data-state="open"].reply-fold-enter {
+  animation: reply-fold-open 200ms cubic-bezier(0.33, 1, 0.68, 1);
+}
+
+.reply-fold-body[data-state="closed"] {
+  animation: reply-fold-close 160ms cubic-bezier(0.32, 0, 0.67, 0) forwards;
+}
+
+@keyframes reply-fold-open {
+  from {
+    grid-template-rows: 0fr;
+    opacity: 0;
   }
-  .qa-marquee-track > [data-qa-clone] {
+  to {
+    grid-template-rows: 1fr;
+    opacity: 1;
+  }
+}
+
+@keyframes reply-fold-close {
+  from {
+    grid-template-rows: 1fr;
+    opacity: 1;
+  }
+  to {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+}
+
+/* Reduced motion: snap. The close animation still has to RUN (it is what
+   unmounts the content — see the `animationend` presence check in
+   `instant-collapsible`), so shorten it to a single frame rather than removing
+   it, and drop the height travel so nothing slides. */
+@media (prefers-reduced-motion: reduce) {
+  .reply-fold-body[data-state="open"].reply-fold-enter {
+    animation: none;
+  }
+  .reply-fold-body[data-state="closed"] {
+    animation: reply-fold-close 1ms linear forwards;
+  }
+}
+
+/* ===== Activity timeline（执行过程时间线，components/message/activity）=====
+   Left rail: a 2rem column with a 1px line down it and a 1.25rem status ring
+   per row. The line is drawn as SEGMENTS between rings (each row's
+   ::before runs from just under its own ring to just above the next row's)
+   rather than one line behind opaque rings, so nothing has to paint a backdrop
+   — the rail stays transparent over a workspace background image. Pure CSS,
+   no measuring: the last row has a segment only beside a body under its line
+   (`data-body`, set by the row). A list that folds away — a reply's open
+   steps, an open group's members — ends on a foot (timeline-foot.tsx): the
+   turning ring while its steps go on (`data-marker="working"`), then a row
+   that folds it (`data-marker="foot"`). Its last step, then, is no longer
+   last, and that step's segment runs down to the foot as to a ring: the
+   foot's ring sits where a ring of the list would.
+
+   Geometry (rem, so it follows the app zoom): the column is 2rem wide and the
+   ring — 1.25rem across, the widest mark — starts flush with its left edge, so
+   the rail runs down its centre at 0.625rem and the words start 0.75rem past
+   the ring, as they do in a group (below). Vertically a row's first line is
+   1.5rem tall with 0.125rem of padding above it, so its centre — and the
+   ring's — sits at 0.875rem; the ring spans 0.25rem–1.5rem down the row.
+   Segments keep a 0.125rem gap to the rings on both ends. A row marked `data-marker="dot"` (prose between
+   steps) carries a 0.375rem dot on the line instead of a ring. */
+.activity-timeline {
+  --activity-gap: 0.5rem;
+  position: relative;
+}
+
+/* `text-align: start` on the rows: the UA gives <li> `-webkit-match-parent`,
+   which turns the list's logical `start` into a physical `right` under RTL —
+   and that inherits through `dir="ltr"`, so code and paths in a row's detail
+   would hug the right edge in Arabic. */
+.activity-item {
+  position: relative;
+  padding-inline-start: 2rem;
+  text-align: start;
+}
+
+/* Spaced from the row before it — keyed on position, not written as
+   `.activity-item + .activity-item`: with an adjacent-sibling rule on the
+   list, Chrome restyles every row in it whenever one leaves from the middle,
+   which a long reply's fold does on each new step while it streams. */
+.activity-item:not(:first-child) {
+  margin-top: var(--activity-gap);
+}
+
+.activity-item::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: calc(0.625rem - 0.5px);
+  top: 1.625rem;
+  bottom: calc(-1 * (var(--activity-gap) + 0.125rem));
+  width: 1px;
+  background: var(--activity-rail);
+}
+
+.activity-item[data-marker="dot"]::before {
+  top: 1.125rem;
+}
+
+/* A stretch of a long list's rows that is not drawn (`use-timeline-window.ts`):
+   no ring of its own, so its segment runs on from the one above — which stops
+   0.125rem into it, as it would into a row — to the row below. */
+.activity-item[data-marker="spacer"]::before {
+  top: 0.125rem;
+}
+
+/* The last row: a segment only beside a body under its line — an open panel,
+   prose, a card (`data-body`); a folded row ends the rail at its ring. The
+   segment ends a little further above the row's bottom edge than a one-line
+   row reaches below the segment's top (0.125rem for a ring row, 0.375rem for
+   a line of prose), so a one-line note gets none either. */
+.activity-item:last-child::before {
+  bottom: 0.25rem;
+}
+
+.activity-item[data-marker="dot"]:last-child::before {
+  bottom: 0.4375rem;
+}
+
+.activity-item:last-child:not([data-body])::before {
+  content: none;
+}
+
+/* The incoming segment of a dot row: the segment above it — the previous
+   row's, or the one a list under the header runs down from it (below) — stops
+   0.125rem into this one (it was sized for a ring at 0.25rem); this fills the
+   rest of the way down to the dot. */
+.activity-item[data-marker="dot"]:not(:first-child)::after,
+.activity-timeline[data-headed]
+  > .activity-item[data-marker="dot"]:first-child::after {
+  content: "";
+  position: absolute;
+  inset-inline-start: calc(0.625rem - 0.5px);
+  top: 0.125rem;
+  height: 0.5rem;
+  width: 1px;
+  background: var(--activity-rail);
+}
+
+/* A reply's list under its header capsule (`data-headed`, set by the turn).
+   It starts a row's gap plus 0.25rem below the capsule — as if the capsule's
+   edge were the bottom of a ring on a row before it — so the first ring sits
+   as far under the capsule (1rem) as a ring under the one before. The rail
+   runs up to that edge as that row's segment would, down to 0.125rem above
+   the first ring — or, when prose comes first, on into its dot by the dot's
+   incoming segment. The list draws it, not its first row: it stands while
+   rows join, the first one too — a reply with nothing in it yet is this list
+   with its foot alone, the turning ring where the first step will go. */
+.activity-timeline[data-headed] {
+  padding-top: calc(var(--activity-gap) + 0.25rem);
+}
+
+.activity-timeline[data-headed]::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: calc(0.625rem - 0.5px);
+  top: 0;
+  height: calc(var(--activity-gap) + 0.375rem);
+  width: 1px;
+  background: var(--activity-rail);
+}
+
+/* Rows inside an expanded group: indented into the content column, with a
+   marker column of their own on a dashed sub-rail, and spaced like the rows
+   around the group — the same gap, the same 0.125rem above and below the line
+   (centre 0.875rem), the words the same 0.75rem past the ring (a 1rem ring in
+   a 1.75rem column). A child ring is 1rem (0.375rem–1.375rem), a child
+   dot 0.375rem (0.6875rem–1.0625rem). Like the main rail, a segment stops
+   0.125rem short of the next marker — the group's foot included. */
+.activity-children {
+  position: relative;
+  margin-top: 0.125rem;
+}
+
+.activity-child {
+  position: relative;
+  padding-inline-start: 1.75rem;
+  text-align: start;
+}
+
+.activity-child:not(:first-child) {
+  margin-top: var(--activity-gap);
+}
+
+/* A group's foot after dot members (an explore group's reads): a dot's
+   segment reaches 0.3125rem further into the next row than a ring member's,
+   so the foot starts that much lower, its ring as far under the segment as a
+   ring member's. */
+.activity-child[data-after="dot"]:not(:first-child) {
+  margin-top: calc(var(--activity-gap) + 0.3125rem);
+}
+
+.activity-child::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: calc(0.5rem - 0.5px);
+  border-inline-start: 1px dashed var(--activity-rail);
+}
+
+.activity-child[data-marker="ring"]::before {
+  top: 1.5rem;
+  bottom: calc(-1 * (var(--activity-gap) + 0.25rem));
+}
+
+.activity-child[data-marker="dot"]::before {
+  top: 1.1875rem;
+  bottom: calc(-1 * (var(--activity-gap) + 0.5625rem));
+}
+
+/* A stretch of a long run of members not drawn (`use-timeline-window.ts`):
+   its dashed segment runs on from the one above to the member below, as a
+   ring member's would — or, among dot members (`data-dots`), as theirs. */
+.activity-child[data-marker="spacer"]::before {
+  top: 0.25rem;
+  bottom: calc(-1 * (var(--activity-gap) + 0.25rem));
+}
+
+.activity-child[data-marker="spacer"][data-dots]::before {
+  top: 0.5625rem;
+  bottom: calc(-1 * (var(--activity-gap) + 0.5625rem));
+}
+
+.activity-child[data-marker="ring"]:last-child::before {
+  bottom: 0.3125rem;
+}
+
+.activity-child[data-marker="dot"]:last-child::before {
+  bottom: 0.625rem;
+}
+
+.activity-child:last-child:not([data-body])::before {
+  content: none;
+}
+
+/* A live list's rail grows down to the steps that join it rather than
+   appearing at once. `use-rail-growth.ts` marks, while the list is live, a row
+   that joined (`data-rail-enter`) and the row that was last before it
+   (`data-rail-extend`), and clears the marks once they have run. A new
+   row's segment — down to the next row, or to the foot of the list — and a
+   dot's incoming one grow from the top, and so does the segment
+   the last row gains once a row follows it. A last row with a body already
+   had a segment beside it (`data-rail-body`, noted as the rows join): only
+   the part past its line grows, the clip let out from where the segment
+   stopped. The rows one join touched take their turn top to bottom (the hook
+   holds each one's growth back a little longer), so the rail draws down
+   through them. The rail up to the header is the list's own and stands as
+   it is; a reply's first words, joining under it, grow their dot's incoming
+   segment on from it. Transform and clip only, so no row changes size under
+   the virtual list. */
+@keyframes activity-rail-grow {
+  from {
+    transform: scaleY(0);
+  }
+}
+
+@keyframes activity-rail-extend {
+  from {
+    clip-path: inset(0 0 var(--activity-rail-extension) 0);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .activity-item[data-rail-enter]::before,
+  .activity-item[data-rail-enter][data-marker="dot"]:not(:first-child)::after,
+  .activity-timeline[data-headed]
+    > .activity-item[data-rail-enter][data-marker="dot"]:first-child::after,
+  .activity-item[data-rail-extend]:not(
+      [data-rail-enter],
+      [data-rail-body]
+    )::before,
+  .activity-child[data-rail-enter]::before,
+  .activity-child[data-rail-extend]:not(
+      [data-rail-enter],
+      [data-rail-body]
+    )::before {
+    transform-origin: top;
+    animation: activity-rail-grow 0.26s cubic-bezier(0.33, 1, 0.68, 1) backwards;
+  }
+
+  .activity-item[data-rail-extend][data-rail-body]:not(
+      [data-rail-enter]
+    )::before,
+  .activity-child[data-rail-extend][data-rail-body]:not(
+      [data-rail-enter]
+    )::before {
+    animation: activity-rail-extend 0.26s cubic-bezier(0.33, 1, 0.68, 1)
+      backwards;
+  }
+
+  /* How much further the segment reaches once a row follows: from a last
+     row's `bottom` to a middle row's, per marker. */
+  .activity-item[data-rail-extend]::before {
+    --activity-rail-extension: calc(var(--activity-gap) + 0.375rem);
+  }
+  .activity-item[data-rail-extend][data-marker="dot"]::before {
+    --activity-rail-extension: calc(var(--activity-gap) + 0.5625rem);
+  }
+  .activity-child[data-rail-extend]::before {
+    --activity-rail-extension: calc(var(--activity-gap) + 0.5625rem);
+  }
+  .activity-child[data-rail-extend][data-marker="dot"]::before {
+    --activity-rail-extension: calc(var(--activity-gap) + 1.1875rem);
+  }
+}
+
+/* A row's panel that closes by itself — a group folding once the reply has
+   moved past it (`slideShut`, activity-row.tsx) — slides shut rather than
+   vanishing, so what follows it rises instead of jumping, on a grid track like
+   the reply's own fold: no layout read, the engine interpolates the track. The
+   row holds the panel mounted until the animation ends; with no animation
+   (reduced motion, chat animations off) it drops it at once. */
+@media (prefers-reduced-motion: no-preference) {
+  .activity-detail-shut {
+    display: grid;
+    grid-template-rows: 1fr;
+    animation: activity-detail-shut 0.24s cubic-bezier(0.65, 0, 0.35, 1)
+      forwards;
+  }
+
+  /* The panel's one child. In flow its margins collapsed into the panel's
+     own; a grid item's do not, so they go — the track would start taller and
+     never reach zero. */
+  .activity-detail-shut > * {
+    min-height: 0;
+    margin-block: 0;
+    overflow: hidden;
+  }
+}
+
+@keyframes activity-detail-shut {
+  to {
+    grid-template-rows: 0fr;
+    margin-top: 0;
+    margin-bottom: 0;
+    opacity: 0;
+  }
+}
+
+/* Figures and short labels the timeline sets in the monospace face (the
+   header summary, a row's end column, a detail box's footer). Words in a
+   script the monospace stack has no glyphs for — CJK, Arabic — fall back to a
+   letter-spaced substitute that reads badly, so those languages keep the
+   interface face. */
+.activity-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+:lang(zh) .activity-mono,
+:lang(ja) .activity-mono,
+:lang(ko) .activity-mono,
+:lang(ar) .activity-mono {
+  font-family: var(--font-sans);
+}
+
+/* A row that opens (the header button of `ActivityRow`, of a delegation
+   check, of a codeg tool or question record laid out as a row, of a goal),
+   pointed at or
+   focused: its grey words — label, description, command, path, figure, the
+   chevron — and the grey glyph in its ring (`RailIcon`'s `data-quiet`) darken
+   to the foreground, as the fold row at the foot of a list does
+   (`TimelineFoot`). What has a colour of its own keeps it: a tone (a diff's
+   counts, a failure, an amber wait), the shimmer of a running label, a name
+   already in the foreground, an agent's logo; the ring itself stays, as the
+   foot's does.
+   The ring is the row's marker (`.activity-marker`), beside the header and
+   not in it, so it is found from the row: the nearest row holding the button
+   — not a row whose panel holds a nested row that does. The timeline marks
+   that row as the button is pointed at or focused (`use-row-pointing.ts`):
+   found with `:has()` instead, every row that joined a list — a group's
+   member, a step under a goal — restyled the whole row around it, all its
+   members with it, on each step. Hover only where there is a pointer that
+   hovers, as Tailwind's `hover:` does, so a tap does not leave the row lit. */
+@media (hover: hover) {
+  .activity-row-toggle:hover
+    :is(.text-activity-secondary, .text-muted-foreground),
+  :is(.activity-item, .activity-child)[data-row-pointed]
+    > .activity-marker
+    [data-quiet] {
+    color: var(--foreground);
+  }
+}
+.activity-row-toggle:focus-visible
+  :is(.text-activity-secondary, .text-muted-foreground),
+:is(.activity-item, .activity-child)[data-row-focused]
+  > .activity-marker
+  [data-quiet] {
+  color: var(--foreground);
+}
+
+/* A row's figure (`RowFigure`) takes the line's room past the label and runs a
+   faint dashed line across it, up to the figure, so a figure at the far end
+   of a wide row still reads as its label's. None when the figure shows
+   nothing: empty (a step with nothing to count), or only the running word,
+   which shows only under reduced motion (`hidden motion-reduce:inline`). */
+.activity-figure::before {
+  content: "";
+  flex: 1 1 0;
+  min-width: 0;
+  border-top: 1px dashed var(--activity-rail);
+}
+
+.activity-figure:empty::before {
+  display: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .activity-figure:has(> .hidden:only-child)::before {
     display: none;
   }
 }
 
-/* Workspace panel show/hide slide. Toggling the left sidebar, right aux panel,
-   or bottom terminal recomputes the react-resizable-panels layout and snaps
-   each panel's `flex-grow` (0 ↔ N). FolderWorkspaceShell tags the affected
-   panel group with `.panel-slide-animating` for the duration of the toggle
-   only — never during handle drags or container/window resizes — so the
-   neighboring panes get pushed smoothly instead of jumping. The `>` child
-   combinator scopes the transition to the group's own panels, so a horizontal
-   (sidebar/aux) toggle never animates the nested vertical (terminal) group,
-   and vice versa. */
-.panel-slide-animating > [data-panel] {
-  transition: flex-grow 240ms ease-out;
+/* Muted text with a highlight in the theme's colour sweeping across it, for
+   the live label of a running step (`ShimmerText` / `ShimmerLight`).
+
+   Moved by transforms only, so the compositor runs it and nothing in the page
+   is restyled or repainted while a step runs. A gradient swept across
+   `background-clip: text` cannot be composited: it restyled and repainted
+   the label every frame (one label, ~85 ms of CPU a second in WKWebView).
+
+   The label keeps its text, in the muted colour. Over it, a copy in the
+   accent colour (the light's `::before`, generated from `data-text`, so the
+   page holds the words once) is seen through a band of a mask. The light
+   slides across, its copy slides back by as much: the copy stays on the
+   label, only the band moves.
+
+   Geometry, as the gradient had it (W = the label's width): a band 0.5W wide
+   fading out from a peak in its middle, the peak going from -0.25W to 1.25W
+   in a turn. Light and copy are both the label's box — the band is the
+   mask's 25%–75%, the light goes -75% → 75%, the copy 75% → -75%. They are
+   the same box on purpose: WebKit resolves a percentage translate against
+   the box's pixel-snapped size, and a light half as wide as its copy went
+   84px against the copy's -85.5px — the copy slid off the label as the
+   light crossed it. Physical `left`: the light runs left to right in either
+   direction, as the gradient did.
+
+   The label must have no inline padding (the copy starts at its padding
+   edge), be as wide as its words (the light crosses the whole box: one
+   stretched across a row lit its words for a sixth of the turn and empty
+   space the rest) and, to be cut with an ellipsis, be the box that
+   truncates. */
+.activity-shimmer {
+  position: relative;
+  color: var(--muted-foreground);
+  /* Holds the light in, adding nothing scrollable to the page. Of the ways
+     to clip, the one that changes nothing else: `overflow: clip` puts an
+     inline-block's baseline at its bottom edge in WebKit (the line jumps
+     2px), `contain: paint` makes the label a layer that Chrome blurs at a
+     fractional x, and `clip-path` leaves the light widening a scroll box. */
+  overflow-x: clip;
+}
+
+/* A box to hold the light — a flex item is one already; this is for a label
+   in running text. Layered, so a display utility on the label still wins. */
+@layer components {
+  span.activity-shimmer {
+    display: inline-block;
+    max-width: 100%;
+  }
+}
+
+.activity-shimmer-light {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  overflow: hidden;
+  /* On to the copy: a truncated label's copy ends in the same ellipsis. */
+  text-overflow: inherit;
+  pointer-events: none;
+  user-select: none;
+  -webkit-mask-image: linear-gradient(
+    90deg,
+    transparent 25%,
+    #000 50%,
+    transparent 75%
+  );
+  mask-image: linear-gradient(
+    90deg,
+    transparent 25%,
+    #000 50%,
+    transparent 75%
+  );
+  /* Where a turn starts, the band off the label: where it rests when the
+     chat's animations are off (`[data-chat-animations="off"]`). */
+  transform: translateX(-75%);
+  animation: activity-shimmer-light 1.6s linear infinite;
+}
+
+.activity-shimmer-light::before {
+  content: attr(data-text);
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  overflow: hidden;
+  white-space: inherit;
+  text-overflow: inherit;
+  color: var(--activity-accent);
+  transform: translateX(75%);
+  animation: activity-shimmer-copy 1.6s linear infinite;
+}
+
+@keyframes activity-shimmer-light {
+  from {
+    transform: translateX(-75%);
+  }
+  to {
+    transform: translateX(75%);
+  }
+}
+
+@keyframes activity-shimmer-copy {
+  from {
+    transform: translateX(75%);
+  }
+  to {
+    transform: translateX(-75%);
+  }
+}
+
+/* Held off the label (`ShimmerLight still`): the chat's animations are off
+   for a label the chat's motion scope does not reach. */
+.activity-shimmer-light[data-still],
+.activity-shimmer-light[data-still]::before {
+  animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .panel-slide-animating > [data-panel] {
+  .activity-shimmer-light {
+    display: none;
+  }
+}
+
+/* A detail box's scroll body fades out at whichever edge has more content
+   beyond it; the class and attributes go on its OverlayScrollbars viewport,
+   set by the box while it is open, so the overlay scrollbar stays crisp — or
+   on each part's that scrolls itself in a box that does not (`DetailScroll`,
+   a half of a side-by-side diff). */
+.activity-detail-viewport[data-overflow="end"] {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 1.5rem), transparent);
+}
+.activity-detail-viewport[data-overflow="start"] {
+  mask-image: linear-gradient(to top, #000 calc(100% - 1.5rem), transparent);
+}
+.activity-detail-viewport[data-overflow="both"] {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent,
+    #000 1.5rem,
+    #000 calc(100% - 1.5rem),
+    transparent
+  );
+}
+
+/* Inside a detail box the surface is darker than the page, so secondary text
+   (labels, line numbers, footers — the box's own and the components it hosts)
+   takes the slightly stronger muted tone to keep 4.5:1. Set on the children:
+   the token is resolved at the root, so this does not reference itself. */
+.activity-detail-box > * {
+  --muted-foreground: var(--activity-muted-strong);
+}
+
+/* Command output colours. ansi-to-react writes anser's xterm palette as
+   inline `color: rgb(…)` styles, made for a black terminal: on the light
+   surfaces yellow, cyan, white and every bright colour all but vanish, and on
+   the dark ones black, blue, red and magenta do. Remap the 16 base colours per
+   theme, as terminals do, and leave 256-colour / truecolour output as the
+   program chose it. Only spans without a background are remapped (their style
+   then starts with `color:`), so text on a coloured badge keeps its pair. */
+.activity-ansi {
+  --ansi-black: var(--foreground);
+  --ansi-white: var(--muted-foreground);
+  --ansi-red: oklch(0.52 0.19 27);
+  --ansi-green: oklch(0.5 0.13 145);
+  --ansi-yellow: oklch(0.5 0.1 90);
+  --ansi-blue: oklch(0.48 0.17 262);
+  --ansi-magenta: oklch(0.5 0.19 330);
+  --ansi-cyan: oklch(0.5 0.08 205);
+}
+.dark .activity-ansi {
+  --ansi-black: var(--muted-foreground);
+  --ansi-white: var(--foreground);
+  --ansi-red: oklch(0.7 0.17 25);
+  --ansi-green: oklch(0.75 0.17 145);
+  --ansi-yellow: oklch(0.82 0.15 95);
+  --ansi-blue: oklch(0.72 0.13 262);
+  --ansi-magenta: oklch(0.74 0.16 330);
+  --ansi-cyan: oklch(0.78 0.11 205);
+}
+.activity-ansi [style^="color: rgb(0, 0, 0)"] {
+  color: var(--ansi-black) !important;
+}
+.activity-ansi [style^="color: rgb(85, 85, 85)"] {
+  color: var(--muted-foreground) !important;
+}
+.activity-ansi [style^="color: rgb(255, 255, 255)"] {
+  color: var(--ansi-white) !important;
+}
+.activity-ansi
+  :is([style^="color: rgb(187, 0, 0)"], [style^="color: rgb(255, 85, 85)"]) {
+  color: var(--ansi-red) !important;
+}
+.activity-ansi
+  :is([style^="color: rgb(0, 187, 0)"], [style^="color: rgb(0, 255, 0)"]) {
+  color: var(--ansi-green) !important;
+}
+.activity-ansi
+  :is([style^="color: rgb(187, 187, 0)"], [style^="color: rgb(255, 255, 85)"]) {
+  color: var(--ansi-yellow) !important;
+}
+.activity-ansi
+  :is([style^="color: rgb(0, 0, 187)"], [style^="color: rgb(85, 85, 255)"]) {
+  color: var(--ansi-blue) !important;
+}
+.activity-ansi
+  :is([style^="color: rgb(187, 0, 187)"], [style^="color: rgb(255, 85, 255)"]) {
+  color: var(--ansi-magenta) !important;
+}
+.activity-ansi
+  :is([style^="color: rgb(0, 187, 187)"], [style^="color: rgb(85, 255, 255)"]) {
+  color: var(--ansi-cyan) !important;
+}
+
+/* ===== Chat motion (the conversation view; `@/lib/chat-motion`) =====
+   What arrives while the reader is watching eases in; what is already there
+   when they arrive stays put. Every rule here plays only without a
+   reduced-motion preference, and the "Chat animations" switch below drops all
+   of it. Script-driven motion (`ReplyMotion`, the reply's layout as it changes
+   shape) asks the same two questions before it plays. */
+
+/* Something that arrives fades in, rising a few pixels: a reply's stats row
+   and its changed files as it finishes (`useArrivedOnCompletion`).
+   `chat-enter-late` waits a beat first — the pending reply, after the
+   message that was just sent — and `chat-enter-rise` comes from further
+   down: that message. Each is put on its element once, as it mounts, so the
+   virtual list bringing an element back never replays it; filled backwards
+   only, so once played it leaves nothing applied to the element. */
+@keyframes chat-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+@keyframes chat-enter-rise {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .chat-enter {
+    animation: chat-enter 240ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  }
+
+  .chat-enter-late {
+    animation: chat-enter 240ms cubic-bezier(0.22, 1, 0.36, 1) 120ms backwards;
+  }
+
+  .chat-enter-rise {
+    animation: chat-enter-rise 320ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  }
+}
+
+/* A slot that slides open as its content arrives and shut as it goes
+   (`SlideSlot`): a running command's last lines, the running turn's figures
+   over the composer. On a grid track like the reply's own fold, so nothing
+   reads layout; its content is clipped only while it moves. With no
+   animation the slot opens and shuts at once. */
+.slide-slot {
+  display: grid;
+  grid-template-rows: 1fr;
+}
+
+.slide-slot > * {
+  min-height: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .slide-slot[data-motion] > * {
+    overflow: hidden;
+  }
+
+  .slide-slot[data-motion="enter"] {
+    animation: slide-slot-open 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  }
+
+  .slide-slot[data-motion="leave"] {
+    animation: slide-slot-close 180ms cubic-bezier(0.4, 0, 1, 1) forwards;
+  }
+}
+
+@keyframes slide-slot-open {
+  from {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+}
+
+@keyframes slide-slot-close {
+  to {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+}
+
+/* The prose being written (`MarkdownText`), as it arrives: every word (in
+   Chinese and Japanese, every character) Streamdown wraps for it
+   (`[data-sd-animate]`) fades in, a chunk's words one after another
+   (`--sd-delay`), and a block that is not words
+   — a code block, a table, a rule, an image — fades in whole. A transition
+   from the starting style rather than Streamdown's keyframes, which its next
+   render re-times to nothing mid-fade; and a starting style applies only to
+   an element's first style, so what was already written when the fade was
+   armed (`data-word-fade`, a frame after the text mounted) stays as it is. */
+@media (prefers-reduced-motion: no-preference) {
+  [data-word-fade] [data-sd-animate],
+  [data-word-fade]
+    :is(
+      [data-streamdown="code-block"],
+      [data-streamdown="table-wrapper"],
+      hr,
+      img
+    ) {
+    transition: opacity 320ms ease-out var(--sd-delay, 0ms);
+  }
+
+  @starting-style {
+    [data-word-fade] [data-sd-animate],
+    [data-word-fade]
+      :is(
+        [data-streamdown="code-block"],
+        [data-streamdown="table-wrapper"],
+        hr,
+        img
+      ) {
+      opacity: 0;
+    }
+  }
+}
+
+/* A reply's Markdown spaces its blocks with `space-y-4` and drops the outer
+   margins of the first and last (`MessageResponse`, Streamdown's own root).
+   While the text streams, Streamdown wraps each block in a `display:
+   contents` box carrying its direction (`div[dir]` with no `data-streamdown`
+   — settled, a code block is a top-level `div[dir]` too, but one of
+   Streamdown's own, so marked), so those rules land on the boxes —
+   which take no margins — and the blocks ran together until the reply
+   settled, then spread apart all at once. The blocks inside the boxes get
+   the same spacing here, in the same layer and at the same weight as
+   `space-y-4` (none), so a block's own margins win as they do settled.
+   Matched by `dir`, never by the box's inline style: a selector on `style`
+   re-styles the whole subtree of every element whose inline style changes,
+   and the transcript's change on every streamed token. */
+@layer utilities {
+  :where(.chat-markdown > div[dir]:not([data-streamdown]):not(:last-child) > *),
+  :where(
+    .chat-markdown
+      > div[dir]:not([data-streamdown]):last-child
+      > :not(:last-child)
+  ) {
+    margin-block-start: 0;
+    margin-block-end: calc(var(--spacing) * 4);
+  }
+
+  .chat-markdown > div[dir]:not([data-streamdown]):first-child > :first-child {
+    margin-top: 0;
+  }
+
+  .chat-markdown > div[dir]:not([data-streamdown]):last-child > :last-child {
+    margin-bottom: 0;
+  }
+}
+
+/* Streamdown lays a code block out only once it is scrolled near (inline
+   `content-visibility: auto`), at a 200px stand-in height until then — and
+   "near" is decided a frame late, so even a block in plain view is drawn
+   200px tall for a frame first. In the reply being written, or the one just
+   written (`data-reply-current`), that frame lurched everything under a new
+   code block, the turning ring and the scroll with it, as the block appeared
+   and again as the reply settled. There every code block is laid out at
+   once; history keeps the deferral. */
+[data-reply-current] [data-streamdown="code-block"] {
+  content-visibility: visible !important;
+}
+
+/* Settings → Appearance → "Chat animations" off. <html> carries
+   `data-chat-animations="off"` (set by the pre-hydration script and by
+   `AppearanceProvider`); `.chat-motion-scope` wraps the conversation view in
+   `MessageListView`. Inside it every CSS animation and transition is dropped:
+   collapse/expand (the `animate-in/out` slides, the tool fade, the reply fold),
+   chevron rotations, pulse/typing dots, hover fades.
+
+   Safe for `instant-collapsible`: it reads `animationName` after the close
+   commits and, finding `none`, unmounts synchronously — the same path it takes
+   without any exit animation. `.animate-spin` is deliberately kept: a spinner is
+   the only "still working" cue left once the pulse and shimmer are gone, and
+   rotation is not the slow fade this switch is about. A running label's
+   shimmer (`ShimmerText`) stops with the rest and rests with its light off
+   the label. JS-driven motion (smooth stick-to-bottom scrolling) reads the
+   same setting via `useChatAnimationsEnabled`. */
+[data-chat-animations="off"] .chat-motion-scope *:not(.animate-spin),
+[data-chat-animations="off"] .chat-motion-scope *:not(.animate-spin)::before,
+[data-chat-animations="off"] .chat-motion-scope *:not(.animate-spin)::after {
+  animation: none !important;
+  transition: none !important;
+}
+
+/* Workspace panel show/hide slide. Toggling the left sidebar, right aux panel,
+   or bottom terminal snaps that panel's px `flex-basis` (0 ↔ N —
+   FolderWorkspaceShell pins those three panels in px over the
+   react-resizable-panels `flex-grow`, which the center / workspace pane still
+   carries). FolderWorkspaceShell tags the affected panel group with
+   `.panel-slide-animating` for the duration of the toggle only — never during
+   handle drags or container/window resizes — so the neighboring panes get
+   pushed smoothly instead of jumping. The `>` child combinator scopes the
+   transition to the group's own panels, so a horizontal (sidebar/aux) toggle
+   never animates the nested vertical (terminal) group, and vice versa. */
+.panel-slide-animating > [data-panel] {
+  transition:
+    flex-grow 240ms ease-out,
+    flex-basis 240ms ease-out;
+}
+
+/* The top strips' corner reserves (`ChromeReserve`) slide with the side
+   panels: a reserve that snapped in/out while its column was still sliding
+   made the tabs jump by the reserve's width and then slide back. Descendant
+   (not child) selector, since the reserves sit deep inside the shell's panels
+   — so it is pinned to the HORIZONTAL (sidebar/aux) group: the nested vertical
+   (terminal) group carries the same class while it slides, and no reserve
+   follows the terminal. Timing pinned to the panels' by
+   chrome-reserve-slide-source.test.ts. */
+.panel-slide-animating[data-panel-group-direction="horizontal"]
+  .chrome-reserve {
+  transition: width 240ms ease-out;
+}
+
+/* The gap beside a sliding panel opens and closes with it, instead of snapping
+   to (or from) nothing a whole --island-gap ahead of the panel. */
+.panel-slide-animating > .resize-gap {
+  transition:
+    width 240ms ease-out,
+    height 240ms ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .panel-slide-animating > .resize-gap {
+    transition: none;
+  }
+}
+
+/* The reserve selector is repeated in full: a shorter one would lose to the
+   rule above on specificity and leave the reserves sliding. */
+@media (prefers-reduced-motion: reduce) {
+  .panel-slide-animating > [data-panel],
+  .panel-slide-animating[data-panel-group-direction="horizontal"]
+    .chrome-reserve {
     transition: none;
   }
 }
@@ -1512,13 +3415,76 @@
    to `transition-property: all`, which includes `visibility`; a visible→hidden
    `visibility` transition keeps the element painted for its whole duration. As
    `visibility` inherits, every descendant carrying `transition-all` (AgentSelector
-   pills, QuickActions tabs, composer buttons) would otherwise linger 150–300ms as
+   pills, composer buttons) would otherwise linger 150–300ms as
    pointer-events-none ghosts over the newly-active conversation. Nothing in a
    hidden tab is visible, so drop all transitions in the subtree and let
    visibility snap immediately. */
 .conversation-tab-hidden,
 .conversation-tab-hidden * {
   transition-property: none !important;
+}
+
+/* Pause infinite decorative animations inside hidden tabs. Scoped to infinite
+   loops only (never `*`) so one-shot transitions and `animationend` listeners
+   (rail growth, collapsibles, slide slots) still settle normally.
+   `animation-play-state: paused` preserves each animation's phase so returning
+   to the tab resumes smoothly without jumping.
+   Nothing is paused for a hidden window (`visibilityState === "hidden"`):
+   the engine produces no frames for a hidden page, so its animations cost
+   nothing there. */
+.conversation-tab-hidden .activity-shimmer-light::before,
+.conversation-tab-hidden .codeg-composer-flow-ring::before,
+.conversation-tab-hidden
+  :is(
+    .activity-shimmer-light,
+    .animate-pulse,
+    .animate-ping,
+    .animate-bounce,
+    .motion-typing > span,
+    .motion-skeleton,
+    .forge-progress
+  ) {
+  animation-play-state: paused !important;
+}
+
+/* Stop infinite spinners inside hidden tabs. Under `visibility: hidden`,
+   Chromium drops the painted cc::Layer and falls back from compositor rotation
+   to main-thread style recalc + PaintArtifactCompositor::Update on every vsync
+   frame. Cancelling with `animation-name: none` drops hidden tabs to zero cost
+   and ensures the browser creates a fresh CSSAnimation on tab reveal, where
+   `useSyncedSpinRef`, `RailIcon`, and `TurningRing` re-stamp `animationDelay`
+   on the `OverlayHostHiddenProvider` `hidden: true -> false` edge so revealed
+   spinners stay locked to the shared screen phase.
+   Every element those hooks stamp must match a class listed here: one left
+   running while hidden would have its live turn shifted by the reveal
+   re-stamp (`WorkPill` turns with `motion-safe:animate-spin`). */
+.conversation-tab-hidden
+  :is(
+    .animate-spin,
+    .motion-safe\:animate-spin,
+    .motion-spin,
+    .motion-spin-small
+  ) {
+  animation-name: none !important;
+}
+
+/* Same class, the OTHER way a kept-mounted subtree keeps painting: `visibility`
+   inherits, so a descendant that declares its own `visibility: visible` opts back
+   in — and Monaco's diff editor declares exactly that. DiffEditorWidget writes an
+   INLINE `visibility: visible` onto its two panes (`.monaco-diff-editor >
+   .editor.original` / `.editor.modified`), flipping them to `hidden` only while
+   the accessible diff viewer (F7) is up. A normal author declaration loses to an
+   inline one, so the panes ignored the wrapper's `invisible`: with a workspace
+   background image on — where the covering surface is transparent, not opaque —
+   an open git-diff file tab painted straight through the full-page route overlays
+   (task board / automations / token usage) and through the conversation overlay in
+   conversation-only mode. A plain file tab has no such inline style and hid
+   correctly, which is why only diffs ghosted. `!important` is the one thing that
+   outranks inline. Re-hiding BOTH panes is safe: the whole subtree is hidden
+   anyway, and the class is dropped in the same commit that restores visibility, so
+   the accessible diff viewer keeps full control whenever the subtree is shown. */
+.conversation-tab-hidden .monaco-diff-editor > .editor {
+  visibility: hidden !important;
 }
 
 .select-none {
@@ -1574,7 +3540,9 @@
   .action-menu-item,
 .monaco-editor .suggest-widget .monaco-list-row,
 .monaco-editor .peekview-widget .monaco-list-row {
-  border-radius: calc(var(--radius) - 2px);
+  /* 与 --radius-md 同式（乘法），不再用 `- 2px`：外观设置页的圆角滑块能把 --radius
+     调到 0，减法在小值处会算出负数，整条声明被丢弃。默认 0.625rem 下两者都是 8px。 */
+  border-radius: calc(var(--radius) * 0.8);
 }
 
 /* 并排 diff 的中缝：Monaco 自带样式在 original / modified 两侧各画一条 6px 模糊的
@@ -1788,7 +3756,7 @@ div.monaco-diff-editor.side-by-side .editor.modified {
   justify-content: center;
   width: 20px;
   height: 18px;
-  border-radius: 3px;
+  border-radius: calc(var(--radius) * 0.3);
   border: none;
   cursor: pointer;
   font-size: 13px;
@@ -1880,37 +3848,26 @@ div.monaco-diff-editor.side-by-side .editor.modified {
 }
 
 /* Active-session composer: a gradient that flows around the input border as the
-   active-conversation cue (replaces the old top-center icon). The ::before
-   overlays the element's existing 1px border — `inset:-1px` reaches the
-   border-box edge and the conic gradient is masked down to a thin ring — so
-   adding/removing this class never changes the box model: no layout shift when
-   the active tab switches. Rotating the gradient's start angle makes it "flow";
-   stops start and end on the same color so the conic seam is invisible. The
-   `, 0deg` fallback keeps `background` valid where @property is unsupported,
-   degrading to a static gradient border. Intentionally NOT gated behind
-   prefers-reduced-motion: this is an explicitly-requested accent and the
-   maintainer runs reduced-motion ON but wants requested motion to play (repo
-   convention, matches the always-on spinners); at most one composer animates at
-   a time over a 1px ring, so the repaint cost is negligible. */
-@property --codeg-flow-angle {
-  syntax: "<angle>";
-  initial-value: 0deg;
-  inherits: false;
-}
-.codeg-composer-flow::before {
-  content: "";
+   active-conversation cue (replaces the old top-center icon). A clipped ring
+   element (`.codeg-composer-flow-ring`) sits at `inset: -1px` with the same
+   1px border mask (`mask-composite: exclude`) and `container-type: size`,
+   rotating a square conic-gradient `::before` sized to the box diagonal via
+   `transform` alone. Animating an
+   `@property` angle inside `conic-gradient()` is not composited by Chromium
+   and forced a style recalc and paint on every vsync; rotating a static conic
+   layer runs entirely on the GPU compositor with identical visual appearance.
+   Intentionally NOT gated behind prefers-reduced-motion: this is an
+   explicitly-requested accent and the maintainer runs reduced-motion ON but
+   wants requested motion to play (repo convention, matches the always-on
+   spinners). */
+.codeg-composer-flow-ring {
   position: absolute;
   inset: -1px;
   z-index: 1;
   border-radius: inherit;
   padding: 1px;
-  background: conic-gradient(
-    from var(--codeg-flow-angle, 0deg),
-    #ff453a,
-    #32d74b,
-    #0a84ff,
-    #ff453a
-  );
+  overflow: hidden;
+  container-type: size;
   -webkit-mask:
     linear-gradient(#fff 0 0) content-box,
     linear-gradient(#fff 0 0);
@@ -1920,18 +3877,39 @@ div.monaco-diff-editor.side-by-side .editor.modified {
     linear-gradient(#fff 0 0);
   mask-composite: exclude;
   pointer-events: none;
+}
+.codeg-composer-flow-ring::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  /* Just the ring box's diagonal: the content box (100cqi × 100cqb) plus the
+     1px padding on each side stays inside +4px by the triangle inequality, so
+     every corner is covered at any angle without rasterising a bigger layer
+     than the rotation needs. The `max()` pair is the fallback for engines
+     without `hypot()` (Chromium < 120): 1.5× the longer side also clears the
+     diagonal, just with a bigger layer. */
+  width: calc(max(150cqi, 150cqb) + 4px);
+  height: calc(max(150cqi, 150cqb) + 4px);
+  width: calc(hypot(100cqi, 100cqb) + 4px);
+  height: calc(hypot(100cqi, 100cqb) + 4px);
+  background: conic-gradient(#ff453a, #32d74b, #0a84ff, #ff453a);
+  transform: translate(-50%, -50%) rotate(0deg);
   animation: codeg-composer-flow 2.5s linear infinite;
 }
 /* The flow is the "active session, input not focused" cue: the moment the
    composer itself gains focus, hide it so the input reverts to its plain default
    style (the standard focus ring applied in the composer className).
    `display:none` also stops the animation while the input is focused. */
-.codeg-composer-flow:focus-within::before {
+.codeg-composer-flow:focus-within > .codeg-composer-flow-ring {
   display: none;
 }
 @keyframes codeg-composer-flow {
+  from {
+    transform: translate(-50%, -50%) rotate(0deg);
+  }
   to {
-    --codeg-flow-angle: 360deg;
+    transform: translate(-50%, -50%) rotate(360deg);
   }
 }
 
@@ -1957,6 +3935,45 @@ div.monaco-diff-editor.side-by-side .editor.modified {
 }
 .codeg-composer .codeg-inactive-selection::selection {
   background-color: transparent;
+}
+
+/* A line-leading `> ` blockquote marker, decorated by composer/quote-decoration.ts
+   (one span per nesting level, so `> > x` draws two rules at their own indents).
+   The characters are NOT removed — the composer is plain text and the agent has
+   to receive real Markdown, so they stay in the document, keep their width, and
+   still delete with two backspaces. `color: transparent` only stops the glyphs
+   from being painted; the marker's own advance width becomes the quote's indent,
+   which keeps caret movement, selection and IME entirely native (nothing here
+   changes the text a transaction sees). */
+.codeg-composer .ProseMirror .codeg-quote-marker {
+  position: relative;
+  color: transparent;
+}
+.codeg-composer .ProseMirror .codeg-quote-marker::before {
+  content: "";
+  position: absolute;
+  left: 0.1875rem;
+  top: 50%;
+  width: 2px;
+  /* Exactly one line box tall so consecutive quoted lines' rules meet with no
+     seam. This tracks the `line-height: 1.55` declared on
+     `.codeg-composer .ProseMirror` above: inherited as a unitless number, it
+     resolves to 1.55 × this element's own font size, which is what `em` is. */
+  height: 1.55em;
+  transform: translateY(-50%);
+  border-radius: 1px;
+  background: var(--border);
+  pointer-events: none;
+}
+/* `lh` says the same thing without depending on the two numbers staying in
+   sync — but it needs its own block: a plain second `height` declaration is
+   folded away by the CSS minifier, taking the fallback with it, and where `lh`
+   is unsupported an invalid `height` on an absolutely positioned pseudo-element
+   collapses it to nothing (no rule at all, silently). */
+@supports (height: 1lh) {
+  .codeg-composer .ProseMirror .codeg-quote-marker::before {
+    height: 1lh;
+  }
 }
 
 /* Tight block rhythm — a chat input, not a document. */
@@ -1994,22 +4011,20 @@ div.monaco-diff-editor.side-by-side .editor.modified {
   margin: 0;
 }
 
-.codeg-composer .ProseMirror blockquote {
-  border-left: 2px solid var(--border);
-  padding-left: 0.75rem;
-  color: var(--muted-foreground);
-}
+/* No blockquote rule here: the schema has no blockquote node (StarterKit
+   disables it), so a quote in the composer is literal `> ` text painted by the
+   `.codeg-quote-marker` decoration above. */
 
 .codeg-composer .ProseMirror code {
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 0.85em;
   background: var(--muted);
   padding: 0.1em 0.3em;
-  border-radius: 0.25rem;
+  border-radius: calc(var(--radius) * 0.4);
 }
 .codeg-composer .ProseMirror pre {
   background: var(--muted);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-md);
   padding: 0.6rem 0.75rem;
   overflow-x: auto;
 }
@@ -2034,6 +4049,39 @@ div.monaco-diff-editor.side-by-side .editor.modified {
   pointer-events: none;
 }
 
+/* A box that folds to one line on its text alone — the assistant's, and the
+   conversation's on a phone (`codeg-composer-pill`): the text on a 1.375rem
+   line at the editor's own size (0.875rem on a wide screen, 1rem on a narrow
+   one, which stops a phone zooming in on focus), in the same padding in both
+   shapes, so opening and folding move no text — the box only grows round it.
+   The padding (set by each box) makes the line its buttons' height, so a box
+   of one line stays round at the ends. After the editor's own
+   `line-height: 1.55`, which it overrides. */
+.codeg-composer-pill .ProseMirror {
+  line-height: 1.375rem;
+}
+/* One line of placeholder, cut short with an ellipsis: on a single-line box
+   a wrapped one would spill under the buttons. */
+.codeg-composer-pill .ProseMirror p.is-editor-empty:first-child {
+  position: relative;
+}
+.codeg-composer-pill .ProseMirror p.is-editor-empty:first-child::before {
+  position: absolute;
+  inset-inline: 0;
+  float: none;
+  height: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* On one line the text never scrolls, and keeps no gutter for a scrollbar it
+   will not have: the room past it is the box's 0.5rem, as everywhere. */
+.codeg-composer-pill [data-composer-shape="line"] .codeg-composer-scroll {
+  overflow: hidden;
+  scrollbar-gutter: auto;
+}
+
 /* Inline reference badges (atom node view). */
 .codeg-composer .codeg-reference {
   cursor: default;
@@ -2052,7 +4100,7 @@ div.monaco-diff-editor.side-by-side .editor.modified {
    first tab and around any active / hovered tab (Chrome behavior) using only
    adjacent-sibling selectors — no :has(), so it is robust across webviews.
    Tone: `--border` off-image; boosted to `--ws-chrome-border` under a workspace
-   background so it matches the tab arch / strip-line border (rule below). */
+   background (rule below). */
 .browser-tab-item {
   position: relative;
 }
@@ -2081,8 +4129,9 @@ div.monaco-diff-editor.side-by-side .editor.modified {
   opacity: 0;
 }
 
-/* Trailing separator between the last tab and the new-conversation button (the
-   conversation strip only — see tab-bar.tsx `tab-strip-tail`). Inter-tab
+/* Trailing separator between the last tab and the button after it (the
+   conversation strip's new-conversation button, the file strip's "+" — see
+   `tab-strip-tail` in tab-bar.tsx and file-workspace-tab-bar.tsx). Inter-tab
    separators sit on each tab's LEFT edge, so the last tab's RIGHT edge, where
    the flush-pinned button wrapper begins, has none. Same hairline geometry as
    `.browser-tab-item::before` (the wrapper shares the tabs' flex box, so the
@@ -2090,7 +4139,7 @@ div.monaco-diff-editor.side-by-side .editor.modified {
    same tone (`--border` off-image, `--ws-chrome-border` on — see below), so it
    reads as just another inter-tab separator. Suppressed when the last tab is
    active or hovered, mirroring how a tab drops the separators flanking the
-   active/hovered tab. */
+   active/hovered tab, and with no tab before it at all. */
 .tab-strip-tail::before {
   content: "";
   position: absolute;
@@ -2105,15 +4154,14 @@ div.monaco-diff-editor.side-by-side .editor.modified {
   pointer-events: none;
 }
 .browser-tab-item[data-active="true"] + .tab-strip-tail::before,
-.browser-tab-item:hover + .tab-strip-tail::before {
+.browser-tab-item:hover + .tab-strip-tail::before,
+.tab-strip-tail:first-child::before {
   opacity: 0;
 }
 
 /* Under a workspace background image, lift the inter-tab separators (and the
-   trailing new-conversation divider) to the boosted `--ws-chrome-border` so they
-   match the tab's own arch / strip-line border color instead of the faint
-   theme `--border`, which washes out on the frosted strip. Off-image they stay
-   `--border` (above). Covers both the conversation and file tab strips. */
+   trailing new-conversation divider) to the boosted `--ws-chrome-border`: the
+   faint theme `--border` washes out over the image. */
 [data-workspace-bg="on"] .browser-tab-item::before,
 [data-workspace-bg="on"] .tab-strip-tail::before {
   background: var(--ws-chrome-border);
@@ -2171,7 +4219,8 @@ div.monaco-diff-editor.side-by-side .editor.modified {
    on hover, where the label widens its fade to clear the button (above); idle
    titles keep the full width and tabs never reflow-widen on hover. General (not
    workspace-bg gated). */
-.browser-tab-item[data-active="true"] .browser-tab-content {
+.browser-tab-item[data-active="true"]
+  .browser-tab-content:not(.island-tab-content) {
   padding-right: 1.5rem;
 }
 
@@ -2181,13 +4230,16 @@ div.monaco-diff-editor.side-by-side .editor.modified {
    `pb-1.5`-raised baseline). Replaces a full-bleed `hover:bg-*`. The content div
    carries `isolate`, so this `z-index:-1` fill paints behind the label/icon but in
    front of the tab's own (transparent) surface — no per-child re-stacking, robust
-   across webviews. Off (no bg image) it's the same tint over the muted strip. */
+   across webviews. It is a lighter tint over the canvas. */
 .browser-tab-hover::before {
   content: "";
   position: absolute;
-  inset: 2px 2px 8px 2px;
+  /* rem 而非 2/2/8/2 px：底部留出约一个反向圆角脚（`.browser-tab-seat`，默认 0.5rem）
+     的高度，写死 px 的话缩放到 250% 时脚是 20px 而药丸只让出 8px。100% 下
+     0.125rem=2px、0.5rem=8px。 */
+  inset: 0.125rem 0.125rem 0.5rem 0.125rem;
   z-index: -1;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-md);
   background-color: color-mix(in oklab, var(--background) 60%, transparent);
   opacity: 0;
   transition: opacity 150ms ease;
@@ -2203,28 +4255,29 @@ div.monaco-diff-editor.side-by-side .editor.modified {
 }
 
 /* Tab bottom "seat": the two bottom corners flare outward with a concave
-   (reverse) curve — the browser-tab look — so a tab blends down into the strip /
-   detail header. A dedicated span hosts these because the tab's own surface is
-   `overflow-hidden` (it would clip the outboard flares) and its ::before is
+   (reverse) curve — the browser-tab look — so the active tab runs into the
+   island below it. A dedicated span hosts these because the tab's own surface
+   is `overflow-hidden` (it would clip the outboard flares) and its ::before is
    already the separator hairline. It is rendered for every embedded tab but
-   stays invisible (opacity 0) until the tab is ACTIVE. Only the active tab's
-   solid `var(--background)` body reaches the strip bottom, so its feet flare from
-   real corners and read cleanly. A hovered non-active tab instead shows a
-   floating inset pill (`browser-tab-hover`, inset 2/2/8/2) that stops 8px short
-   of the bottom; revealing the feet under it left two concave nubs disconnected
-   from the pill at the bottom corners, so hover no longer reveals the seat. The
-   radial-gradient mask carves the concave quarter (no color seam). Since the item
-   has no horizontal padding, the seat spans the surface flush (`left/right: 0`)
-   and each flare reaches 0.5rem outward; that fits exactly within the group's
-   `px-2` padding, so `overflow-hidden` never clips the first/last tab's flare.
-   The active tab is elevated (`z-10` on the item), so a hovered neighbour's flare
-   can never paint over the active tab's corner. */
+   stays invisible (opacity 0) until the tab is ACTIVE: only the active tab's
+   island-filled body reaches the strip bottom, so its feet flare from real
+   corners. (A hovered tab's inset pill stops short of the bottom, so feet
+   under it would float.) The radial-gradient mask carves the concave quarter
+   (no color seam). The seat spans the tab flush (`left/right: 0`) and each
+   flare reaches `--tab-foot` outward, inside the strip's start inset
+   (`.browser-tab-strip`), so `overflow-hidden` never clips the first tab's
+   flare. The active tab is elevated (`z-10` on the item), so a hovered
+   neighbour's flare can never paint over the active tab's corner.
+
+   The foot follows the radius set under Appearance (`--radius-md`, 0.5rem at
+   the default): a square tab (radius 0) has no feet. */
 .browser-tab-seat {
+  --tab-foot: var(--radius-md);
   position: absolute;
   bottom: 0;
   left: 0;
   right: 0;
-  height: 0.5rem;
+  height: var(--tab-foot);
   pointer-events: none;
   opacity: 0;
   transition: opacity 150ms ease;
@@ -2242,181 +4295,2253 @@ div.monaco-diff-editor.side-by-side .editor.modified {
   content: "";
   position: absolute;
   bottom: 0;
-  height: 0.5rem;
-  width: 0.5rem;
+  height: var(--tab-foot);
+  width: var(--tab-foot);
   background-color: var(--background);
 }
+/* On the desktop islands the active tab is the island's colour, and so are
+   its feet. (The narrow layout's tabs have no island: the page colour.) */
+.browser-tab-strip .browser-tab-seat::before,
+.browser-tab-strip .browser-tab-seat::after {
+  background-color: var(--island-surface);
+}
+/* ★ The mask's radius is in the box's own unit (the box is --tab-foot square):
+   a fixed px radius in a box that grows with zoom only nibbles its corner and
+   leaves a square foot. The 1/16rem band is the anti-aliasing edge. */
 .browser-tab-seat::before {
-  left: -0.5rem;
+  left: calc(var(--tab-foot) * -1);
   -webkit-mask-image: radial-gradient(
     circle at top left,
-    transparent 7px,
-    #000 8px
+    transparent calc(var(--tab-foot) - 0.0625rem),
+    #000 var(--tab-foot)
   );
-  mask-image: radial-gradient(circle at top left, transparent 7px, #000 8px);
+  mask-image: radial-gradient(
+    circle at top left,
+    transparent calc(var(--tab-foot) - 0.0625rem),
+    #000 var(--tab-foot)
+  );
 }
 .browser-tab-seat::after {
-  right: -0.5rem;
+  right: calc(var(--tab-foot) * -1);
   -webkit-mask-image: radial-gradient(
     circle at top right,
-    transparent 7px,
-    #000 8px
+    transparent calc(var(--tab-foot) - 0.0625rem),
+    #000 var(--tab-foot)
   );
-  mask-image: radial-gradient(circle at top right, transparent 7px, #000 8px);
+  mask-image: radial-gradient(
+    circle at top right,
+    transparent calc(var(--tab-foot) - 0.0625rem),
+    #000 var(--tab-foot)
+  );
 }
-/* Workspace 背景图开启：所有 tab 全透明，seat 反向圆角默认不显示（否则透明 tab 会挂
-   var(--background) 白色小圆角）。非激活 tab 的 seat 已不随 hover 显示（见上「仅激活」），
-   激活 tab 的脚在下方用真实 border 重画。 */
+
+/* The embedded tab strips' start inset: the first tab — and the foot it
+   flares when active — starts where the island's top edge below has come out
+   of its rounded corner, so the foot lands on the straight edge instead of
+   hanging over the curve. Both follow the radius set under Appearance. The
+   inset is logical: in a right-to-left layout the first tab sits at the
+   right, by the island's top-right corner. */
+.browser-tab-strip {
+  padding-inline-start: max(0.5rem, calc(var(--radius-xl) + var(--radius-md)));
+}
+/* A lone seated tab at the island's END (the sidebar's list tools, by its
+   top-right corner — `IslandTabStrip end`): the same inset, on that side. */
+.browser-tab-strip.island-tab-strip-end {
+  padding-inline-start: 0;
+  padding-inline-end: max(0.5rem, calc(var(--radius-xl) + var(--radius-md)));
+}
+
+/* The tab strips' maximize/restore buttons show while the pointer is over
+   their column (its strip or its island — `data-ws-column`, workspace
+   layout) or they have keyboard focus. A device that can't hover keeps them
+   shown. */
+.ws-column-hover-reveal {
+  transition-property: opacity, color, background-color;
+  transition-duration: 150ms;
+  transition-timing-function: ease;
+}
+@media (hover: hover) {
+  [data-ws-column]:not(:hover) .ws-column-hover-reveal:not(:focus-visible) {
+    opacity: 0;
+  }
+}
+
+/* On the islands the seat reaches out over both feet and draws their arc of
+   the island's outline (see `.island-bg::after`): a ring just outside each
+   foot's curve, the curve's centre one pixel up so the arc lands on the
+   island's top edge (the strip overlaps the island by a pixel) and on the
+   tab's side line. The feet's masks below follow the same centre. Only an
+   island strip's tabs: elsewhere the active tab has no outline to join. */
+.island-strip .browser-tab-strip .browser-tab-seat {
+  left: calc(var(--tab-foot) * -1);
+  right: calc(var(--tab-foot) * -1);
+  --tab-foot-ring:
+    transparent calc(var(--tab-foot) - 0.25px),
+    var(--island-edge) calc(var(--tab-foot) + 0.25px),
+    var(--island-edge) calc(var(--tab-foot) + 0.75px),
+    transparent calc(var(--tab-foot) + 1.25px);
+  background-image:
+    radial-gradient(circle at 0 -1px, var(--tab-foot-ring)),
+    radial-gradient(circle at 100% -1px, var(--tab-foot-ring));
+  background-size: var(--tab-foot) var(--tab-foot);
+  background-position:
+    left top,
+    right top;
+  background-repeat: no-repeat;
+}
+/* Under a workspace background image the island and the active tab redraw
+   the veiled image (`.island-bg::before`); the feet take the same redraw, so
+   tab, feet and island read as one surface. The image's blur would soften a
+   foot's edges into the panel around it, so the box grows by twice the blur
+   on every side and the mask — applied after the filter — is pinned to the
+   original foot square inside it. */
+[data-workspace-bg="on"] .browser-tab-strip .browser-tab-seat::before,
+[data-workspace-bg="on"] .browser-tab-strip .browser-tab-seat::after {
+  --tab-foot-bleed: 0px;
+  bottom: calc(var(--tab-foot-bleed) * -1);
+  width: calc(var(--tab-foot) + var(--tab-foot-bleed) * 2);
+  height: calc(var(--tab-foot) + var(--tab-foot-bleed) * 2);
+  background-color: var(--ws-image-base, var(--island-surface));
+  background-image:
+    linear-gradient(var(--ws-veil), var(--ws-veil)), var(--ws-image, none);
+  background-position: center;
+  background-size: auto, var(--ws-image-size, cover);
+  background-repeat: no-repeat, var(--ws-image-repeat, no-repeat);
+  background-attachment: fixed;
+  -webkit-mask-size: var(--tab-foot) var(--tab-foot);
+  mask-size: var(--tab-foot) var(--tab-foot);
+  -webkit-mask-position: var(--tab-foot-bleed) var(--tab-foot-bleed);
+  mask-position: var(--tab-foot-bleed) var(--tab-foot-bleed);
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+}
+/* Blur and the no-fixed-background engines as on the islands
+   (`.island-bg::before`): only a real blur grows the box and takes the
+   filter; where the image can't be pinned to the window the feet paint the
+   island's veil alone, as the island beside them does. */
+[data-workspace-bg="on"][data-ws-blur="on"]:not([data-fixed-bg="off"])
+  .browser-tab-strip
+  .browser-tab-seat::before,
+[data-workspace-bg="on"][data-ws-blur="on"]:not([data-fixed-bg="off"])
+  .browser-tab-strip
+  .browser-tab-seat::after {
+  --tab-foot-bleed: calc(var(--ws-image-blur, 0px) * 2);
+  filter: blur(var(--ws-image-blur, 0px));
+}
+[data-workspace-bg="on"][data-fixed-bg="off"]
+  .browser-tab-strip
+  .browser-tab-seat::before,
+[data-workspace-bg="on"][data-fixed-bg="off"]
+  .browser-tab-strip
+  .browser-tab-seat::after {
+  background-color: var(--ws-veil, var(--island-surface));
+  background-image: none;
+}
+.island-strip .browser-tab-strip .browser-tab-seat::before {
+  left: calc(var(--tab-foot-bleed, 0px) * -1);
+  -webkit-mask-image: radial-gradient(
+    circle at 0 -1px,
+    transparent calc(var(--tab-foot) + 0.75px),
+    #000 calc(var(--tab-foot) + 1.25px)
+  );
+  mask-image: radial-gradient(
+    circle at 0 -1px,
+    transparent calc(var(--tab-foot) + 0.75px),
+    #000 calc(var(--tab-foot) + 1.25px)
+  );
+}
+.island-strip .browser-tab-strip .browser-tab-seat::after {
+  right: calc(var(--tab-foot-bleed, 0px) * -1);
+  -webkit-mask-image: radial-gradient(
+    circle at 100% -1px,
+    transparent calc(var(--tab-foot) + 0.75px),
+    #000 calc(var(--tab-foot) + 1.25px)
+  );
+  mask-image: radial-gradient(
+    circle at 100% -1px,
+    transparent calc(var(--tab-foot) + 0.75px),
+    #000 calc(var(--tab-foot) + 1.25px)
+  );
+}
+/* The narrow layout's tabs sit on no island and their active tab is see-through
+   under the image, so their feet are too. */
 [data-workspace-bg="on"] .browser-tab-seat::before,
 [data-workspace-bg="on"] .browser-tab-seat::after {
   background-color: transparent;
 }
-/* 激活 tab 的两个反向圆角脚（bg-on）：用**真实 border + border-radius** 画 1px 凹弧描边，
-   取代旧的 radial-gradient 环带 mask——环带核仅 0.5px + 两侧抗锯齿，实机易出毛边/线头
-   （用户反馈「底部两角有线跑出来、过渡不自然」）。seat ::before/::after 本就是 gutter 里
-   0.5rem 见方的盒(left/right:-0.5rem, y32→40, box-sizing:border-box)，把**对角圆角 + 相邻
-   两条边框**做成一段干净四分之一凹弧：左脚=右下角圆角+下/右边框，右脚=左下角圆角+下/左边框。
-   弧顶(tab 边 y32)竖直切线接拱门 ::after 侧边、弧底(gutter 外沿 y40)水平切线接 ws-strip-line
-   平线，两端相切→过渡自然。清掉 mask 与填充色，只留描边，色 var(--ws-chrome-border) 与拱门同深。 */
-[data-workspace-bg="on"]
-  .browser-tab-item[data-active="true"]
-  .browser-tab-seat::before,
-[data-workspace-bg="on"]
-  .browser-tab-item[data-active="true"]
-  .browser-tab-seat::after {
+
+/* ===========================================================================
+   Token 用量看板配色（.tu-viz 作用域）
+
+   看板只说两种颜色的语言：--tu-accent（强调色）＝「由缓存承担的上下文」，
+   --tu-ink 及其淡阶（中性墨色）＝「真正新算的 Token」。趋势堆叠、缓存环、
+   构成条与热力图 ramp 全部由这两个锚派生，所以整页天然跟随外观预设的
+   强调色（emphasis 编码：一个彩色 + 中性灰阶，不再需要多色分类板——
+   所有分档/排行图里身份都由行内文字直标承载，颜色只做量级提示）。
+
+   强调色取 --primary：八个彩色预设下它就是主题色；亮色模式掺 14% 墨色，
+   把 yellow/orange 这类高亮度主色压到对白底 ≥2.5:1 的标记可读区。五个
+   中性预设（neutral/zinc/slate/stone/gray）的 --primary 是无彩度黑/白，
+   会和 --tu-ink 撞在一起 —— 这些预设在下方显式锚定到经典看板蓝。
+
+   顺序 ramp（热力图）用 color-mix 从强调色向表面色/墨色两端展开：与
+   中性色混合保持单一色相，混合比单调 → 亮度单调，两条 sequential 规则
+   由构造保证；card/foreground 明暗互换后同一组公式在暗色下自动反向。
+   真正的「零」不画 ramp，画中性空格加细描边，避免「没有数据」被读成
+   「很小的数据」。
+   ========================================================================= */
+.tu-viz {
+  --tu-accent: color-mix(in oklab, var(--primary) 86%, var(--foreground));
+  --tu-ink: var(--foreground);
+  /* 墨色淡阶：构成条里「新算」侧的次级行（缓存写入/输出） */
+  --tu-ink-2: color-mix(in oklab, var(--foreground) 55%, var(--card));
+  --tu-ink-3: color-mix(in oklab, var(--foreground) 32%, var(--card));
+  /* 强调色的表面淡染：缓存环的未充满轨道、洞察横幅底色、悬停列高亮 */
+  --tu-accent-soft: color-mix(in oklab, var(--tu-accent) 14%, var(--card));
+  --tu-seq-1: color-mix(in oklab, var(--tu-accent) 13%, var(--card));
+  --tu-seq-2: color-mix(in oklab, var(--tu-accent) 26%, var(--card));
+  --tu-seq-3: color-mix(in oklab, var(--tu-accent) 42%, var(--card));
+  --tu-seq-4: color-mix(in oklab, var(--tu-accent) 60%, var(--card));
+  --tu-seq-5: color-mix(in oklab, var(--tu-accent) 80%, var(--card));
+  --tu-seq-6: var(--tu-accent);
+  --tu-seq-7: color-mix(in oklab, var(--tu-accent) 72%, var(--foreground));
+}
+.dark .tu-viz {
+  /* 暗色下主色本就落在中亮度带，不需要再压深 */
+  --tu-accent: var(--primary);
+}
+/* 中性预设（neutral/zinc/slate/stone/gray）：--primary 是近黑/近白，看板随
+   之走全灰阶——不引入任何外来色相，和这些主题「主按钮就是黑白」的语言一致。
+   accent（=缓存）沿用上面的 primary 派生（近黑/近白）；「新算」墨阶整体下压
+   一档与 accent 拉开；seq ramp 顶部两档在灰阶下会贴在一起，重排为到 accent
+   为止的等距灰梯。公式全部混向 card/foreground，亮暗模式自动反向。
+   （:root:not([data-theme]) 是 inline 脚本失败时的兜底路径，同样中性。） */
+:root:not([data-theme]) .tu-viz,
+[data-theme="neutral"] .tu-viz,
+[data-theme="zinc"] .tu-viz,
+[data-theme="slate"] .tu-viz,
+[data-theme="stone"] .tu-viz,
+[data-theme="gray"] .tu-viz {
+  --tu-ink: color-mix(in oklab, var(--foreground) 52%, var(--card));
+  --tu-ink-2: color-mix(in oklab, var(--foreground) 33%, var(--card));
+  --tu-ink-3: color-mix(in oklab, var(--foreground) 18%, var(--card));
+  --tu-seq-1: color-mix(in oklab, var(--tu-accent) 10%, var(--card));
+  --tu-seq-2: color-mix(in oklab, var(--tu-accent) 22%, var(--card));
+  --tu-seq-3: color-mix(in oklab, var(--tu-accent) 35%, var(--card));
+  --tu-seq-4: color-mix(in oklab, var(--tu-accent) 49%, var(--card));
+  --tu-seq-5: color-mix(in oklab, var(--tu-accent) 64%, var(--card));
+  --tu-seq-6: color-mix(in oklab, var(--tu-accent) 81%, var(--card));
+  --tu-seq-7: var(--tu-accent);
+}
+
+/* ─── Conversation canvas (ReactFlow) ─── */
+
+/* Running-conversation breathing ring: static shadow on its own overlay ring,
+   animating opacity only so the compositor owns every frame with no main-thread
+   style recalc or repaint. Guarded by motion-safe at the usage site, which also
+   gives it the card's own corner (`canvas-board-units rounded-xl`) so the halo
+   hugs the card at every corner. */
+.canvas-breathe-ring {
+  position: absolute;
+  inset: 0;
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 14%, transparent);
+  pointer-events: none;
+  opacity: 0;
+  animation: canvas-breathe 2.6s ease-in-out infinite;
+}
+
+@keyframes canvas-breathe {
+  0%,
+  100% {
+    opacity: 0;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.canvas-surface {
+  /* Dots grid ink; when the workspace background image is on, the surface
+     turns transparent so the image shows through — drop the dot ink so the
+     grid reads as texture, not noise. */
+  --canvas-dot-color: color-mix(
+    in oklab,
+    var(--muted-foreground) 22%,
+    transparent
+  );
+  /* ReactFlow theme variables → app tokens, all 12 presets + dark for free. */
+  --xy-background-color: transparent;
+  --xy-minimap-background-color: var(--card);
+  --xy-minimap-mask-background-color: color-mix(
+    in oklab,
+    var(--muted-foreground) 12%,
+    transparent
+  );
+  --xy-minimap-node-background-color: color-mix(
+    in oklab,
+    var(--muted-foreground) 30%,
+    transparent
+  );
+  --xy-selection-background-color: color-mix(
+    in oklab,
+    var(--primary) 8%,
+    transparent
+  );
+  --xy-selection-border-default: 1px solid
+    color-mix(in oklab, var(--primary) 45%, transparent);
+  --xy-node-border-radius: calc(var(--radius) * 1.2);
+  background-color: var(--background);
+}
+/* Board units.
+ *
+ * Everything ON the board — where a card sits, how wide a region is, how tall a
+ * row of the grid is — is a FLOW unit: a plain number that ReactFlow renders,
+ * SQLite stores and the Rust side mirrors (`canvas_detach_member` lands a
+ * detached card with the same arithmetic). A rem cannot be a coordinate, so
+ * those numbers can never follow the appearance zoom.
+ *
+ * The typography inside them therefore must not either, or the two disagree at
+ * every zoom but 100%: the slot stays 132 tall while its contents grow, which is
+ * how a card ended up with a title clipped through the middle of a line at 150%
+ * and a blank third line's worth of dead space at 116%. Same for a region's
+ * fixed header band and a note's fixed box.
+ *
+ * So the board opts out of the app's zoom and keeps its own scale — which it
+ * already has, and which is the honest knob for "make the board bigger": the
+ * zoom control in the corner (and the wheel), persisted per visit.
+ *
+ * Redefining the theme variables is enough for the utilities, because every
+ * Tailwind v4 size resolves through one: `p-3` → `calc(var(--spacing) * 3)`,
+ * `text-xs` → `var(--text-xs)`, `rounded-xl` → `calc(var(--radius) * 1.4)`. The
+ * line heights those text utilities pair with are unitless ratios and follow
+ * their font size for free; the INHERITED one does not, hence the reset below.
+ *
+ * Applies to board CONTENT only. The dock, the zoom pill, the minimap and every
+ * portalled menu are window chrome and keep following the appearance zoom. */
+.canvas-board-units {
+  /* The inherited metrics matter as much as the scale below: text with no size
+     utility of its own would otherwise arrive from outside the board already
+     scaled. 16px is what the root font-size is at 100%, which is the whole
+     definition of "board units".
+
+     `line-height` has to be restated for a subtler reason: `:root` declares it
+     in `em` (deliberately — see the note up there), and an em line-height
+     computes to an absolute LENGTH before it inherits. So a 13px label with no
+     `leading-*` of its own would sit in the root's 36px line box at 150% no
+     matter what this scope says about font sizes — enough to burst a region's
+     fixed 40px header band. Unitless re-resolves against each element's own
+     size, and lands on exactly the same 24px as the root does at 100%. */
+  font-size: 16px;
+  line-height: 1.5;
+  --spacing: 4px;
+  --text-xs: 12px;
+  --text-sm: 14px;
+  --text-base: 16px;
+  --text-lg: 18px;
+  --text-xl: 20px;
+  --text-2xl: 24px;
+  /* 圆角跟外观滑块走，但同样要去掉缩放档位：--app-radius 是 rem（随缩放放大），
+     除以 --ui-zoom 还原成 100% 下的长度。 */
+  --radius: calc(var(--app-radius) / var(--ui-zoom, 1));
+}
+[data-workspace-bg="on"] .canvas-surface {
   background-color: transparent;
-  -webkit-mask-image: none;
-  mask-image: none;
+  --canvas-dot-color: color-mix(
+    in oklab,
+    var(--muted-foreground) 12%,
+    transparent
+  );
 }
-[data-workspace-bg="on"]
-  .browser-tab-item[data-active="true"]
-  .browser-tab-seat::before {
-  border-bottom: 1px solid var(--ws-chrome-border);
-  border-right: 1px solid var(--ws-chrome-border);
-  border-bottom-right-radius: 0.5rem;
+.canvas-surface .canvas-dots circle {
+  fill: var(--canvas-dot-color);
 }
-[data-workspace-bg="on"]
-  .browser-tab-item[data-active="true"]
-  .browser-tab-seat::after {
-  border-bottom: 1px solid var(--ws-chrome-border);
-  border-left: 1px solid var(--ws-chrome-border);
-  border-bottom-left-radius: 0.5rem;
+/* Appearance only. What takes the map OUT of the absolute positioning its own
+   `<Panel>` wrapper comes with — so it can stack above the zoom controls rather
+   than land on them — is an inline style on the component, deliberately: see
+   the note in `canvas-dock`. Do not re-add `position`/`margin` here; two owners
+   of one layout decision is how it got broken the first time. */
+.canvas-surface .canvas-minimap {
+  border-radius: calc(var(--radius) * 1.2);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  transition: opacity 120ms ease;
+}
+/* Out of the way while the board is being dragged. The map is an orientation
+   aid for a board that is standing still; during a pan it is a bright rectangle
+   redrawing itself while the thing it depicts moves under it. Opacity rather
+   than `display: none` so the controls beneath it don't jump up and back, and
+   so it fades in rather than popping. */
+.canvas-surface[data-canvas-panning] .canvas-minimap {
+  opacity: 0;
+}
+/* RF wraps each custom node in an absolutely-positioned div; the default
+   focus outline fights the cards' own selected ring. */
+.canvas-surface .react-flow__node:focus {
+  outline: none;
+}
+/* A left-drag on empty board draws the marquee — and ReactFlow deliberately
+   does NOT `preventDefault` that pointerdown (it only does so when the press
+   landed on a child), so the browser drops a text-selection anchor on the pane
+   as well. The drag then sweeps a native selection through every `select-text`
+   region in DOCUMENT order, which is why an expanded card's transcript
+   highlighted even when the marquee never touched it. Refusing to start a
+   selection on the pane removes the anchor; `.select-text` inside a card opts
+   itself back in, so dragging within a transcript still selects its text. Same
+   mechanism ReactFlow already applies to `.react-flow__node` — this just puts
+   it one level up, on their shared container. */
+.canvas-surface .react-flow__pane {
+  user-select: none;
+}
+/* …and for the duration of the drag, nothing on the board is selectable at all.
+   The rule above only refuses the ANCHOR; a subtree that opts back in is still
+   fair game for a selection sweeping through it, and two of them do opt back in
+   — a card body says `select-text`, and form controls get it from the UA
+   stylesheet. `!important` is what beats those, and the attribute is what keeps
+   it to the gesture (`use-canvas-marquee-text-guard`), so selecting a reply
+   inside a card is untouched. Same shape as the panning cursor below. */
+.canvas-surface[data-canvas-marquee],
+.canvas-surface[data-canvas-marquee] * {
+  user-select: none !important;
+}
+/* Right-drag panning is ours, not d3-zoom's (every draggable node carries the
+   `nopan` class its filter refuses), so the grabbing cursor is ours too — and
+   it has to beat every element's own cursor, including a card's text. */
+.canvas-surface[data-canvas-panning],
+.canvas-surface[data-canvas-panning] * {
+  cursor: grabbing !important;
 }
 
-/* 激活 tab 拱门「顶 + 两侧」描边：画在 .browser-tab-item 的 ::after（Reorder.Item 未
-   overflow-hidden，脚可外飘）。top:0 = group pt-1.5 下沿(y6)，bottom:0.5rem → 竖边止于
-   y32，正好接上 seat 的反向圆角脚(y32→40)；竖边不再越过脚部下探到 y40，消除脚部两侧的
-   「垂直角边框」毛刺。rounded-t 出拱顶。仅 bg-on + 激活生效，关图无 ::after（零回归）。
-   ★left/right:-1px（而非 0）：竖边描边画在盒内沿，若贴 tab 边(left:0)则落在 x∈[0,1]（tab
-   内侧），而 seat 脚的竖直切线描边在 tab 外沿 x∈[-1,0]（脚 ::before/::after 往 gutter 外
-   飘 0.5rem，border 画在其内沿）——两者差 1px 形成 y32 处「水平错位」，正是用户反馈激活 tab
-   底部两角弧度「断断续续」的成因。把两侧各外移 1px → 竖边与脚竖直切线共线(x∈[-1,0] /
-   [w,w+1])，拱门侧边与反向弧脚无缝相接。取代旧的 .ws-tab-arch（整高边框底部越界成毛刺）。 */
-[data-workspace-bg="on"] .browser-tab-item[data-active="true"]::after {
+/* Built-in browser: indeterminate loading bar under the toolbar. */
+@keyframes browser-loading {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+/* Computer use: the mark an agent's action leaves where it landed — a ring
+   that opens and fades, and the whole mark fading after it. */
+@keyframes computer-marker-ring {
+  0% {
+    transform: scale(0.4);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(2.6);
+    opacity: 0;
+  }
+}
+@keyframes computer-marker-fade {
+  0%,
+  60% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+/* Personal agent: the message a jump landed on flashes once (2s) — a ring,
+   so the bubble keeps its own fill; with reduced motion the ring holds for
+   the same time instead (the page removes the class). */
+@keyframes pa-flash {
+  0%,
+  35% {
+    box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 40%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 3px transparent;
+  }
+}
+.pa-flash {
+  animation: pa-flash 2s ease-out;
+}
+.pa-flash-static {
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 35%, transparent);
+}
+
+/* Personal agent: an activity row's "More" (`RowMenu`) in parts — a hairline
+   over each that holds anything when one before it does (one that holds
+   nothing is not drawn at all). */
+[data-pa-menu-part]:not(:empty) ~ [data-pa-menu-part]:not(:empty)::before {
+  content: "";
+  display: block;
+  height: 1px;
+  margin: 0.25rem 0.25rem;
+  background: var(--border);
+}
+
+/* Personal agent: what sits inside a bubble (a work row, a work pill, a
+   quote, code) is the bubble's own colour a step deeper — a translucent wash
+   over it, never a colour of its own (a white card on the grey read as a
+   hole in it) — and a step deeper again under the pointer and when pressed:
+   `--pa-inset`, `--pa-inset-hover`, `--pa-inset-active`. Each state moves
+   away from the bubble, never back towards it, so a hovered card stands out
+   more rather than fading into its bubble (Radix Colors' component steps,
+   Material's state layers). Being translucent, the washes read the same
+   over a workspace background image. */
+
+/* Personal agent: an assistant's face itself, on its conversation
+   (`data-pa-face`): its body's colour and its eyes', the very palette steps
+   its face is drawn in (`FACE_BODY`, `FACE_EYES` in bot-avatar.tsx) — for
+   the owner's bubbles, which are its body's colour with the words in its
+   eyes'. */
+[data-pa-face="black"] {
+  --pa-body: var(--color-neutral-900);
+  --pa-eyes: var(--color-white);
+}
+.dark [data-pa-face="black"] {
+  --pa-body: var(--color-neutral-200);
+  --pa-eyes: var(--color-neutral-900);
+}
+[data-pa-face="brown"] {
+  --pa-body: var(--color-amber-800);
+  --pa-eyes: var(--color-white);
+}
+.dark [data-pa-face="brown"] {
+  --pa-body: var(--color-amber-600);
+}
+[data-pa-face="red"] {
+  --pa-body: var(--color-red-500);
+  --pa-eyes: var(--color-white);
+}
+.dark [data-pa-face="red"] {
+  --pa-body: var(--color-red-400);
+}
+[data-pa-face="orange"] {
+  --pa-body: var(--color-orange-500);
+  --pa-eyes: var(--color-neutral-900);
+}
+.dark [data-pa-face="orange"] {
+  --pa-body: var(--color-orange-400);
+}
+[data-pa-face="yellow"] {
+  --pa-body: var(--color-yellow-400);
+  --pa-eyes: var(--color-neutral-900);
+}
+.dark [data-pa-face="yellow"] {
+  --pa-body: var(--color-yellow-300);
+}
+[data-pa-face="green"] {
+  --pa-body: var(--color-green-500);
+  --pa-eyes: var(--color-white);
+}
+.dark [data-pa-face="green"] {
+  --pa-body: var(--color-green-400);
+  --pa-eyes: var(--color-neutral-900);
+}
+[data-pa-face="teal"] {
+  --pa-body: var(--color-teal-500);
+  --pa-eyes: var(--color-white);
+}
+.dark [data-pa-face="teal"] {
+  --pa-body: var(--color-teal-400);
+  --pa-eyes: var(--color-neutral-900);
+}
+[data-pa-face="blue"] {
+  --pa-body: var(--color-blue-500);
+  --pa-eyes: var(--color-white);
+}
+.dark [data-pa-face="blue"] {
+  --pa-body: var(--color-blue-400);
+}
+[data-pa-face="purple"] {
+  --pa-body: var(--color-violet-500);
+  --pa-eyes: var(--color-white);
+}
+.dark [data-pa-face="purple"] {
+  --pa-body: var(--color-violet-400);
+}
+[data-pa-face="magenta"] {
+  --pa-body: var(--color-fuchsia-500);
+  --pa-eyes: var(--color-white);
+}
+.dark [data-pa-face="magenta"] {
+  --pa-body: var(--color-fuchsia-400);
+}
+[data-pa-face="gray"] {
+  --pa-body: var(--color-slate-400);
+  --pa-eyes: var(--color-neutral-900);
+}
+.dark [data-pa-face="gray"] {
+  --pa-body: var(--color-slate-500);
+  --pa-eyes: var(--color-white);
+}
+
+/* Personal agent: the first setup's screen — a soft wash of the face's
+   colour (`--pa-body`; the theme's for a picture) from behind it, a glow
+   round the face that breathes slowly and rings that ripple out from it
+   (both held still with reduced motion). A black or grey face is a light
+   touch of grey, never a cloud. The colour eases over as another face is
+   picked. An assistant's own page (`data-pa-bot-frame`) has the same wash
+   and glow, without the ripples; the "new work assistant" box's head
+   (`data-pa-new-bot-head`) the glow. */
+@property --pa-setup-tint {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+[data-pa-setup-frame],
+[data-pa-bot-frame],
+[data-pa-new-bot-head] {
+  --pa-setup-tint: var(--pa-body, var(--primary));
+  --pa-setup-wash: 15%;
+  --pa-setup-halo: 0.24;
+  --pa-setup-ring: 40%;
+  transition: --pa-setup-tint 400ms ease;
+}
+[data-pa-setup-frame][data-pa-face="black"],
+[data-pa-setup-frame][data-pa-face="gray"],
+[data-pa-bot-frame][data-pa-face="black"],
+[data-pa-bot-frame][data-pa-face="gray"],
+[data-pa-new-bot-head][data-pa-face="black"],
+[data-pa-new-bot-head][data-pa-face="gray"] {
+  --pa-setup-wash: 4%;
+  --pa-setup-halo: 0.08;
+  --pa-setup-ring: 22%;
+}
+.pa-setup-wash {
+  background: radial-gradient(
+    50% 40% at var(--pa-setup-wash-at, 50% 32%),
+    color-mix(in oklab, var(--pa-setup-tint) var(--pa-setup-wash), transparent),
+    transparent 75%
+  );
+}
+/* Side by side (the frame 56rem wide or more, `data-wide`): behind the
+   face, on the left — the middle of the 25rem column ending 2rem short of
+   the middle; right to left, on the right. */
+[data-pa-setup-frame][data-wide] .pa-setup-wash {
+  --pa-setup-wash-at: calc(50% - 14.5rem) 50%;
+}
+[dir="rtl"] [data-pa-setup-frame][data-wide] .pa-setup-wash {
+  --pa-setup-wash-at: calc(50% + 14.5rem) 50%;
+}
+/* An assistant's own page: behind its face at the top of the column; side
+   by side, in the middle of the left part (two fifths of the width). */
+[data-pa-bot-frame] .pa-setup-wash {
+  --pa-setup-wash-at: 50% 9rem;
+}
+[data-pa-bot-frame][data-wide] .pa-setup-wash {
+  --pa-setup-wash-at: 20% 50%;
+}
+[dir="rtl"] [data-pa-bot-frame][data-wide] .pa-setup-wash {
+  --pa-setup-wash-at: 80% 50%;
+}
+.pa-setup-halo {
+  position: absolute;
+  inset: -16%;
+  border-radius: 9999px;
+  background: var(--pa-setup-tint);
+  opacity: var(--pa-setup-halo);
+  filter: blur(22px);
+  pointer-events: none;
+}
+.pa-setup-ripple {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  pointer-events: none;
+}
+.pa-setup-ripple::before,
+.pa-setup-ripple::after {
   content: "";
   position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  border: 1.5px solid
+    color-mix(in oklab, var(--pa-setup-tint) var(--pa-setup-ring), transparent);
+  opacity: 0;
+}
+@keyframes pa-setup-breathe {
+  0%,
+  100% {
+    transform: scale(0.92);
+  }
+  50% {
+    transform: scale(1.06);
+  }
+}
+@keyframes pa-setup-ripple {
+  0% {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(1.6);
+    opacity: 0;
+  }
+}
+/* The die beside the name, rolled. */
+@keyframes pa-setup-roll {
+  0% {
+    transform: rotate(0deg) scale(1);
+  }
+  50% {
+    transform: rotate(200deg) scale(1.2);
+  }
+  100% {
+    transform: rotate(360deg) scale(1);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .pa-setup-halo {
+    animation: pa-setup-breathe 4.5s ease-in-out infinite;
+  }
+  .pa-setup-ripple::before,
+  .pa-setup-ripple::after {
+    animation: pa-setup-ripple 4s cubic-bezier(0.2, 0.6, 0.35, 1) infinite;
+  }
+  .pa-setup-ripple::after {
+    animation-delay: 2s;
+  }
+}
+
+/* Personal agent: an assistant's face colour (10.7), on its conversation
+   (`data-pa-face`): once for the light theme and once for the dark. */
+[data-pa-face="black"] {
+  --pa-face: oklch(0.205 0 0);
+}
+.dark [data-pa-face="black"] {
+  --pa-face: oklch(0.87 0 0);
+}
+[data-pa-face="brown"] {
+  --pa-face: oklch(0.473 0.137 46.201);
+}
+.dark [data-pa-face="brown"] {
+  --pa-face: oklch(0.666 0.179 58.318);
+}
+[data-pa-face="red"] {
+  --pa-face: oklch(0.577 0.245 27.325);
+}
+.dark [data-pa-face="red"] {
+  --pa-face: oklch(0.704 0.191 22.216);
+}
+[data-pa-face="orange"] {
+  --pa-face: oklch(0.646 0.222 41.116);
+}
+.dark [data-pa-face="orange"] {
+  --pa-face: oklch(0.75 0.183 55.934);
+}
+[data-pa-face="yellow"] {
+  --pa-face: oklch(0.795 0.184 86.047);
+}
+.dark [data-pa-face="yellow"] {
+  --pa-face: oklch(0.905 0.182 98.111);
+}
+[data-pa-face="green"] {
+  --pa-face: oklch(0.627 0.194 149.214);
+}
+.dark [data-pa-face="green"] {
+  --pa-face: oklch(0.792 0.209 151.711);
+}
+[data-pa-face="teal"] {
+  --pa-face: oklch(0.6 0.118 184.704);
+}
+.dark [data-pa-face="teal"] {
+  --pa-face: oklch(0.777 0.152 181.912);
+}
+[data-pa-face="blue"] {
+  --pa-face: oklch(0.546 0.245 262.881);
+}
+.dark [data-pa-face="blue"] {
+  --pa-face: oklch(0.707 0.165 254.624);
+}
+[data-pa-face="purple"] {
+  --pa-face: oklch(0.541 0.281 293.009);
+}
+.dark [data-pa-face="purple"] {
+  --pa-face: oklch(0.702 0.183 293.541);
+}
+[data-pa-face="magenta"] {
+  --pa-face: oklch(0.591 0.293 322.896);
+}
+.dark [data-pa-face="magenta"] {
+  --pa-face: oklch(0.74 0.238 322.16);
+}
+[data-pa-face="gray"] {
+  --pa-face: oklch(0.446 0.043 257.281);
+}
+.dark [data-pa-face="gray"] {
+  --pa-face: oklch(0.704 0.04 256.788);
+}
+
+/* Personal agent: the owner's bubble is the assistant's face — its body's
+   colour, the words in its eyes' (the theme's colour and the words on it,
+   for one with a picture for a face) — so it reads as theirs, in that
+   conversation's colour; the assistant's bubbles (below) are grey. What
+   sits inside (a quote) washes it with the words' colour, and takes it for
+   its own words and its edge (set on what is inside: the bubble's own
+   colour falls back on the theme's). It stays solid over a workspace
+   background image: the colour is what says whose it is. */
+.pa-owner-bubble {
+  --pa-own: var(--pa-body, var(--primary));
+  --pa-own-ink: var(--pa-eyes, var(--primary-foreground));
+  --foreground: var(--pa-own-ink);
+  --muted-foreground: color-mix(in oklab, var(--pa-own-ink) 72%, transparent);
+  --pa-inset: color-mix(in oklab, var(--pa-own-ink) 14%, transparent);
+  --pa-inset-hover: color-mix(in oklab, var(--pa-own-ink) 20%, transparent);
+  --pa-inset-active: color-mix(in oklab, var(--pa-own-ink) 26%, transparent);
+  /* A thing in it (a quote, `INSET_SURFACE`): that wash, no line — not the
+     white card it is on the assistant's grey. */
+  --pa-object: var(--pa-inset);
+  --pa-object-hover: var(--pa-inset-hover);
+  --pa-object-active: var(--pa-inset-active);
+  --pa-object-edge: transparent;
+  background-color: var(--pa-own);
+  color: var(--pa-own-ink);
+}
+.pa-owner-bubble > * {
+  --primary: var(--pa-own-ink);
+}
+
+/* Personal agent: a card's main button is filled in its assistant's colour
+   (its face's body, the words in its eyes') — a card in its conversation
+   (codeg's `data-pa-surface`, an assistant's json-render card), and an
+   activity card of its (`ActivityCard`'s `face`). One with a picture for a
+   face, or of no assistant, keeps the theme's. Only the button's own
+   colours: a main button drawn outlined (`QUIET_MAIN`) stays so. A button
+   by its element, not its `data-slot`: one a tooltip or a popover opens
+   from (`asChild`) carries the trigger's slot. */
+[data-pa-face]
+  [data-pa-list]
+  :is([data-pa-surface], [data-slot="card"])
+  :is(button, a)[data-variant="default"]:not(
+    .pa-owner-bubble *,
+    [data-slot="badge"]
+  ),
+[data-pa-shape="card"][data-pa-face]
+  :is(button, a)[data-variant="default"]:not([data-slot="badge"]) {
+  --primary: var(--pa-body);
+  --primary-foreground: var(--pa-eyes);
+}
+
+/* Personal agent: the bubbles on the assistants' side — the personal
+   agent's replies, and the news of the work it handed out — are a plain
+   grey with no border, whatever the theme's colour: the theme's own text
+   colour mixed into its page colour (a light grey in the light theme, a
+   dark one in the dark), so a tinted theme gives it no more than its own
+   faint cast. What sits inside one (a work row, a work pill, a quote, code)
+   washes it with more of the text colour: a deeper grey in the light theme,
+   a lighter one in the dark — the step a dark theme's raised surfaces take.
+   Over a workspace background image the bubble turns translucent as the
+   conversation's message surfaces do, with their hairline. */
+.pa-agent-bubble {
+  --pa-inset: color-mix(in oklab, var(--foreground) 4%, transparent);
+  --pa-inset-hover: color-mix(in oklab, var(--foreground) 7%, transparent);
+  --pa-inset-active: color-mix(in oklab, var(--foreground) 10%, transparent);
+  background-color: var(--muted);
+  background-color: color-mix(
+    in oklab,
+    var(--foreground) 4.5%,
+    var(--background)
+  );
+}
+.dark .pa-agent-bubble {
+  --pa-inset: color-mix(in oklab, var(--foreground) 5%, transparent);
+  --pa-inset-hover: color-mix(in oklab, var(--foreground) 9%, transparent);
+  --pa-inset-active: color-mix(in oklab, var(--foreground) 12%, transparent);
+  background-color: color-mix(
+    in oklab,
+    var(--foreground) 9%,
+    var(--background)
+  );
+}
+/* A thing inside a bubble (`INSET_SURFACE`: a work row, a pill, a quote, a
+   choice's panel): a white card with a hairline on the bubble's grey — the
+   card's colour, as an assistant's own card — and, on such a card (codeg's
+   `data-pa-surface`, a json-render card), the card's colour a step deeper
+   with no line, as a list's item on it is. */
+.pa-agent-bubble {
+  --pa-object: var(--card);
+  --pa-object-hover: color-mix(in oklab, var(--foreground) 4%, var(--card));
+  --pa-object-active: color-mix(in oklab, var(--foreground) 7%, var(--card));
+  --pa-object-edge: color-mix(in oklab, var(--foreground) 10%, transparent);
+}
+/* A card in the conversation — on a bubble, or a message of its own with
+   no bubble round it (`CardMessage`, a reply that is one card, and what is
+   over and under that card: its quote): its own steps of the text's
+   colour, the things on it a wash of them, no line. */
+:is(.pa-agent-bubble, [data-pa-list])
+  :is([data-pa-surface], [data-slot="card"], [data-pa-bare]) {
+  --pa-inset: color-mix(in oklab, var(--foreground) 4%, transparent);
+  --pa-inset-hover: color-mix(in oklab, var(--foreground) 7%, transparent);
+  --pa-inset-active: color-mix(in oklab, var(--foreground) 10%, transparent);
+  --pa-object: var(--pa-inset);
+  --pa-object-hover: var(--pa-inset-hover);
+  --pa-object-active: var(--pa-inset-active);
+  --pa-object-edge: transparent;
+}
+.dark
+  :is(.pa-agent-bubble, [data-pa-list])
+  :is([data-pa-surface], [data-slot="card"], [data-pa-bare]) {
+  --pa-inset: color-mix(in oklab, var(--foreground) 5%, transparent);
+  --pa-inset-hover: color-mix(in oklab, var(--foreground) 9%, transparent);
+  --pa-inset-active: color-mix(in oklab, var(--foreground) 12%, transparent);
+}
+/* A card's colour by its kind (`CardMessage`'s `tone`: what needs an
+   answer amber, an acceptance green, a routine teal…): its head band
+   (`.pa-card-head`: `SheetHead`, `CARD_TITLE_BAND`; an assistant's
+   json-render card's header, `.pa-outer-card`) a faint wash of it, the
+   kind's icon and the small heading in its ink. An assistant's own card
+   (a brief, a report) is blue, as codeg's brief is, unless it sits in a
+   card of a kind. A
+   wash, not a colour of its own: over a workspace background image it
+   stays as see-through as the card under it. What a head says in a colour
+   of its own (a state's) keeps it, set on the words inside the head: these
+   rules are outside Tailwind's layers, so on the head itself they win over
+   any utility. */
+[data-pa-card-tone="amber"] {
+  --pa-card-tone: var(--color-amber-500);
+  --pa-card-ink: var(--color-amber-700);
+}
+.dark [data-pa-card-tone="amber"] {
+  --pa-card-tone: var(--color-amber-400);
+  --pa-card-ink: var(--color-amber-300);
+}
+[data-pa-card-tone="orange"] {
+  --pa-card-tone: var(--color-orange-500);
+  --pa-card-ink: var(--color-orange-700);
+}
+.dark [data-pa-card-tone="orange"] {
+  --pa-card-tone: var(--color-orange-400);
+  --pa-card-ink: var(--color-orange-300);
+}
+[data-pa-card-tone="rose"] {
+  --pa-card-tone: var(--color-rose-500);
+  --pa-card-ink: var(--color-rose-700);
+}
+.dark [data-pa-card-tone="rose"] {
+  --pa-card-tone: var(--color-rose-400);
+  --pa-card-ink: var(--color-rose-300);
+}
+[data-pa-card-tone="fuchsia"] {
+  --pa-card-tone: var(--color-fuchsia-500);
+  --pa-card-ink: var(--color-fuchsia-700);
+}
+.dark [data-pa-card-tone="fuchsia"] {
+  --pa-card-tone: var(--color-fuchsia-400);
+  --pa-card-ink: var(--color-fuchsia-300);
+}
+[data-pa-card-tone="violet"] {
+  --pa-card-tone: var(--color-violet-500);
+  --pa-card-ink: var(--color-violet-700);
+}
+.dark [data-pa-card-tone="violet"] {
+  --pa-card-tone: var(--color-violet-400);
+  --pa-card-ink: var(--color-violet-300);
+}
+[data-pa-card-tone="indigo"] {
+  --pa-card-tone: var(--color-indigo-500);
+  --pa-card-ink: var(--color-indigo-700);
+}
+.dark [data-pa-card-tone="indigo"] {
+  --pa-card-tone: var(--color-indigo-400);
+  --pa-card-ink: var(--color-indigo-300);
+}
+[data-pa-card-tone="blue"] {
+  --pa-card-tone: var(--color-blue-500);
+  --pa-card-ink: var(--color-blue-700);
+}
+.dark [data-pa-card-tone="blue"] {
+  --pa-card-tone: var(--color-blue-400);
+  --pa-card-ink: var(--color-blue-300);
+}
+[data-pa-card-tone="sky"] {
+  --pa-card-tone: var(--color-sky-500);
+  --pa-card-ink: var(--color-sky-700);
+}
+.dark [data-pa-card-tone="sky"] {
+  --pa-card-tone: var(--color-sky-400);
+  --pa-card-ink: var(--color-sky-300);
+}
+[data-pa-card-tone="cyan"] {
+  --pa-card-tone: var(--color-cyan-500);
+  --pa-card-ink: var(--color-cyan-700);
+}
+.dark [data-pa-card-tone="cyan"] {
+  --pa-card-tone: var(--color-cyan-400);
+  --pa-card-ink: var(--color-cyan-300);
+}
+[data-pa-card-tone="teal"] {
+  --pa-card-tone: var(--color-teal-500);
+  --pa-card-ink: var(--color-teal-700);
+}
+.dark [data-pa-card-tone="teal"] {
+  --pa-card-tone: var(--color-teal-400);
+  --pa-card-ink: var(--color-teal-300);
+}
+[data-pa-card-tone="emerald"] {
+  --pa-card-tone: var(--color-emerald-500);
+  --pa-card-ink: var(--color-emerald-700);
+}
+.dark [data-pa-card-tone="emerald"] {
+  --pa-card-tone: var(--color-emerald-400);
+  --pa-card-ink: var(--color-emerald-300);
+}
+:root {
+  --pa-card-tone-own: var(--color-blue-500);
+}
+.dark {
+  --pa-card-tone-own: var(--color-blue-400);
+}
+:where(.pa-card-head, .pa-outer-card > [data-slot="card-header"]) {
+  background-color: color-mix(
+    in oklab,
+    var(--pa-card-tone, var(--pa-card-tone-own)) 9%,
+    transparent
+  );
+}
+:where(.dark)
+  :where(.pa-card-head, .pa-outer-card > [data-slot="card-header"]) {
+  background-color: color-mix(
+    in oklab,
+    var(--pa-card-tone, var(--pa-card-tone-own)) 14%,
+    transparent
+  );
+}
+:where([data-pa-sheet-head]) {
+  color: var(--pa-card-ink, var(--muted-foreground));
+}
+[data-workspace-bg="on"] .pa-agent-bubble {
+  background-color: color-mix(in oklab, var(--muted) 58%, transparent);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+/* Over a workspace background image a card in the conversation turns
+   see-through as the bubble does: the card's colour at the bubble's
+   strength, its own edge round it, the image showing through — a card of
+   its own, one on a bubble, an assistant's. Only the outermost: a card on
+   a card is a wash of the text's colour already, and a part drawn flat on
+   its card stays so. What is white on a bubble (`INSET_SURFACE`: a work
+   row, a pill, a quote) turns so too, each step under the pointer at the
+   same strength. */
+[data-workspace-bg="on"]
+  [data-pa-list]
+  :is([data-pa-surface], [data-slot="card"]):not(
+    :is([data-pa-surface], [data-slot="card"]) *
+  ) {
+  background-color: color-mix(in oklab, var(--card) 58%, transparent);
+}
+[data-workspace-bg="on"] .pa-agent-bubble {
+  --pa-object: color-mix(in oklab, var(--card) 58%, transparent);
+  --pa-object-hover: color-mix(
+    in oklab,
+    color-mix(in oklab, var(--foreground) 4%, var(--card)) 58%,
+    transparent
+  );
+  --pa-object-active: color-mix(
+    in oklab,
+    color-mix(in oklab, var(--foreground) 7%, var(--card)) 58%,
+    transparent
+  );
+}
+/* Markdown's own surfaces, in the bubble, by the same steps: inline code, a
+   code block and a diagram are the bubble a step deeper, instead of their
+   own greys (one of them the bubble's own) and a code body of the page
+   colour — a white card on the grey; a code block's title bar a step
+   deeper again; and no frame round a code block, as round nothing else in
+   a bubble. The same on a card in the conversation, by its own steps. */
+:is(.pa-agent-bubble, [data-pa-surface])
+  :is(
+    [data-streamdown="inline-code"],
+    [data-streamdown="code-block"],
+    [data-streamdown="mermaid-block"],
+    [data-streamdown="code-block-header"]
+  ) {
+  background-color: var(--pa-inset);
+}
+:is(.pa-agent-bubble, [data-pa-surface]) [data-streamdown="code-block-body"] {
+  background-color: transparent;
+}
+:is(.pa-agent-bubble, [data-pa-surface]) [data-streamdown="code-block"] {
+  border-color: transparent;
+}
+:is(.pa-agent-bubble, [data-pa-surface]) [data-streamdown="code-block-header"] {
+  box-shadow: none;
+}
+/* A table in the conversation has no colour of its own: its body is
+   whatever it sits on — a bubble's grey, a card's white, a workspace
+   image — and its head a step of the text's colour over that, see-through
+   (not the tints a table takes elsewhere, which are a colour of their own
+   and read white on a grey bubble). */
+[data-pa-list] [data-streamdown="table-body"] {
+  background-color: transparent;
+}
+[data-pa-list] [data-streamdown="table-header"] {
+  background-color: color-mix(in oklab, var(--foreground) 4%, transparent);
+}
+.dark [data-pa-list] [data-streamdown="table-header"] {
+  background-color: color-mix(in oklab, var(--foreground) 6%, transparent);
+}
+
+/* A button a menu or popover opens from carries its trigger's slot in
+   place of "button" (`asChild`): matched by its variant all the same. */
+/* Personal agent: a button standing on an assistant's bubble — a card's
+   "hand it to the assistant", "open the task" — is raised off its grey: the
+   page's colour with a hairline and a soft shadow (in the dark theme a step
+   lighter than the bubble), a little deeper under the pointer; the input
+   colour the outline buttons wash themselves with elsewhere is the bubble's
+   own grey, and left it a muddy patch. A ghost button takes the bubble's
+   own step deeper under the pointer, not the page's grey (the bubble's).
+   Not one on a card of its own inside it (a json-render card, or one
+   codeg draws as such: `data-pa-surface`), which has its own surface and
+   its buttons their own colours; the focus ring keeps its shadow. */
+.pa-agent-bubble
+  :is(
+    :is([data-slot="button"], [data-slot$="-trigger"])[data-variant="outline"],
+    :is([data-slot="button"], [data-slot$="-trigger"])[data-variant="secondary"]
+  ):not([data-slot="card"] *, [data-pa-surface] *) {
+  border-color: transparent;
+  background-color: var(--background);
+  /* Under its border too: no grey seam inside the hairline. */
+  background-clip: border-box;
+}
+.pa-agent-bubble
+  :is(
+    :is([data-slot="button"], [data-slot$="-trigger"])[data-variant="outline"],
+    :is([data-slot="button"], [data-slot$="-trigger"])[data-variant="secondary"]
+  ):not([data-slot="card"] *, [data-pa-surface] *):not(:focus-visible) {
+  box-shadow:
+    0 0 0 1px color-mix(in oklab, var(--foreground) 10%, transparent),
+    0 1px 2px color-mix(in oklab, var(--foreground) 6%, transparent);
+}
+.pa-agent-bubble
+  :is(
+    :is([data-slot="button"], [data-slot$="-trigger"])[data-variant="outline"],
+    :is([data-slot="button"], [data-slot$="-trigger"])[data-variant="secondary"]
+  ):not([data-slot="card"] *, [data-pa-surface] *):hover {
+  background-color: color-mix(
+    in oklab,
+    var(--foreground) 7%,
+    var(--background)
+  );
+}
+.dark
+  .pa-agent-bubble
+  :is(
+    :is([data-slot="button"], [data-slot$="-trigger"])[data-variant="outline"],
+    :is([data-slot="button"], [data-slot$="-trigger"])[data-variant="secondary"]
+  ):not([data-slot="card"] *, [data-pa-surface] *) {
+  background-color: color-mix(
+    in oklab,
+    var(--foreground) 20%,
+    var(--background)
+  );
+}
+.dark
+  .pa-agent-bubble
+  :is(
+    :is([data-slot="button"], [data-slot$="-trigger"])[data-variant="outline"],
+    :is([data-slot="button"], [data-slot$="-trigger"])[data-variant="secondary"]
+  ):not([data-slot="card"] *, [data-pa-surface] *):not(:focus-visible) {
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--foreground) 8%, transparent);
+}
+.dark
+  .pa-agent-bubble
+  :is(
+    :is([data-slot="button"], [data-slot$="-trigger"])[data-variant="outline"],
+    :is([data-slot="button"], [data-slot$="-trigger"])[data-variant="secondary"]
+  ):not([data-slot="card"] *, [data-pa-surface] *):hover {
+  background-color: color-mix(
+    in oklab,
+    var(--foreground) 28%,
+    var(--background)
+  );
+}
+.pa-agent-bubble
+  :is([data-slot="button"], [data-slot$="-trigger"])[data-variant="ghost"]:not(
+    [data-slot="card"] *,
+    [data-pa-surface] *
+  ):hover,
+.pa-agent-bubble
+  :is(
+    [data-slot="button"],
+    [data-slot$="-trigger"]
+  )[data-variant="ghost"][aria-expanded="true"]:not(
+    [data-slot="card"] *,
+    [data-pa-surface] *
+  ) {
+  background-color: var(--pa-inset-hover);
+}
+/* Personal agent: a ghost button with words on an assistant's bubble — "not
+   now", "don't bring these up again", "make a team" — is a soft patch of
+   the bubble a step deeper, so it reads as a button and not as words
+   beside the raised ones; deeper under the pointer. One of an icon alone
+   keeps to the bubble until hovered: its shape says it is a button. Not
+   on a card of its own inside it. */
+.pa-agent-bubble {
+  --pa-tonal: color-mix(in oklab, var(--foreground) 6%, transparent);
+  --pa-tonal-hover: color-mix(in oklab, var(--foreground) 10%, transparent);
+}
+.dark .pa-agent-bubble {
+  --pa-tonal: color-mix(in oklab, var(--foreground) 8%, transparent);
+  --pa-tonal-hover: color-mix(in oklab, var(--foreground) 13%, transparent);
+}
+.pa-agent-bubble
+  :is([data-slot="button"], [data-slot$="-trigger"])[data-variant="ghost"]:not(
+    [data-size^="icon"]
+  ):not([data-slot="card"] *, [data-pa-surface] *) {
+  background-color: var(--pa-tonal);
+}
+.pa-agent-bubble
+  :is([data-slot="button"], [data-slot$="-trigger"])[data-variant="ghost"]:not(
+    [data-size^="icon"]
+  ):not([data-slot="card"] *, [data-pa-surface] *):is(
+    :hover,
+    [aria-expanded="true"]
+  ) {
+  background-color: var(--pa-tonal-hover);
+}
+
+/* Personal agent: a card's own buttons and icon tiles in the conversation
+   (a json-render card, a card codeg draws: `data-pa-surface`) take the
+   card's neutral steps of the text's colour, as the card itself does —
+   not the theme's tinted secondary, outline and muted, a coloured patch on
+   a grey card under a colourful theme. Secondary a soft patch, outline a
+   hairline, ghost the patch under the pointer; each a step deeper under
+   it. The theme's colour stays the main button's, and [Stop] keeps its
+   red. In every theme: the steps are of its own text colour. */
+[data-pa-list] {
+  --pa-tonal-card: color-mix(in oklab, var(--foreground) 6%, transparent);
+  --pa-tonal-card-hover: color-mix(
+    in oklab,
+    var(--foreground) 10%,
+    transparent
+  );
+  --pa-hairline-card: color-mix(in oklab, var(--foreground) 14%, transparent);
+}
+.dark [data-pa-list] {
+  --pa-tonal-card: color-mix(in oklab, var(--foreground) 9%, transparent);
+  --pa-tonal-card-hover: color-mix(
+    in oklab,
+    var(--foreground) 14%,
+    transparent
+  );
+  --pa-hairline-card: color-mix(in oklab, var(--foreground) 16%, transparent);
+}
+[data-pa-list]
+  :is([data-slot="card"], [data-pa-surface])
+  :is([data-slot="button"], [data-slot$="-trigger"])[data-variant="secondary"] {
+  background-color: var(--pa-tonal-card);
+  color: var(--foreground);
+}
+[data-pa-list]
+  :is([data-slot="card"], [data-pa-surface])
+  :is(
+    [data-slot="button"],
+    [data-slot$="-trigger"]
+  )[data-variant="outline"]:not([data-pa-task-act="stop"]) {
+  border-color: var(--pa-hairline-card);
+  background-color: transparent;
+}
+[data-pa-list]
+  :is([data-slot="card"], [data-pa-surface])
+  :is([data-slot="button"], [data-slot$="-trigger"]):is(
+    [data-variant="outline"],
+    [data-variant="ghost"]
+  ):is(:hover, [aria-expanded="true"]):not([data-pa-task-act="stop"]) {
+  background-color: var(--pa-tonal-card);
+}
+[data-pa-list]
+  :is([data-slot="card"], [data-pa-surface])
+  :is(
+    [data-slot="button"],
+    [data-slot$="-trigger"]
+  )[data-variant="secondary"]:is(:hover, [aria-expanded="true"]) {
+  background-color: var(--pa-tonal-card-hover);
+}
+
+/* Personal agent: a choice on a card — a new assistant's opening question,
+   an assistant's own questions — raised off the bubble as its outline
+   buttons are: the page's colour with a hairline and a soft shadow, the
+   hairline deeper under the pointer (not a grey fill: the bubble's own,
+   the row sank into it). In the dark theme a step lighter than the bubble.
+   The one picked is the theme colour's, its hairline whole. "Other", to
+   write one's own, is the bubble's with a dashed line, its words not
+   faded to look switched off. */
+.pa-choice {
+  background-color: var(--background);
+  box-shadow:
+    0 0 0 1px color-mix(in oklab, var(--foreground) 9%, transparent),
+    0 1px 2px color-mix(in oklab, var(--foreground) 5%, transparent);
+}
+button.pa-choice:enabled:not(.pa-choice-chosen):hover {
+  box-shadow:
+    0 0 0 1px color-mix(in oklab, var(--foreground) 20%, transparent),
+    0 2px 6px color-mix(in oklab, var(--foreground) 7%, transparent);
+}
+.dark .pa-choice {
+  background-color: color-mix(
+    in oklab,
+    var(--foreground) 12%,
+    var(--background)
+  );
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--foreground) 8%, transparent);
+}
+.dark button.pa-choice:enabled:not(.pa-choice-chosen):hover {
+  background-color: color-mix(
+    in oklab,
+    var(--foreground) 16%,
+    var(--background)
+  );
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--foreground) 18%, transparent);
+}
+.pa-choice.pa-choice-chosen {
+  background-color: color-mix(in oklab, var(--primary) 8%, var(--background));
+  box-shadow: 0 0 0 1.5px var(--primary);
+}
+.pa-choice-other {
+  border: 1px dashed color-mix(in oklab, var(--foreground) 22%, transparent);
+  color: color-mix(in oklab, var(--foreground) 78%, transparent);
+}
+.pa-choice-other:enabled:hover {
+  border-color: color-mix(in oklab, var(--foreground) 36%, transparent);
+  background-color: color-mix(in oklab, var(--background) 55%, transparent);
+  color: var(--foreground);
+}
+.dark .pa-choice-other:enabled:hover {
+  background-color: color-mix(in oklab, var(--foreground) 6%, transparent);
+}
+/* Over a workspace background image a choice is see-through as the card
+   under it is: the page's colour at part strength (in the dark theme a
+   step of the text's colour), the one picked a wash of the theme's
+   colour — the hairlines as they are. */
+[data-workspace-bg="on"] .pa-choice {
+  background-color: color-mix(in oklab, var(--background) 55%, transparent);
+}
+[data-workspace-bg="on"].dark .pa-choice {
+  background-color: color-mix(in oklab, var(--foreground) 8%, transparent);
+}
+[data-workspace-bg="on"].dark
+  button.pa-choice:enabled:not(.pa-choice-chosen):hover {
+  background-color: color-mix(in oklab, var(--foreground) 12%, transparent);
+}
+[data-workspace-bg="on"] .pa-choice.pa-choice-chosen {
+  background-color: color-mix(in oklab, var(--primary) 12%, transparent);
+}
+
+/* Personal agent: the bubble a right-click opened its menu on, ringed in the
+   theme's colour (as a jump flashes it, softer) until the menu closes. */
+[data-pa-frame][data-state="open"] > [data-bubble] {
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--primary) 30%, transparent);
+}
+[data-workspace-bg="on"] [data-pa-frame][data-state="open"] > .pa-agent-bubble {
+  box-shadow:
+    inset 0 0 0 1px var(--border),
+    0 0 0 2px color-mix(in oklab, var(--primary) 30%, transparent);
+}
+
+/* Personal agent: switching to another assistant (`SwitchVeil`). What the
+   page shows is the last one's, faded a little once the read takes a
+   moment — a quick one never flickers — under a thin bar running along the
+   conversation's top, which comes in after the same moment. Under reduced
+   motion the bar stands still. */
+[data-pa-switch-veil] > :not([data-pa-switch-bar]) {
+  transition: opacity 150ms ease-out;
+}
+[data-pa-switch-veil][data-pa-switching] > :not([data-pa-switch-bar]) {
+  opacity: 0.55;
+  transition-delay: 120ms;
+}
+[data-pa-switch-bar] {
+  position: absolute;
+  inset-inline: 0;
   top: 0;
-  left: -1px;
-  right: -1px;
-  bottom: 0.5rem;
-  border-top: 1px solid var(--ws-chrome-border);
-  border-left: 1px solid var(--ws-chrome-border);
-  border-right: 1px solid var(--ws-chrome-border);
-  border-top-left-radius: 0.5rem;
-  border-top-right-radius: 0.5rem;
+  z-index: 20;
+  height: 2px;
+  overflow: hidden;
+  pointer-events: none;
+  animation: pa-delayed-in 200ms ease-out 120ms both;
+}
+[data-pa-switch-bar] > span {
+  position: absolute;
+  inset-block: 0;
+  width: 40%;
+  border-radius: var(--radius-4xl);
+  background-color: var(--pa-face, var(--primary));
+  animation: pa-switch-bar 1.1s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+@keyframes pa-switch-bar {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(250%);
+  }
+}
+[dir="rtl"] [data-pa-switch-bar] > span {
+  animation-direction: reverse;
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-pa-switch-bar] > span {
+    width: 100%;
+    opacity: 0.5;
+    animation: none;
+  }
+}
+/* Comes in only once a wait takes a moment: what shows while something is
+   read (the conversation's shape before it is). */
+@keyframes pa-delayed-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.pa-delayed-in {
+  animation: pa-delayed-in 200ms ease-out 150ms both;
+}
+
+/* The personal agent's input box scrolls inside its round box: the
+   OverlayScrollbars look of `.field-scrollbar` (the side panel's bar), with
+   the gutter kept so the text does not re-wrap when the bar appears. Text
+   scrolled past an edge fades out there instead of being cut against the
+   buttons; the bar's strip stays unmasked. `data-fade` is kept by the box. */
+.pa-composer .codeg-composer-scroll {
+  scrollbar-gutter: stable;
+}
+/* Personal agent: the input box in its assistant's colour, as the owner's
+   bubbles are — its border while it has the focus, its send button (the
+   words in its eyes' colour), the line round what is dragged onto it. One
+   with a picture for a face keeps the theme's. */
+[data-pa-face] .pa-composer {
+  --primary: var(--pa-body);
+  --primary-foreground: var(--pa-eyes);
+  --ring: var(--pa-body);
+}
+.pa-composer .codeg-composer-scroll::-webkit-scrollbar {
+  width: 10px;
+}
+.pa-composer .codeg-composer-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.pa-composer .codeg-composer-scroll::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background-color: var(--border);
+  background-clip: padding-box;
+}
+.pa-composer .codeg-composer-scroll::-webkit-scrollbar-thumb:hover {
+  border-width: 1px;
+  background-color: var(--muted-foreground);
+}
+@supports not selector(::-webkit-scrollbar) {
+  .pa-composer .codeg-composer-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+}
+.pa-composer .codeg-composer-scroll[data-fade] {
+  -webkit-mask-image:
+    linear-gradient(
+      to bottom,
+      var(--pa-fade-top, #000),
+      #000 1.25rem,
+      #000 calc(100% - 1.25rem),
+      var(--pa-fade-bottom, #000)
+    ),
+    linear-gradient(#000, #000);
+  mask-image:
+    linear-gradient(
+      to bottom,
+      var(--pa-fade-top, #000),
+      #000 1.25rem,
+      #000 calc(100% - 1.25rem),
+      var(--pa-fade-bottom, #000)
+    ),
+    linear-gradient(#000, #000);
+  -webkit-mask-size:
+    calc(100% - 10px) 100%,
+    10px 100%;
+  mask-size:
+    calc(100% - 10px) 100%,
+    10px 100%;
+  -webkit-mask-position:
+    left top,
+    right top;
+  mask-position:
+    left top,
+    right top;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+}
+[dir="rtl"] .pa-composer .codeg-composer-scroll[data-fade] {
+  -webkit-mask-position:
+    right top,
+    left top;
+  mask-position:
+    right top,
+    left top;
+}
+.pa-composer .codeg-composer-scroll[data-fade~="top"] {
+  --pa-fade-top: transparent;
+}
+.pa-composer .codeg-composer-scroll[data-fade~="bottom"] {
+  --pa-fade-bottom: transparent;
+}
+
+/* ── Motion tokens (10.8) ───────────────────────────────────────────────────
+   One place for how things move; components use the variables and the
+   `motion-*` classes below, never numbers of their own. The springs are
+   solved once and committed as `linear()` curves
+   (`src/lib/motion/spring.ts`, `node --no-warnings
+   scripts/gen-spring-linear.mjs`); its test checks these strings. A webview
+   without `linear()` gets the entrance curve instead. Under reduced motion
+   (the one block at the end of this section) movement becomes fades, loops
+   stop, spinners pulse and the faces rest. */
+:root {
+  --motion-feedback: 120ms;
+  --motion-hover: 140ms;
+  --motion-enter: 160ms;
+  --motion-expand: 200ms;
+  --motion-row: 240ms;
+  --motion-card: 240ms;
+  --motion-crossfade: 260ms;
+  --motion-card-collapse: 300ms;
+  --motion-widget: 320ms;
+  --motion-stagger: 380ms;
+  --motion-pop: 500ms;
+
+  --motion-spin-small: 700ms;
+  --motion-spin: 1200ms;
+  --motion-bounce: 1400ms;
+  --motion-breathe: 2400ms;
+  --motion-shimmer: 1.6s;
+
+  --motion-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --motion-ease-enter: cubic-bezier(0.22, 1, 0.36, 1);
+  --motion-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --motion-ease-emphasis: cubic-bezier(0.23, 1, 0.32, 1);
+
+  /* The springs' durations: their shapes below are played in these. */
+  --motion-spring-fast-duration: 300ms;
+  --motion-spring-pop-duration: 500ms;
+  --motion-spring-fast: cubic-bezier(0.22, 1, 0.36, 1);
+  --motion-spring-pop: cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+@supports (transition-timing-function: linear(0, 1)) {
+  :root {
+    /* mass 1, stiffness 175, damping 26 */
+    --motion-spring-fast: linear(
+      0,
+      0.021,
+      0.072,
+      0.141,
+      0.219,
+      0.3,
+      0.38,
+      0.456,
+      0.526,
+      0.59,
+      0.648,
+      0.699,
+      0.744,
+      0.783,
+      0.817,
+      0.846,
+      0.871,
+      0.892,
+      0.91,
+      0.925,
+      0.938,
+      0.949,
+      0.958,
+      0.965,
+      0.971,
+      0.976,
+      0.981,
+      0.984,
+      0.987,
+      0.99,
+      0.991,
+      0.993,
+      0.994,
+      0.995,
+      0.996,
+      0.997,
+      0.998,
+      0.998,
+      0.998,
+      0.999,
+      1
+    );
+    /* mass 1, stiffness 300, damping 21.8: about 7.8 % overshoot */
+    --motion-spring-pop: linear(
+      0,
+      0.019,
+      0.071,
+      0.145,
+      0.235,
+      0.332,
+      0.432,
+      0.531,
+      0.624,
+      0.71,
+      0.787,
+      0.855,
+      0.912,
+      0.96,
+      0.998,
+      1.028,
+      1.049,
+      1.064,
+      1.074,
+      1.078,
+      1.078,
+      1.076,
+      1.071,
+      1.065,
+      1.057,
+      1.049,
+      1.042,
+      1.034,
+      1.027,
+      1.02,
+      1.015,
+      1.01,
+      1.005,
+      1.002,
+      0.999,
+      0.997,
+      0.996,
+      0.995,
+      0.994,
+      0.994,
+      0.994,
+      0.994,
+      0.995,
+      0.995,
+      0.996,
+      0.996,
+      0.997,
+      0.998,
+      0.998,
+      0.999,
+      1
+    );
+  }
+}
+
+/* A new message: up 12px into place over 240ms while it grows from 0.985
+   over 320ms (`translate` and `scale` are separate properties, so the two
+   run side by side). Put on as it mounts; filled backwards only. */
+.motion-message-enter {
+  animation:
+    motion-rise var(--motion-row) var(--motion-ease-enter) backwards,
+    motion-grow var(--motion-widget) var(--motion-ease-enter) backwards;
+}
+
+@keyframes motion-rise {
+  from {
+    opacity: 0;
+    translate: 0 12px;
+  }
+}
+
+@keyframes motion-grow {
+  from {
+    scale: 0.985;
+  }
+}
+
+@keyframes motion-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+/* A row that opens from no height and shuts to none (roster rows, task rows,
+   the panel's lists), on a grid track so nothing reads layout: the wrapper
+   gets `motion-rows`, its one child is clipped while it moves.
+   `data-state="closed"` shuts it (keep it mounted for `--motion-row`, then
+   remove it); `motion-rows-enter` opens it as it mounts. */
+.motion-rows {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition:
+    grid-template-rows var(--motion-row) var(--motion-spring-fast),
+    opacity var(--motion-row) var(--motion-ease-standard);
+}
+
+.motion-rows > * {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.motion-rows[data-state="closed"] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+
+.motion-rows-enter {
+  animation: motion-rows-open var(--motion-row) var(--motion-spring-fast)
+    backwards;
+}
+
+@keyframes motion-rows-open {
+  from {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+}
+
+/* A hint pill over the timeline ("N need you", "New messages"): in and out
+   over 200ms on the standard curve. `motion-pill` as it mounts;
+   `data-state="closed"` to see it out before removing it. */
+.motion-pill {
+  animation: motion-pill-in var(--motion-expand) var(--motion-ease-standard)
+    backwards;
+  transition:
+    opacity var(--motion-expand) var(--motion-ease-standard),
+    translate var(--motion-expand) var(--motion-ease-standard);
+}
+
+.motion-pill[data-state="closed"] {
+  opacity: 0;
+  translate: 0 6px;
   pointer-events: none;
 }
 
-/* 标签条两端的补缝：group 的 pl-2 在首 tab 外留 0.5rem 无线缝（首 tab 非激活时左端断层）。
-   补缝不能画在 group 上（连续线会盖到激活 tab 下方），且必须跟随边缘 tab 的激活态——激活的
-   边缘 tab 该处是拱门脚（反向圆角描边）而非平线，此处绝不能有平线。故补缝画在「非激活」边缘
-   tab 自己的 ::after 上（激活 tab 的 ::after 已改画拱门轮廓，且 :not([data-active]) 排除它）：
-   往 tab 外侧的 gutter 伸出 0.5rem 平线，接上左侧 reserve 的 ws-strip-line。gutter 落在 group
-   的 padding box 内，overflow-hidden 不裁（同 seat 脚）。宽度 = pl-2 = 0.5rem（改 group 内边距
-   需同步）。仅 bg-on 生效，关图无补缝（零回归）。
-   :last-child 一支目前不会命中：两条嵌入式标签条（会话 tab-bar.tsx / 文件
-   file-workspace-tab-bar.tsx）都把尾部 wrapper 放进 group 当最后一个子元素，末 tab 因此不是
-   :last-child，且 group 右侧无 padding——尾部 wrapper 自己的 ws-strip-line 直接从末 tab 右沿
-   起画，无缝可补。保留该分支是给「末 tab 后确实留了右 gutter」的标签条兜底。 */
-[data-workspace-bg="on"]
-  .browser-tab-item:first-child:not([data-active="true"])::after,
-[data-workspace-bg="on"]
-  .browser-tab-item:last-child:not([data-active="true"])::after {
-  content: "";
-  position: absolute;
-  bottom: 0;
-  height: 1px;
-  width: 0.5rem;
-  background-color: var(--ws-chrome-border);
-  pointer-events: none;
-}
-[data-workspace-bg="on"]
-  .browser-tab-item:first-child:not([data-active="true"])::after {
-  left: -0.5rem;
-}
-[data-workspace-bg="on"]
-  .browser-tab-item:last-child:not([data-active="true"])::after {
-  right: -0.5rem;
+@keyframes motion-pill-in {
+  from {
+    opacity: 0;
+    translate: 0 6px;
+  }
 }
 
-/* 激活 tab 两侧邻居的基线内缩：激活 tab 的反向圆角脚（透明）往外 flare 0.5rem，盖在紧邻
-   tab 上；紧邻 tab 的 ws-strip-line 是**全宽** border-bottom，其被脚罩住的那 0.5rem 会在脚
-   下透出成一小段横线（脚弧只在外端 y40 触到基线，内侧一路悬空）——即用户反馈「激活 tab 角边
-   还有横线穿出来」。修法：把紧邻 tab 的基线撤掉 border-bottom、改画一条**朝激活 tab 一侧内缩
-   0.5rem** 的 ::after 平线，起点正落在脚弧触地处 → 基线与脚弧无缝相接、脚下不再有横线。
-   `data-adjacent-active`（before/after）由标签条按 activeIndex 现算并挂到 .browser-tab-item
-   上（前一个=before，后一个=after），避免上一个兄弟无法用 CSS 选中的问题，且不依赖 :has()。
-   紧邻 tab 必为非激活（有 ws-strip-line + 空闲 ::after），仅 bg-on 生效，关图零回归。 */
-[data-workspace-bg="on"]
-  .browser-tab-item[data-adjacent-active]
-  .ws-strip-line {
-  /* border-bottom-WIDTH:0（而非仅 color:transparent）：内缩基线走 ::after(bottom:0)，其
-     containing block 是本元素 padding box。若保留 1px 透明边框，padding box 比 border box
-     矮 1px → ::after 落在 border box 底沿上方 1px，与其它 tab 的 border-bottom（落在 border
-     box 底沿）差 1px，即用户反馈「紧邻激活的 tab 下边框对不齐」。撤掉边框宽度 → padding box
-     与 border box 同底，::after bottom:0 正落 border box 底沿，与普通 tab 基线共线。 */
-  border-bottom-width: 0;
+/* A reaction popping on (the 👍 on the owner's message): from nothing to its
+   size over 500ms on the pop spring, a little past it and back. */
+.motion-pop {
+  animation: motion-pop var(--motion-spring-pop-duration)
+    var(--motion-spring-pop) backwards;
 }
-[data-workspace-bg="on"]
-  .browser-tab-item[data-adjacent-active]
-  .ws-strip-line::after {
-  content: "";
+
+@keyframes motion-pop {
+  from {
+    scale: 0;
+  }
+}
+
+/* The message a jump lands on: a ring flashes round it once. */
+.motion-jump-ring {
+  animation: motion-jump-ring 1200ms var(--motion-ease-standard);
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+}
+
+@keyframes motion-jump-ring {
+  15%,
+  55% {
+    outline-color: var(--ring);
+  }
+  100% {
+    outline-color: transparent;
+  }
+}
+
+/* Spinners on one phase across the screen: each mounts with
+   `animation-delay: -(now mod period)` (`useSyncedSpinRef`, `SyncedSpinner`),
+   so every one is at the same angle. */
+.motion-spin {
+  animation: motion-spin var(--motion-spin) linear infinite;
+}
+
+.motion-spin-small {
+  animation: motion-spin var(--motion-spin-small) linear infinite;
+}
+
+@keyframes motion-spin {
+  to {
+    rotate: 360deg;
+  }
+}
+
+/* Started, with nothing to say yet (the status line over the assistants'
+   input box): three dots rising in turn, as a messenger's typing does. */
+.motion-typing > span {
+  width: 0.25rem;
+  height: 0.25rem;
+  border-radius: 9999px;
+  background-color: currentColor;
+  animation: motion-typing var(--motion-spin) var(--motion-ease-standard)
+    infinite;
+}
+
+.motion-typing > span:nth-child(2) {
+  animation-delay: 150ms;
+}
+
+.motion-typing > span:nth-child(3) {
+  animation-delay: 300ms;
+}
+
+@keyframes motion-typing {
+  0%,
+  60%,
+  100% {
+    opacity: 0.4;
+    translate: 0 0;
+  }
+  30% {
+    opacity: 1;
+    translate: 0 -3px;
+  }
+}
+
+@keyframes motion-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+/* A loading skeleton whose sheen is one light across the screen: the
+   gradient is fixed to the viewport, so every block shows a slice of it. */
+.motion-skeleton {
+  background-color: var(--muted);
+  background-image: linear-gradient(
+    100deg,
+    transparent 30%,
+    color-mix(in oklab, var(--foreground) 6%, transparent) 50%,
+    transparent 70%
+  );
+  background-size: 200vw 100%;
+  background-attachment: fixed;
+  animation: motion-skeleton var(--motion-shimmer) linear infinite;
+}
+
+@keyframes motion-skeleton {
+  from {
+    background-position: 100vw 0;
+  }
+  to {
+    background-position: -100vw 0;
+  }
+}
+
+/* ── An assistant's face (10.6, `bot-avatar.tsx`) ───────────────────────────
+   The drawing (`bot-shapes.ts`) turns as a whole with the look and toward
+   the pointer, drawn again by script; what moves it whole without drawing it
+   again is here. The box round its SVG (`.pa-face-move`) bobs, breathes,
+   sways or hops with the look; the drawing perks up (`.pa-face-perk`, in
+   the SVG) when the pointer comes over it; the eyes blink (`.pa-face-lids`,
+   a group of the drawing; `data-blink` on the face). All in the face's own
+   units (a 100 × 100 box), so a motion is the same share of a face at any
+   size: a tenth of it or so, enough to be seen on a 28px face. It squashes
+   and stretches from its foot. The dot's ring is the background it sits on:
+   a parent drawing it on another colour sets `--pa-dot-ring`. The drawing's
+   paints are its colour's tones, a stylesheet of their own
+   (`faceToneCss`). */
+.pa-face {
+  --pa-dot-ring: var(--background);
+  /* One of the face's own units (its 100 × 100 box's) in pixels, set on the
+     face itself by `bot-avatar.tsx`. The motions below are written in those
+     units. */
+  --pa-u: 1px;
+}
+
+/* What a look moves: an HTML box over the face's own, holding its SVG — a
+   layer of its own, so the compositor moves it whole and nothing is drawn
+   again. Moved inside the SVG instead (as `.pa-face-body` once was) Chromium
+   re-lays-out and repaints the drawing on every frame of the loop. The dot,
+   the star and the z's are beside it, not in it, so they stay put; and the
+   face's own box never moves, so where the pointer is is measured from a
+   face at rest. It squashes and stretches from the drawing's foot. */
+.pa-face-move {
+  transform-origin: 50% 94%;
+}
+
+.pa-face-body,
+.pa-face-perk {
+  transform-box: view-box;
+  transform-origin: 50px 94px;
+}
+
+/* The pointer comes over it: a little hop, squashed as it sets off and as
+   it lands. Two names for one motion, taken in turn, so the next time
+   starts it again. */
+.pa-face[data-perk="a"] .pa-face-perk {
+  animation: pa-face-perk-a 560ms var(--motion-ease-standard);
+}
+
+.pa-face[data-perk="b"] .pa-face-perk {
+  animation: pa-face-perk-b 560ms var(--motion-ease-standard);
+}
+
+.pa-face-lids {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform 70ms var(--motion-ease-standard);
+}
+
+.pa-face[data-blink] .pa-face-lids {
+  transform: scaleY(0.1);
+}
+
+/* Thinking: tilting its head one way and the other, lifting a little each
+   time — moving the whole time it thinks, not only its eyes. */
+.pa-face[data-bot-look="thinking"] > .pa-face-move {
+  animation: pa-face-ponder var(--motion-breathe) ease-in-out infinite;
+}
+
+.pa-face[data-bot-look="working"] > .pa-face-move {
+  animation: pa-face-bob var(--motion-bounce) ease-in-out infinite;
+}
+
+.pa-face[data-bot-look="waiting"] > .pa-face-move {
+  animation: pa-face-breathe var(--motion-breathe) ease-in-out infinite;
+}
+
+.pa-face[data-bot-look="stuck"] > .pa-face-move {
+  animation: pa-face-sway calc(var(--motion-breathe) * 1.5) ease-in-out infinite;
+}
+
+.pa-face[data-bot-look="sleeping"] > .pa-face-move {
+  animation: pa-face-sleep calc(var(--motion-breathe) * 1.25) ease-in-out
+    infinite;
+}
+
+/* Done: two hops once it has turned round (`DONE_SPIN_S`). */
+.pa-face[data-bot-look="done"] > .pa-face-move {
+  animation: pa-face-hop 640ms var(--motion-ease-standard) 800ms 2;
+}
+
+/* A z of a sleeping face's sleep, in the face's own units and a span of its
+   own: moved inside the SVG (as a `<text>`) the whole drawing was laid out
+   and painted again on every frame of the loop. */
+.pa-face-z {
   position: absolute;
-  bottom: 0;
-  height: 1px;
-  background-color: var(--ws-chrome-border);
-  pointer-events: none;
+  opacity: 0;
+  line-height: 1;
+  font-weight: 700;
+  color: var(--muted-foreground);
+  /* As the `<text>` it was: grown from its top-left. */
+  transform-origin: 0 0;
+  animation: pa-face-z calc(var(--motion-breathe) * 1.25) ease-out infinite;
+  /* No `will-change` here: the transform animation already puts each glyph on
+     its own compositor layer, and asking for it up front costs one layer per
+     `<span>` for the whole life of the face — measured as GPU process time
+     with a sleeping agent on screen. */
 }
-[data-workspace-bg="on"]
-  .browser-tab-item[data-adjacent-active="after"]
-  .ws-strip-line::after {
-  left: 0.5rem;
-  right: 0;
+
+/* Waiting or working with a picture, an emoji or a monogram for a face: a
+   ring round it says so. */
+.pa-face-ring {
+  animation: pa-face-ring var(--motion-bounce) ease-in-out infinite;
 }
-[data-workspace-bg="on"]
-  .browser-tab-item[data-adjacent-active="before"]
-  .ws-strip-line::after {
-  left: 0;
-  right: 0.5rem;
+
+/* A picture, an emoji or a monogram moves with its look too, whole, from
+   its foot: as a face does while it thinks, works and waits, and its hops
+   once done, a shake once failed (in its own sizes: a picture is no
+   100 × 100 box). */
+.pa-face-pic {
+  display: inline-flex;
+  transform-origin: 50% 100%;
 }
-/* 同款内缩，但用于末尾「新建会话」按钮 wrapper（它紧邻激活的末尾 tab 时挂 data-adjacent-active
-   ="after"）。激活 tab 的右反向圆角脚往外 flare 0.5rem 盖在这个 wrapper 上，而 wrapper 的
-   ws-strip-line 是全宽 border-bottom，会在脚下透出一小段横线（用户反馈「激活末尾 tab 右下角
-   下边框突出来」）。上面的规则只处理 tab 邻居——那里 ws-strip-line 是 .browser-tab-item 的
-   后代；这个尾部 wrapper 不是 tab，且 ws-strip-line 与 data-adjacent-active 同挂在它自己身上，
-   故用独立选择器。撤掉全宽 border-bottom、改画一条朝激活 tab 一侧内缩 0.5rem 的 ::after 平线
-   （起点正落在脚弧触地处）→ 脚下不再有横线。wrapper 的 position:relative 由组件提供。仅 bg-on
-   生效，关图零回归。 */
-[data-workspace-bg="on"] .ws-strip-line[data-adjacent-active="after"] {
-  border-bottom-width: 0;
+
+.pa-face[data-bot-look="thinking"] > .pa-face-pic {
+  animation: pa-pic-ponder var(--motion-breathe) ease-in-out infinite;
 }
-[data-workspace-bg="on"] .ws-strip-line[data-adjacent-active="after"]::after {
-  content: "";
-  position: absolute;
-  bottom: 0;
-  left: 0.5rem;
-  right: 0;
-  height: 1px;
-  background-color: var(--ws-chrome-border);
-  pointer-events: none;
+
+.pa-face[data-bot-look="working"] > .pa-face-pic {
+  animation: pa-pic-bob var(--motion-bounce) ease-in-out infinite;
+}
+
+.pa-face[data-bot-look="waiting"] > .pa-face-pic {
+  animation: pa-face-breathe var(--motion-breathe) ease-in-out infinite;
+}
+
+.pa-face[data-bot-look="done"] > .pa-face-pic {
+  animation: pa-pic-hop 640ms var(--motion-ease-standard) 2;
+}
+
+.pa-face[data-bot-look="failed"] > .pa-face-pic {
+  animation: pa-pic-shake 700ms var(--motion-ease-standard);
+}
+
+/* Out of sight — scrolled out of the roster — or with the window hidden, a
+   face holds where it is: `holdFaceWhenUnseen` (bot-face-motion) marks it,
+   and the animations of everything in it stop where they were rather than
+   being taken away, so the face that comes back carries on from the pose it
+   held. Nothing shows: a paused face is one nobody can see. Important: the
+   rules giving a look its motion are more specific than these, and their
+   `animation` shorthand sets the play state back to running. */
+.pa-face[data-offscreen],
+.pa-face[data-offscreen] *,
+.pa-face[data-hidden],
+.pa-face[data-hidden] * {
+  animation-play-state: paused !important;
+}
+
+/* Thinking: its head tilted one way, then the other, lifted a little. */
+@keyframes pa-face-ponder {
+  0%,
+  50%,
+  100% {
+    transform: translateY(0) rotate(0deg);
+  }
+  25% {
+    transform: translateY(calc(-4 * var(--pa-u))) rotate(-7deg);
+  }
+  75% {
+    transform: translateY(calc(-4 * var(--pa-u))) rotate(7deg);
+  }
+}
+
+@keyframes pa-pic-ponder {
+  0%,
+  50%,
+  100% {
+    transform: translateY(0) rotate(0deg);
+  }
+  25% {
+    transform: translateY(-4%) rotate(-7deg);
+  }
+  75% {
+    transform: translateY(-4%) rotate(7deg);
+  }
+}
+
+@keyframes pa-pic-bob {
+  0%,
+  100% {
+    transform: translateY(0) scale(1, 1);
+  }
+  14% {
+    transform: translateY(0) scale(1.07, 0.92);
+  }
+  42% {
+    transform: translateY(-10%) scale(0.95, 1.06);
+  }
+  64% {
+    transform: translateY(0) scale(1.05, 0.94);
+  }
+  80% {
+    transform: translateY(0) scale(1, 1);
+  }
+}
+
+@keyframes pa-pic-hop {
+  0%,
+  100% {
+    transform: translateY(0) scale(1, 1);
+  }
+  16% {
+    transform: translateY(0) scale(1.08, 0.9);
+  }
+  45% {
+    transform: translateY(-20%) scale(0.94, 1.08);
+  }
+  70% {
+    transform: translateY(0) scale(1.06, 0.93);
+  }
+  85% {
+    transform: translateY(-3%) scale(1, 1);
+  }
+}
+
+@keyframes pa-pic-shake {
+  0%,
+  100% {
+    transform: rotate(0deg);
+  }
+  20% {
+    transform: rotate(-12deg);
+  }
+  40% {
+    transform: rotate(10deg);
+  }
+  60% {
+    transform: rotate(-7deg);
+  }
+  80% {
+    transform: rotate(4deg);
+  }
+}
+
+/* Working: a bounce — down into a squash, up stretched, landing squashed. */
+@keyframes pa-face-bob {
+  0%,
+  100% {
+    transform: translateY(0) scale(1, 1);
+  }
+  14% {
+    transform: translateY(0) scale(1.07, 0.92);
+  }
+  42% {
+    transform: translateY(calc(-10 * var(--pa-u))) scale(0.95, 1.06);
+  }
+  64% {
+    transform: translateY(0) scale(1.05, 0.94);
+  }
+  80% {
+    transform: translateY(0) scale(1, 1);
+  }
+}
+
+/* Waiting: breathing deep, taller as it breathes in. */
+@keyframes pa-face-breathe {
+  50% {
+    transform: scale(0.96, 1.07);
+  }
+}
+
+/* Asleep: a slow breath, spreading wider. */
+@keyframes pa-face-sleep {
+  50% {
+    transform: scale(1.06, 0.95);
+  }
+}
+
+/* Stuck: swaying, drowsy, from its foot. */
+@keyframes pa-face-sway {
+  0%,
+  100% {
+    transform: rotate(-5deg);
+  }
+  50% {
+    transform: rotate(5deg);
+  }
+}
+
+/* Done: a hop, squashed as it sets off and as it lands. */
+@keyframes pa-face-hop {
+  0%,
+  100% {
+    transform: translateY(0) scale(1, 1);
+  }
+  16% {
+    transform: translateY(0) scale(1.08, 0.9);
+  }
+  45% {
+    transform: translateY(calc(-20 * var(--pa-u))) scale(0.94, 1.08);
+  }
+  70% {
+    transform: translateY(0) scale(1.06, 0.93);
+  }
+  85% {
+    transform: translateY(calc(-3 * var(--pa-u))) scale(1, 1);
+  }
+}
+
+@keyframes pa-face-perk-a {
+  0%,
+  100% {
+    transform: translateY(0) scale(1, 1);
+  }
+  18% {
+    transform: translateY(0) scale(1.08, 0.9);
+  }
+  46% {
+    transform: translateY(-12px) scale(0.95, 1.07);
+  }
+  72% {
+    transform: translateY(0) scale(1.04, 0.95);
+  }
+}
+
+@keyframes pa-face-perk-b {
+  0%,
+  100% {
+    transform: translateY(0) scale(1, 1);
+  }
+  18% {
+    transform: translateY(0) scale(1.08, 0.9);
+  }
+  46% {
+    transform: translateY(-12px) scale(0.95, 1.07);
+  }
+  72% {
+    transform: translateY(0) scale(1.04, 0.95);
+  }
+}
+
+@keyframes pa-face-z {
+  0% {
+    opacity: 0;
+    transform: translate(0, calc(4 * var(--pa-u))) scale(0.7);
+  }
+  25% {
+    opacity: 0.9;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(calc(10 * var(--pa-u)), calc(-24 * var(--pa-u)))
+      scale(1.15);
+  }
+}
+
+@keyframes pa-face-ring {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+/* Reduced motion, for everything of this section: movement becomes a fade,
+   loops stop, spinners pulse, the faces rest in each look's still pose (the
+   Zs stay, still) and the fast spring plays in 120ms. */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-spring-fast-duration: 120ms;
+  }
+
+  .motion-message-enter,
+  .motion-pop,
+  .motion-pill {
+    animation: motion-fade var(--motion-enter) var(--motion-ease-standard)
+      backwards;
+  }
+
+  .motion-pill,
+  .motion-pill[data-state="closed"] {
+    translate: none;
+  }
+
+  .motion-rows,
+  .motion-rows-enter {
+    animation: none;
+    transition: opacity var(--motion-enter) var(--motion-ease-standard);
+  }
+
+  .motion-spin,
+  .motion-spin-small {
+    animation: motion-pulse var(--motion-spin) ease-in-out infinite;
+  }
+
+  /* The dots fade in turn instead (each keeps its delay). */
+  .motion-typing > span {
+    animation: motion-pulse var(--motion-spin) ease-in-out infinite;
+  }
+
+  .motion-skeleton {
+    animation: none;
+  }
+
+  .pa-face *,
+  .pa-face-ring {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  .pa-face-z {
+    opacity: 0.7;
+  }
+}
+
+/* A roster row dragged onto a group (personal-agent/roster.tsx): no hover
+   card over the rows it passes, no text selected on its way. */
+:root[data-pa-roster-dragging] {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+:root[data-pa-roster-dragging] [data-pa-roster-hovercard] {
+  display: none;
+}
+
+/* Nor while a row's menu is open: the menu is what the owner looks at. */
+body:has([data-pa-roster-menu][data-state="open"]) [data-pa-roster-hovercard] {
+  display: none;
 }

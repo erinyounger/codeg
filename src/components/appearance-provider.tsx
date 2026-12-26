@@ -1,6 +1,13 @@
 "use client"
 
-import { createContext, useCallback, useEffect, useRef, useState } from "react"
+import {
+  createContext,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 import {
   THEME_COLORS,
   DEFAULT_THEME_COLOR,
@@ -8,6 +15,7 @@ import {
   ZOOM_LEVELS,
   DEFAULT_ZOOM_LEVEL,
   type ZoomLevel,
+  stepZoom,
 } from "@/lib/theme-presets"
 import {
   resolveFontStack,
@@ -21,9 +29,16 @@ import {
   type FontSize,
 } from "@/lib/font-presets"
 import {
+  applyChatContentWidth,
+  commitChatContentWidth,
+  readChatContentWidth,
+} from "@/lib/chat-content-width"
+import {
   STORAGE_KEY_THEME_COLOR,
   STORAGE_KEY_ZOOM_LEVEL,
-  STORAGE_KEY_WELCOME_QUICK_ACTIONS,
+  STORAGE_KEY_CHAT_ANIMATIONS,
+  STORAGE_KEY_CHAT_CONTENT_WIDTH,
+  STORAGE_KEY_ISLAND_GAP,
   STORAGE_KEY_UI_FONT,
   STORAGE_KEY_UI_FONT_CUSTOM,
   STORAGE_KEY_UI_FONT_STACK,
@@ -42,7 +57,41 @@ import {
   STORAGE_KEY_WORKSPACE_BG_FILL,
   STORAGE_KEY_WORKSPACE_BG_PANEL_OPACITY,
   STORAGE_KEY_WORKSPACE_BG_IMAGE_VERSION,
+  STORAGE_KEY_WORKSPACE_BG_SOURCE_URL,
+  STORAGE_KEY_CUSTOM_THEME,
+  STORAGE_KEY_CUSTOM_THEME_ENABLED,
+  STORAGE_KEY_CUSTOM_CSS,
+  STORAGE_KEY_CUSTOM_CSS_ENABLED,
+  STORAGE_KEY_CUSTOM_STYLE_SUSPENDED,
+  engineIgnoresFixedBackground,
 } from "@/lib/appearance-script"
+import {
+  applyCustomCss,
+  applyTokenOverrides,
+  isSafeStyleRequested,
+  parseStoredCustomTheme,
+  sanitizeCustomTheme,
+  type CustomTheme,
+  type CustomThemeToken,
+} from "@/lib/custom-style"
+import {
+  mergeTokenOverrides,
+  notifyExtensionThemeApplied,
+  useExtensionTheme,
+} from "@/lib/extensions/declarative-contributions"
+import {
+  DEFAULT_ISLAND_GAP,
+  isIslandGap,
+  type IslandGap,
+} from "@/lib/island-gap"
+import { readableAccent } from "@/lib/readable-accent"
+import { isTauriRuntime } from "@/lib/transport/detect"
+import { useShortcutSettings } from "@/hooks/use-shortcut-settings"
+import {
+  isShortcutRecorderArmed,
+  matchShortcutEvent,
+  resolveWindowZoomAction,
+} from "@/lib/keyboard-shortcuts"
 import {
   DEFAULT_WORKSPACE_BG_ENABLED,
   DEFAULT_WORKSPACE_BG_MASK_OPACITY,
@@ -60,18 +109,31 @@ import {
   clearWorkspaceBackground,
   type WorkspaceBgFillMode,
 } from "@/lib/workspace-background"
+import { downloadWorkspaceBgMarket } from "@/lib/workspace-background-market"
+import {
+  isSyncedAppearanceKey,
+  mirrorAppearanceOnLaunch,
+  scheduleAppearanceMirror,
+} from "@/lib/appearance-sync"
+
+/** 缩放档位落到 <html>：rem 基准字号，外加无单位的 --ui-zoom，给要「去掉缩放」的地方
+ *  用（画布板单位里的圆角，见 globals.css .canvas-board-units）。首帧由
+ *  appearance-script 做同样两件事。 */
+function applyZoomToRoot(zoom: number) {
+  const root = document.documentElement
+  root.style.fontSize = `${(16 * zoom) / 100}px`
+  root.style.setProperty("--ui-zoom", String(zoom / 100))
+}
 
 function syncTrafficLightPosition(zoom: number) {
-  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window))
-    return
+  if (!isTauriRuntime()) return
   import("@/lib/tauri").then((t) =>
     t.updateTrafficLightPosition(zoom).catch(() => {})
   )
 }
 
 function syncAppearanceMode(mode: string) {
-  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window))
-    return
+  if (!isTauriRuntime()) return
   import("@/lib/tauri").then((t) =>
     t.updateAppearanceMode(mode).catch(() => {})
   )
@@ -84,9 +146,25 @@ type AppearanceContextValue = {
   setThemeColor: (color: ThemeColor) => void
   zoomLevel: ZoomLevel
   setZoomLevel: (zoom: ZoomLevel) => void
-  /** 新会话欢迎页是否显示「模式选择区域」（QuickActions 快捷卡片），默认开启 */
-  showWelcomeQuickActions: boolean
-  setShowWelcomeQuickActions: (on: boolean) => void
+  /** 聊天区域动画总开关，默认开启；关闭时 <html> 带 data-chat-animations="off" */
+  chatAnimations: boolean
+  setChatAnimations: (on: boolean) => void
+  /**
+   * 聊天内容宽度（100% 缩放下的 px，落到 CSS 时换成 rem，随缩放变化），
+   * null = 内置默认（48rem）。拖拽手柄与外观设置页共用；set 会持久化并落到
+   * <html>，preview 只改 DOM（拖拽过程中逐帧用，不触发重渲染）。
+   */
+  chatContentWidth: number | null
+  setChatContentWidth: (px: number | null) => void
+  previewChatContentWidth: (px: number | null) => void
+  /**
+   * 同一个值，但在变化的那一刻就是新的（state 要等 React 提交才更新）。拖拽没存
+   * 宽度就结束时，手柄用它把已存的宽度放回 <html>。
+   */
+  getChatContentWidth: () => number | null
+  /** 工作区岛屿间距，默认适中；紧凑 / 宽松时 <html> 带 data-island-gap */
+  islandGap: IslandGap
+  setIslandGap: (gap: IslandGap) => void
   /** 界面字体（普通组件，驱动 --font-sans） */
   uiFont: FontSelection
   setUiFont: (id: string, custom?: string) => void
@@ -110,13 +188,13 @@ type AppearanceContextValue = {
   /** Workspace 背景图片总开关。关闭时不加载图片、不触发任何表面半透明。 */
   workspaceBgEnabled: boolean
   setWorkspaceBgEnabled: (on: boolean) => void
-  /** 暗化遮罩不透明度（朝 --background 的面纱，明暗自适配），0–0.9。 */
+  /** 面纱不透明度（朝所盖表面的底色：岛色 / 底色 / 窄屏的 --background），0–0.99。 */
   workspaceBgMaskOpacity: number
   setWorkspaceBgMaskOpacity: (v: number) => void
   /** 背景图片模糊半径（px），0–24。 */
   workspaceBgImageBlur: number
   setWorkspaceBgImageBlur: (v: number) => void
-  /** 结构性面板（侧栏/面板/标签条）不透明度，驱动 --ws-surface-alpha，0.3–1。 */
+  /** 结构性面板（侧栏/面板/标签条）不透明度，驱动 --ws-surface-alpha，0–1。 */
   workspaceBgPanelOpacity: number
   setWorkspaceBgPanelOpacity: (v: number) => void
   /** 背景图片填充模式（cover/contain/center/tile）。 */
@@ -128,17 +206,78 @@ type AppearanceContextValue = {
   setWorkspaceBackgroundImage: (imageBase64: string) => Promise<void>
   /** 移除背景图片（删盘 + revoke blob URL）。 */
   removeWorkspaceBackground: () => Promise<void>
+  /** 从壁纸市场下载并应用背景。写盘在后端，成功后与本地选图共用同一套失效 + 重读盘。 */
+  downloadMarketWorkspaceBackground: (
+    url: string,
+    sourceUrl: string
+  ) => Promise<void>
+  /** 当前背景的市场来源页（https://wallhaven.cc/w/<id>）；本地图 / 未设置为 null。 */
+  workspaceBgSourceUrl: string | null
+  /** 当前解析出的明暗模式（读 <html> 的 dark 类，非 next-themes 的 resolvedTheme）。 */
+  isDarkMode: boolean
+  /** 主题 token 覆盖（明暗两套，键名不带 `--`，= shadcn cssVars 形状）。 */
+  customTheme: CustomTheme
+  /** 改写当前明暗模式下某个 token 的覆盖；value 传 null 表示清除该项覆盖。 */
+  setCustomThemeToken: (token: CustomThemeToken, value: string | null) => void
+  /** 整体替换主题覆盖（导入 / 清空用）。 */
+  replaceCustomTheme: (theme: CustomTheme) => void
+  customThemeEnabled: boolean
+  setCustomThemeEnabled: (on: boolean) => void
+  /** 已剥离 @import 并经 CSSOM 复核的用户 CSS。 */
+  customCss: string
+  setCustomCss: (css: string) => void
+  customCssEnabled: boolean
+  setCustomCssEnabled: (on: boolean) => void
+  /** 逃生舱：置真时 token 覆盖与自由 CSS 全部不生效（快捷键切换，持久化）。 */
+  customStyleSuspended: boolean
+  setCustomStyleSuspended: (on: boolean) => void
+  /** 本窗口是否由 `?safeStyle=1` 打开 —— 只影响本窗口，不写入偏好。 */
+  safeStyleRequested: boolean
+  /**
+   * 选中的扩展界面主题 `ext:<instance>:<id>`（plan deltas D48），null = 只用内置
+   * 主题。扩展暂时不在时保留选择、界面退回内置主题。只存本机（D78）。
+   */
+  extensionTheme: string | null
+  setExtensionTheme: (key: string | null) => void
 }
 
 export const AppearanceContext = createContext<AppearanceContextValue | null>(
   null
 )
 
+/**
+ * The chat-animations flag on its own, for the transcript's JS-driven motion
+ * (`useChatAnimationsEnabled`). `AppearanceContext`'s value is rebuilt on every
+ * provider render — a theme change, every tick of a settings slider relayed
+ * from the settings window — and the readers of this flag sit on the hot path
+ * (`MessageListView`, each reply's stats row), mostly behind
+ * `memo` boundaries the big context would cut through. A bare boolean only
+ * re-renders them when the flag itself flips. Defaults to on, which is also
+ * what a tree with no provider gets.
+ */
+export const ChatAnimationsContext = createContext<boolean>(true)
+
 function persist(key: string, value: string) {
   try {
     localStorage.setItem(key, value)
   } catch {
     // 隐私模式 / 禁用 storage 时静默忽略，本次会话内仍然生效
+    return
+  }
+  // 配置同步：外观偏好随配置快照走，用户改动时镜像到后端（见 lib/appearance-sync）。
+  if (isSyncedAppearanceKey(key)) scheduleAppearanceMirror([key])
+}
+
+/**
+ * 只写本地、不镜像：启动时的缓存修正不是用户的改动。浏览器（服务器模式）只在
+ * 用户改动时镜像，若这里也镜像，一个全新浏览器打开即会用它按默认字体算出的值
+ * 改掉别处设好的那一项。
+ */
+function persistLocalOnly(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value)
+  } catch {
+    // 同 persist
   }
 }
 
@@ -201,6 +340,21 @@ function readNumber(
   }
 }
 
+function readIslandGap(): IslandGap {
+  if (typeof document === "undefined") return DEFAULT_ISLAND_GAP
+  const raw = readStored(STORAGE_KEY_ISLAND_GAP)
+  return isIslandGap(raw) ? raw : DEFAULT_ISLAND_GAP
+}
+
+/** 与 inline 脚本同一约定：只有紧凑 / 宽松打属性，默认的适中即无属性（globals.css 的 :root）。 */
+function applyIslandGap(gap: IslandGap) {
+  if (gap === DEFAULT_ISLAND_GAP) {
+    document.documentElement.removeAttribute("data-island-gap")
+  } else {
+    document.documentElement.setAttribute("data-island-gap", gap)
+  }
+}
+
 function readWorkspaceBgFillMode(): WorkspaceBgFillMode {
   if (typeof document === "undefined") return DEFAULT_WORKSPACE_BG_FILL_MODE
   try {
@@ -209,6 +363,67 @@ function readWorkspaceBgFillMode(): WorkspaceBgFillMode {
   } catch {
     return DEFAULT_WORKSPACE_BG_FILL_MODE
   }
+}
+
+/**
+ * 状态立刻生效、写盘延后的持久化。
+ *
+ * localStorage 的 storage 事件会把**全量文本**广播到每一个打开的窗口，所以色板
+ * 拖拽、CSS 编辑这类高频变更必须防抖 —— 否则每秒几十次的跨窗口重渲染会把界面拖垮。
+ * 返回值是「重置基线」回调：跨窗口同步回填后必须调用它，否则本窗口会把别人的值
+ * 当成本地编辑再写回去，两个窗口互相回声。
+ */
+function useDebouncedPersist(key: string, value: string, delayMs: number) {
+  const baselineRef = useRef<string | null>(null)
+  const pendingRef = useRef<string | null>(null)
+
+  const resetBaseline = useCallback((next: string) => {
+    baselineRef.current = next
+    pendingRef.current = null
+  }, [])
+
+  useEffect(() => {
+    if (baselineRef.current === null) {
+      // 首次运行拿到的就是从 storage 读出来的初值，不回写。
+      baselineRef.current = value
+      return
+    }
+    if (baselineRef.current === value) {
+      // 值又回到了已落盘的那个（改了再改回来、或撤销）——必须把待写清掉。留着的话
+      // 下面的 flush 会在关窗时把那个已经被撤销的中间值写进去，重载后「撤销」凭空失效，
+      // 还会经 storage 事件传染给其它窗口。
+      pendingRef.current = null
+      return
+    }
+    pendingRef.current = value
+    const timer = setTimeout(() => {
+      baselineRef.current = value
+      pendingRef.current = null
+      persist(key, value)
+    }, delayMs)
+    return () => clearTimeout(timer)
+  }, [key, value, delayMs])
+
+  // 外观设置是独立窗口，用户改完随手关掉是常态 —— 把还没落盘的最后一次编辑补上，
+  // 否则防抖窗口内的修改会静默丢失。
+  useEffect(() => {
+    const flush = () => {
+      const pending = pendingRef.current
+      if (pending === null) return
+      baselineRef.current = pending
+      pendingRef.current = null
+      persist(key, pending)
+    }
+    window.addEventListener("pagehide", flush)
+    document.addEventListener("visibilitychange", flush)
+    return () => {
+      window.removeEventListener("pagehide", flush)
+      document.removeEventListener("visibilitychange", flush)
+      flush()
+    }
+  }, [key])
+
+  return resetBaseline
 }
 
 /**
@@ -247,10 +462,35 @@ export function AppearanceProvider({
       : DEFAULT_ZOOM_LEVEL
   })
 
-  // 新会话「模式选择区域」显示开关：默认开启，键缺失即回退为 true。
-  // QuickActions 仅在欢迎态客户端渲染，此处同步读 localStorage 不会造成首帧闪烁。
-  const [showWelcomeQuickActions, setShowWelcomeQuickActionsState] =
-    useState<boolean>(() => readBool(STORAGE_KEY_WELCOME_QUICK_ACTIONS, true))
+  // 聊天区域动画开关：默认开启，键缺失即回退为 true。DOM 属性由 inline 脚本预置，
+  // 这里的 effect 只负责让后续切换/跨窗口同步落到 <html>。
+  const [chatAnimations, setChatAnimationsState] = useState<boolean>(() =>
+    readBool(STORAGE_KEY_CHAT_ANIMATIONS, true)
+  )
+  useEffect(() => {
+    if (chatAnimations) {
+      document.documentElement.removeAttribute("data-chat-animations")
+    } else {
+      document.documentElement.setAttribute("data-chat-animations", "off")
+    }
+  }, [chatAnimations])
+
+  // 岛屿间距：DOM 属性由 inline 脚本预置，这里的 effect 只负责让后续切换/跨窗口
+  // 同步落到 <html>。
+  const [islandGap, setIslandGapState] = useState<IslandGap>(readIslandGap)
+  useEffect(() => {
+    applyIslandGap(islandGap)
+  }, [islandGap])
+
+  // 聊天内容宽度：DOM 变量由 inline 脚本预置，这里持有状态供设置页回显。
+  const [chatContentWidth, setChatContentWidthState] = useState<number | null>(
+    () => readChatContentWidth()
+  )
+  // 与 state 同值，但写入即生效：别的窗口改了宽度、本窗口的 state 还没提交时，
+  // 取消拖拽若按渲染时的旧值复原，会把新宽度盖掉，且之后 state 提交时没有任何
+  // 地方再把新值写回 <html>。
+  const chatContentWidthRef = useRef(chatContentWidth)
+  const getChatContentWidth = useCallback(() => chatContentWidthRef.current, [])
 
   // 字体偏好的初始值从 localStorage 读 id/custom（视觉已由 inline 脚本就位，
   // 这里只是回填选中态，不会造成闪烁）。
@@ -325,6 +565,45 @@ export function AppearanceProvider({
   const [workspaceBgImageUrl, setWorkspaceBgImageUrlState] = useState<
     string | null
   >(null)
+  const [workspaceBgSourceUrl, setWorkspaceBgSourceUrlState] = useState<
+    string | null
+  >(() => {
+    try {
+      return localStorage.getItem(STORAGE_KEY_WORKSPACE_BG_SOURCE_URL) ?? null
+    } catch {
+      return null
+    }
+  })
+
+  // 自定义样式。初值同样从 localStorage 读 —— 视觉已由 inline 脚本就位，这里只是
+  // 回填状态，不会造成闪烁（下方 apply effect 首次运行写的是同一份值，幂等）。
+  const [customTheme, setCustomThemeState] = useState<CustomTheme>(() =>
+    parseStoredCustomTheme(readStored(STORAGE_KEY_CUSTOM_THEME))
+  )
+  const [customThemeEnabled, setCustomThemeEnabledState] = useState<boolean>(
+    () => readBool(STORAGE_KEY_CUSTOM_THEME_ENABLED, true)
+  )
+  const [customCss, setCustomCssState] = useState<string>(
+    () => readStored(STORAGE_KEY_CUSTOM_CSS) ?? ""
+  )
+  const [customCssEnabled, setCustomCssEnabledState] = useState<boolean>(() =>
+    readBool(STORAGE_KEY_CUSTOM_CSS_ENABLED, false)
+  )
+  const [customStyleSuspended, setCustomStyleSuspendedState] =
+    useState<boolean>(() => readBool(STORAGE_KEY_CUSTOM_STYLE_SUSPENDED, false))
+
+  // 逃生舱其一：本窗口由 `?safeStyle=1` 打开时，本窗口内一切自定义样式不生效，
+  // 但不写入偏好 —— 用「安全外观」打开设置页去关自定义 CSS，不该顺手改掉别的窗口。
+  const [safeStyleRequested] = useState<boolean>(() => isSafeStyleRequested())
+
+  // 明暗模式取自 <html> 的 dark 类，而不是 next-themes 的 resolvedTheme：后者在
+  // 水合完成前是 undefined，按它挑 token 组会先套一帧浅色再跳到深色，正好毁掉
+  // inline 脚本辛苦换来的零 FOUC。DOM 上的类从第一帧起就是权威的。
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(() =>
+    typeof document === "undefined"
+      ? false
+      : document.documentElement.classList.contains("dark")
+  )
 
   const setThemeColor = useCallback((color: ThemeColor) => {
     setThemeColorState(color)
@@ -332,16 +611,47 @@ export function AppearanceProvider({
     persist(STORAGE_KEY_THEME_COLOR, color)
   }, [])
 
+  // Written here rather than in a passive effect: a held zoom key repeats every
+  // ~33 ms and must never read a level the last repeat already superseded, or
+  // the burst drops steps. Keeping the assignment out of the state updater
+  // keeps that updater free of side effects, which StrictMode double-invokes.
+  const zoomLevelRef = useRef(zoomLevel)
+
   const setZoomLevel = useCallback((zoom: ZoomLevel) => {
+    // Re-applying the current level is not free: it reaches Tauri IPC and an
+    // on-disk SQLite upsert. Holding the key at either end of the range, or
+    // holding reset at 100%, would otherwise write once per repeat forever.
+    if (zoomLevelRef.current === zoom) return
+    zoomLevelRef.current = zoom
     setZoomLevelState(zoom)
-    document.documentElement.style.fontSize = `${(16 * zoom) / 100}px`
+    applyZoomToRoot(zoom)
     syncTrafficLightPosition(zoom)
     persist(STORAGE_KEY_ZOOM_LEVEL, String(zoom))
   }, [])
 
-  const setShowWelcomeQuickActions = useCallback((on: boolean) => {
-    setShowWelcomeQuickActionsState(on)
-    persist(STORAGE_KEY_WELCOME_QUICK_ACTIONS, on ? "1" : "0")
+  const stepZoomLevel = useCallback(
+    (direction: 1 | -1) => {
+      setZoomLevel(stepZoom(zoomLevelRef.current, direction))
+    },
+    [setZoomLevel]
+  )
+
+  const setChatAnimations = useCallback((on: boolean) => {
+    setChatAnimationsState(on)
+    persist(STORAGE_KEY_CHAT_ANIMATIONS, on ? "1" : "0")
+  }, [])
+
+  const setIslandGap = useCallback((gap: IslandGap) => {
+    setIslandGapState(gap)
+    persist(STORAGE_KEY_ISLAND_GAP, gap)
+  }, [])
+
+  const setChatContentWidth = useCallback((px: number | null) => {
+    chatContentWidthRef.current = px
+    setChatContentWidthState(px)
+    commitChatContentWidth(px)
+    // commitChatContentWidth 直接写 localStorage、不经 persist，这里补上镜像。
+    scheduleAppearanceMirror([STORAGE_KEY_CHAT_CONTENT_WIDTH])
   }, [])
 
   const setUiFont = useCallback((id: string, custom = "") => {
@@ -424,10 +734,76 @@ export function AppearanceProvider({
     persist(STORAGE_KEY_WORKSPACE_BG_FILL, mode)
   }, [])
 
+  // ─── 自定义样式：setter ───
+
+  const setCustomThemeToken = useCallback(
+    (token: CustomThemeToken, value: string | null) => {
+      setCustomThemeState((prev) => {
+        const mode = isDarkMode ? "dark" : "light"
+        const next = { ...prev[mode] }
+        if (value === null) delete next[token]
+        else next[token] = value
+        return { ...prev, [mode]: next }
+      })
+    },
+    [isDarkMode]
+  )
+
+  const replaceCustomTheme = useCallback((theme: CustomTheme) => {
+    setCustomThemeState(sanitizeCustomTheme(theme))
+  }, [])
+
+  const setCustomThemeEnabled = useCallback((on: boolean) => {
+    setCustomThemeEnabledState(on)
+    persist(STORAGE_KEY_CUSTOM_THEME_ENABLED, on ? "1" : "0")
+  }, [])
+
+  // 传进来的必须是 sanitizeCustomCss 处理过的文本：存的即是注入的，预水合脚本
+  // 才能原样使用而不必在 inline 脚本里重跑一遍 CSSOM 校验。
+  const setCustomCss = useCallback((css: string) => {
+    setCustomCssState(css)
+  }, [])
+
+  const setCustomCssEnabled = useCallback((on: boolean) => {
+    setCustomCssEnabledState(on)
+    persist(STORAGE_KEY_CUSTOM_CSS_ENABLED, on ? "1" : "0")
+  }, [])
+
+  const setCustomStyleSuspended = useCallback((on: boolean) => {
+    setCustomStyleSuspendedState(on)
+    persist(STORAGE_KEY_CUSTOM_STYLE_SUSPENDED, on ? "1" : "0")
+  }, [])
+
+  // 高频变更（色板拖拽 / 编辑器应用）走防抖写盘；开关类是离散动作，在 setter 里直写。
+  const customThemeJson = useMemo(
+    () => JSON.stringify(customTheme),
+    [customTheme]
+  )
+  const resetCustomThemeBaseline = useDebouncedPersist(
+    STORAGE_KEY_CUSTOM_THEME,
+    customThemeJson,
+    400
+  )
+  const resetCustomCssBaseline = useDebouncedPersist(
+    STORAGE_KEY_CUSTOM_CSS,
+    customCss,
+    400
+  )
+
   // 并发 reload 的代次守卫：只有最新一次请求的读结果被应用。避免旧读在更晚的
   // 写/清空之后完成、把状态回退到过期图（re-enable 与 setImage/remove、或多次快速
   // 切换的竞态）。写入窗口收不到自己的 storage 事件，本地一致性全靠这个守卫。
   const reloadGenRef = useRef(0)
+
+  // 本地选图 / 移除背景时，市场「使用中」标记随之失效。
+  const clearWorkspaceBgSourceUrl = useCallback(() => {
+    try {
+      localStorage.removeItem(STORAGE_KEY_WORKSPACE_BG_SOURCE_URL)
+    } catch {
+      // localStorage unavailable
+    }
+    setWorkspaceBgSourceUrlState(null)
+  }, [])
 
   // 从磁盘重新读取背景图并刷新 blob URL（revoke 旧、建新或置 null）。写/换/删图
   // 与跨窗口版本戳变更都复用它，确保 URL 生命周期与磁盘状态一致。
@@ -449,8 +825,27 @@ export function AppearanceProvider({
   const setWorkspaceBackgroundImage = useCallback(
     async (imageBase64: string) => {
       await setWorkspaceBackground(imageBase64)
+      // 本地图覆盖市场图 → 「使用中」来源标记失效。
+      clearWorkspaceBgSourceUrl()
       // 写盘持久化后立即广播版本戳（不等本地 readback）：避免设置窗口在读回大图
       // 期间被关闭，导致 workspace 窗口收不到失效信号、停留在旧图。随后再刷新本地预览。
+      persist(STORAGE_KEY_WORKSPACE_BG_IMAGE_VERSION, String(Date.now()))
+      await reloadWorkspaceBackgroundImage()
+    },
+    [clearWorkspaceBgSourceUrl, reloadWorkspaceBackgroundImage]
+  )
+
+  // 壁纸市场下载：字节直接由后端落盘（不走前端 base64 往返），成功后与本地选图
+  // 共用同一套失效广播 + 重读盘，保证所有窗口一致换图。
+  const downloadMarketWorkspaceBackground = useCallback(
+    async (url: string, sourceUrl: string) => {
+      await downloadWorkspaceBgMarket(url, sourceUrl)
+      try {
+        localStorage.setItem(STORAGE_KEY_WORKSPACE_BG_SOURCE_URL, sourceUrl)
+      } catch {
+        // localStorage unavailable
+      }
+      setWorkspaceBgSourceUrlState(sourceUrl)
       persist(STORAGE_KEY_WORKSPACE_BG_IMAGE_VERSION, String(Date.now()))
       await reloadWorkspaceBackgroundImage()
     },
@@ -459,6 +854,7 @@ export function AppearanceProvider({
 
   const removeWorkspaceBackground = useCallback(async () => {
     await clearWorkspaceBackground()
+    clearWorkspaceBgSourceUrl()
     // 使任何在途 reload 失效（否则先前发起的旧读可能在清空后完成、恢复已删的图），
     // 立即广播失效戳，再置空本地预览。
     reloadGenRef.current += 1
@@ -467,7 +863,7 @@ export function AppearanceProvider({
       revokeBackgroundObjectUrl(prev)
       return null
     })
-  }, [])
+  }, [clearWorkspaceBgSourceUrl])
 
   // Sync traffic-light position and appearance mode on mount
   useEffect(() => {
@@ -477,6 +873,9 @@ export function AppearanceProvider({
     } catch {
       // localStorage unavailable
     }
+    // 本机桌面窗口的 localStorage 就是这台机器的外观：启动时镜像一次，让配置
+    // 快照从第一次上传起就带上它（浏览器不在启动时镜像，见 lib/appearance-sync）。
+    mirrorAppearanceOnLaunch()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -488,7 +887,7 @@ export function AppearanceProvider({
     const sans = resolveFontStack(uiFont.id, uiFont.custom, "sans")
     if (readStored(STORAGE_KEY_UI_FONT_STACK) !== sans) {
       document.documentElement.style.setProperty("--font-sans", sans)
-      persist(STORAGE_KEY_UI_FONT_STACK, sans)
+      persistLocalOnly(STORAGE_KEY_UI_FONT_STACK, sans)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -509,13 +908,177 @@ export function AppearanceProvider({
     }
   }, [workspaceBgEnabled, workspaceBgPanelOpacity])
 
+  // The islands redraw the background image under themselves (globals.css
+  // `.island-bg::before`). Only a real blur takes the filter and the overhang
+  // it needs: a `blur(0px)` filter still costs a layer re-rasterised on
+  // every frame of a gap drag or a panel slide.
+  useEffect(() => {
+    document.documentElement.setAttribute(
+      "data-ws-blur",
+      workspaceBgImageBlur > 0 ? "on" : "off"
+    )
+  }, [workspaceBgImageBlur])
+
+  // Engines that ignore `background-attachment: fixed` (iOS / iPadOS) can't
+  // line an island's redraw up with the image under the window, so there the
+  // islands paint only their veil over the panel. Fixed for the page's life.
+  useEffect(() => {
+    if (engineIgnoresFixedBackground()) {
+      document.documentElement.setAttribute("data-fixed-bg", "off")
+    }
+  }, [])
+
   // 背景图片异步从磁盘加载：仅在启用时拉取，未启用零开销。图片较大，晚到几十~
   // 几百 ms 只是装饰层淡入（底色是 --background），可接受。写/换/删与跨窗口同步复用
   // reload helper。
   useEffect(() => {
     if (!workspaceBgEnabled) return
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- async load from disk (external system)
     void reloadWorkspaceBackgroundImage()
   }, [workspaceBgEnabled, reloadWorkspaceBackgroundImage])
+
+  // ─── 自定义样式：DOM 应用 ───
+
+  // 明暗模式的单一事实源，与 monaco-themes.ts 的 useMonacoThemeSync 用的是同一招。
+  useEffect(() => {
+    const root = document.documentElement
+    const sync = () => setIsDarkMode(root.classList.contains("dark"))
+    sync()
+    const observer = new MutationObserver(sync)
+    observer.observe(root, { attributes: true, attributeFilter: ["class"] })
+    return () => observer.disconnect()
+  }, [])
+
+  const customStyleSuppressed = safeStyleRequested || customStyleSuspended
+
+  // 扩展主题（D48）：没选、扩展不在或开关关着时 tokens 为 null，下面的合并就是原样。
+  const {
+    choice: extensionTheme,
+    setChoice: setExtensionTheme,
+    tokens: extensionThemeTokens,
+  } = useExtensionTheme()
+  // Whether the last write carried extension tokens: terminals are told
+  // when an extension theme lands or leaves (never without one).
+  const extensionTokensAppliedRef = useRef(false)
+
+  // token 覆盖写 <html> 行内样式（优先级天然高于 [data-theme="x"] 规则）。
+  // applyTokenOverrides 会把不在本组里的 token 一并移除，所以明暗切换、关闭开关、
+  // 清空覆盖都自动回落到基底预设，无需额外清理路径。
+  // 同一时刻只能有一组覆盖：扩展主题在下、用户自己的自定义 token 盖在上面（D78），
+  // 合并成一组再写；逃生舱同样停用扩展主题。
+  useEffect(() => {
+    const own =
+      customStyleSuppressed || !customThemeEnabled
+        ? {}
+        : isDarkMode
+          ? customTheme.dark
+          : customTheme.light
+    const fromExtension =
+      customStyleSuppressed || !extensionThemeTokens
+        ? {}
+        : isDarkMode
+          ? extensionThemeTokens.dark
+          : extensionThemeTokens.light
+    const active = mergeTokenOverrides(fromExtension, own)
+    applyTokenOverrides(document.documentElement, active)
+    // The timeline's accent follows a primary set here, held to a readable
+    // lightness like each preset's (globals.css); without one, the preset's.
+    const accent = active.primary
+      ? readableAccent(active.primary, isDarkMode)
+      : null
+    if (accent) {
+      document.documentElement.style.setProperty("--activity-accent", accent)
+    } else {
+      document.documentElement.style.removeProperty("--activity-accent")
+    }
+    // Terminals following the interface theme sample the panel background,
+    // which an extension theme may set: re-push them once it is written.
+    const hasExtensionTokens = Object.keys(fromExtension).length > 0
+    if (hasExtensionTokens || extensionTokensAppliedRef.current) {
+      notifyExtensionThemeApplied()
+    }
+    extensionTokensAppliedRef.current = hasExtensionTokens
+  }, [
+    customStyleSuppressed,
+    customThemeEnabled,
+    customTheme,
+    isDarkMode,
+    extensionThemeTokens,
+  ])
+
+  useEffect(() => {
+    applyCustomCss(
+      customStyleSuppressed || !customCssEnabled ? "" : (customCss ?? "")
+    )
+  }, [customStyleSuppressed, customCssEnabled, customCss])
+
+  // 逃生舱其二：全局快捷键。挂在捕获阶段，这样即便用户的 CSS 把界面改到全不可见、
+  // 或某个组件吞掉了冒泡，这一路依然能把自定义样式整体停用。
+  const { shortcuts } = useShortcutSettings()
+  const toggleCustomStyleShortcut = shortcuts.toggle_custom_style
+  const zoomInShortcut = shortcuts.zoom_in
+  const zoomOutShortcut = shortcuts.zoom_out
+  const zoomResetShortcut = shortcuts.zoom_reset
+  useEffect(() => {
+    if (!toggleCustomStyleShortcut) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.repeat) return
+      if (isShortcutRecorderArmed()) return
+      if (!matchShortcutEvent(event, toggleCustomStyleShortcut)) return
+      event.preventDefault()
+      setCustomStyleSuspended(!customStyleSuspended)
+    }
+    window.addEventListener("keydown", onKeyDown, true)
+    return () => window.removeEventListener("keydown", onKeyDown, true)
+  }, [toggleCustomStyleShortcut, customStyleSuspended, setCustomStyleSuspended])
+
+  // Same levels as Settings → Window zoom. Capture-phase so the webview
+  // does not eat Ctrl/Cmd +/- as its own page zoom.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) return
+      if (isShortcutRecorderArmed()) return
+      // Ctrl+- and Ctrl+= carry shell meaning inside the terminal, so decline
+      // there. Cmd+- does not, so on macOS the terminal keeps zooming.
+      if (
+        event.ctrlKey &&
+        !event.metaKey &&
+        event.target instanceof Element &&
+        event.target.closest('[data-terminal-panel-region="true"]')
+      ) {
+        return
+      }
+
+      const action = resolveWindowZoomAction(event, {
+        zoom_in: zoomInShortcut,
+        zoom_out: zoomOutShortcut,
+        zoom_reset: zoomResetShortcut,
+      })
+      if (!action) return
+
+      // Match first, then preventDefault, including on repeats. A held
+      // key should walk the zoom levels, and in the browser the un-
+      // prevented repeat would also trigger the page's own zoom.
+      event.preventDefault()
+      if (action === "in") {
+        stepZoomLevel(1)
+        return
+      }
+      if (action === "out") {
+        stepZoomLevel(-1)
+        return
+      }
+      setZoomLevel(DEFAULT_ZOOM_LEVEL)
+    }
+    window.addEventListener("keydown", onKeyDown, true)
+    return () => window.removeEventListener("keydown", onKeyDown, true)
+  }, [
+    setZoomLevel,
+    stepZoomLevel,
+    zoomInShortcut,
+    zoomOutShortcut,
+    zoomResetShortcut,
+  ])
 
   // 跨标签页同步：用户在另一个窗口改了设置时，本窗口实时跟进
   useEffect(() => {
@@ -579,16 +1142,26 @@ export function AppearanceProvider({
       if (e.key === STORAGE_KEY_ZOOM_LEVEL && e.newValue) {
         const zoom = parseInt(e.newValue, 10) as ZoomLevel
         if ((ZOOM_LEVELS as readonly number[]).includes(zoom)) {
+          // Another window moved the level; keep the ref level with it so the
+          // next local step continues from there and the no-op guard is honest.
+          zoomLevelRef.current = zoom
           setZoomLevelState(zoom)
-          document.documentElement.style.fontSize = `${(16 * zoom) / 100}px`
+          applyZoomToRoot(zoom)
           syncTrafficLightPosition(zoom)
         }
       }
-      // "0" 是合法值，故不做 newValue 真值判断，交给 readBool 处理 null→默认。
-      if (e.key === STORAGE_KEY_WELCOME_QUICK_ACTIONS) {
-        setShowWelcomeQuickActionsState(
-          readBool(STORAGE_KEY_WELCOME_QUICK_ACTIONS, true)
-        )
+      if (e.key === STORAGE_KEY_CHAT_CONTENT_WIDTH) {
+        const next = readChatContentWidth()
+        chatContentWidthRef.current = next
+        setChatContentWidthState(next)
+        applyChatContentWidth(next)
+      }
+      if (e.key === STORAGE_KEY_CHAT_ANIMATIONS) {
+        setChatAnimationsState(readBool(STORAGE_KEY_CHAT_ANIMATIONS, true))
+      }
+      // removeItem（newValue 为 null）同样走 readIslandGap，回落到适中。
+      if (e.key === STORAGE_KEY_ISLAND_GAP) {
+        setIslandGapState(readIslandGap())
       }
       if (e.key && FONT_KEYS.has(e.key)) {
         rehydrateFonts()
@@ -639,6 +1212,39 @@ export function AppearanceProvider({
       if (e.key === STORAGE_KEY_WORKSPACE_BG_IMAGE_VERSION) {
         void reloadWorkspaceBackgroundImage()
       }
+      // 来源页跟着图一起变（另一窗口换成市场图 / 本地图 / 移除）。不同步的话本窗口
+      // 的市场面板会继续把一张已被换掉的壁纸标成「使用中」—— 那不是标记丢了，
+      // 而是标记在说谎。removeItem 时 newValue 为 null。
+      if (e.key === STORAGE_KEY_WORKSPACE_BG_SOURCE_URL) {
+        setWorkspaceBgSourceUrlState(e.newValue ?? null)
+      }
+      // 自定义样式跨窗口同步。主题与 CSS 都要顺手重置防抖基线，否则本窗口会把
+      // 刚收到的别人的值当成本地编辑再写回去，两个窗口互相回声。
+      if (e.key === STORAGE_KEY_CUSTOM_THEME) {
+        const next = parseStoredCustomTheme(e.newValue)
+        setCustomThemeState(next)
+        resetCustomThemeBaseline(JSON.stringify(next))
+      }
+      if (e.key === STORAGE_KEY_CUSTOM_THEME_ENABLED) {
+        setCustomThemeEnabledState(
+          readBool(STORAGE_KEY_CUSTOM_THEME_ENABLED, true)
+        )
+      }
+      if (e.key === STORAGE_KEY_CUSTOM_CSS) {
+        const next = e.newValue ?? ""
+        setCustomCssState(next)
+        resetCustomCssBaseline(next)
+      }
+      if (e.key === STORAGE_KEY_CUSTOM_CSS_ENABLED) {
+        setCustomCssEnabledState(
+          readBool(STORAGE_KEY_CUSTOM_CSS_ENABLED, false)
+        )
+      }
+      if (e.key === STORAGE_KEY_CUSTOM_STYLE_SUSPENDED) {
+        setCustomStyleSuspendedState(
+          readBool(STORAGE_KEY_CUSTOM_STYLE_SUSPENDED, false)
+        )
+      }
       // Sync appearance mode to Tauri DB when changed in another window
       if (e.key === "theme") {
         syncAppearanceMode(e.newValue ?? "system")
@@ -646,7 +1252,11 @@ export function AppearanceProvider({
     }
     window.addEventListener("storage", onStorage)
     return () => window.removeEventListener("storage", onStorage)
-  }, [reloadWorkspaceBackgroundImage])
+  }, [
+    reloadWorkspaceBackgroundImage,
+    resetCustomThemeBaseline,
+    resetCustomCssBaseline,
+  ])
 
   return (
     <AppearanceContext.Provider
@@ -655,8 +1265,14 @@ export function AppearanceProvider({
         setThemeColor,
         zoomLevel,
         setZoomLevel,
-        showWelcomeQuickActions,
-        setShowWelcomeQuickActions,
+        chatAnimations,
+        setChatAnimations,
+        chatContentWidth,
+        setChatContentWidth,
+        previewChatContentWidth: applyChatContentWidth,
+        getChatContentWidth,
+        islandGap,
+        setIslandGap,
         uiFont,
         setUiFont,
         editorFont,
@@ -685,10 +1301,29 @@ export function AppearanceProvider({
         setWorkspaceBgFillMode,
         workspaceBgImageUrl,
         setWorkspaceBackgroundImage,
+        downloadMarketWorkspaceBackground,
         removeWorkspaceBackground,
+        workspaceBgSourceUrl,
+        isDarkMode,
+        customTheme,
+        setCustomThemeToken,
+        replaceCustomTheme,
+        customThemeEnabled,
+        setCustomThemeEnabled,
+        customCss,
+        setCustomCss,
+        customCssEnabled,
+        setCustomCssEnabled,
+        customStyleSuspended,
+        setCustomStyleSuspended,
+        safeStyleRequested,
+        extensionTheme,
+        setExtensionTheme,
       }}
     >
-      {children}
+      <ChatAnimationsContext.Provider value={chatAnimations}>
+        {children}
+      </ChatAnimationsContext.Provider>
     </AppearanceContext.Provider>
   )
 }

@@ -25,6 +25,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { cn, copyTextToClipboard } from "@/lib/utils"
+import { getAgentLabel } from "@/lib/custom-agents"
 import { acpEnvDiagnostics } from "@/lib/api"
 import type { AgentDiagnosticsReport, AgentType, DiagLevel } from "@/lib/types"
 
@@ -77,6 +78,10 @@ const VERDICT_CODES = [
   "terminal_only_path",
   "npm_prefix_timeout",
   "node_too_old",
+  // Adapter agents (Claude Code, Codex): the vendor CLI is not what codeg
+  // launches, so "not installed" needs a different explanation.
+  "adapter_missing_native_present",
+  "adapter_missing",
 ] as const
 
 type VerdictCode = (typeof VERDICT_CODES)[number]
@@ -125,6 +130,7 @@ export function AgentDiagnosticsDialog({
   // Run once each time the dialog opens; clear when it closes.
   useEffect(() => {
     if (open) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- diagnostics fetch on open; clears with it on close
       void run()
     } else {
       setReport(null)
@@ -132,8 +138,15 @@ export function AgentDiagnosticsDialog({
     }
   }, [open, run])
 
+  // The adapter verdicts name the agent; every other message ignores the extra
+  // value. `agent` is empty only for the base environment report, which cannot
+  // produce an agent-specific code.
   const verdictLabel = (code: string, fallback: string): string =>
-    isKnownVerdict(code) ? t(`verdict.${code}`) : fallback
+    isKnownVerdict(code)
+      ? t(`verdict.${code}`, {
+          agent: agentType ? getAgentLabel(agentType) : "",
+        })
+      : fallback
 
   const onCopy = async () => {
     if (!report) return
@@ -203,7 +216,7 @@ export function AgentDiagnosticsDialog({
                             </span>
                             <span
                               className={cn(
-                                "break-all font-mono text-[11px]",
+                                "break-all font-mono text-2xs",
                                 LEVEL_TEXT[check.status]
                               )}
                             >
@@ -211,7 +224,7 @@ export function AgentDiagnosticsDialog({
                             </span>
                           </div>
                           {check.hint && (
-                            <div className="text-[11px] leading-snug text-muted-foreground/70">
+                            <div className="text-2xs leading-snug text-muted-foreground/70">
                               {check.hint}
                             </div>
                           )}
@@ -223,7 +236,7 @@ export function AgentDiagnosticsDialog({
               ))}
 
               {report.generated_at && (
-                <div className="flex items-center justify-center gap-1.5 pt-0.5 text-[11px] text-muted-foreground/60">
+                <div className="flex items-center justify-center gap-1.5 pt-0.5 text-2xs text-muted-foreground/60">
                   <Clock className="h-3 w-3" />
                   {report.generated_at}
                 </div>

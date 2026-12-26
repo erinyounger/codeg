@@ -1,29 +1,7 @@
 "use client"
 
-import {
-  useCallback,
-  useEffect,
-  useState,
-  type ComponentType,
-  type ReactNode,
-} from "react"
-import {
-  Bot,
-  BookOpenText,
-  Boxes,
-  FileSpreadsheet,
-  GitBranch,
-  Globe,
-  Keyboard,
-  Menu,
-  MessageSquareText,
-  SendHorizontal,
-  Palette,
-  PlugZap,
-  Server,
-  Settings,
-  SlidersHorizontal,
-} from "lucide-react"
+import { useCallback, useEffect, useState, type ReactNode } from "react"
+import { Menu } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { usePathname } from "next/navigation"
 import { useRouter } from "next/navigation"
@@ -31,103 +9,12 @@ import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { AppToaster } from "@/components/ui/app-toaster"
 import { cn } from "@/lib/utils"
-import { detectEnvironment } from "@/lib/transport/detect"
 import { AppTitleBar } from "@/components/layout/app-title-bar"
 import { useIsMobile } from "@/hooks/use-mobile"
-import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
+import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer"
+import { desktopSettingsNav, showsRemoteAccessNav } from "./settings-catalog"
 
-interface SettingsNavItem {
-  href: string
-  labelKey:
-    | "general"
-    | "appearance"
-    | "agents"
-    | "model_providers"
-    | "mcp"
-    | "skills"
-    | "skill_packs"
-    | "quick_messages"
-    | "shortcuts"
-    | "version_control"
-    | "chat_channels"
-    | "system"
-    | "web_service"
-    | "logs"
-  icon: ComponentType<{ className?: string }>
-}
-
-const SETTINGS_NAV_ITEMS: SettingsNavItem[] = [
-  {
-    href: "/settings/appearance",
-    labelKey: "appearance",
-    icon: Palette,
-  },
-  {
-    href: "/settings/general",
-    labelKey: "general",
-    icon: SlidersHorizontal,
-  },
-  {
-    href: "/settings/mcp",
-    labelKey: "mcp",
-    icon: PlugZap,
-  },
-  {
-    href: "/settings/skills",
-    labelKey: "skills",
-    icon: BookOpenText,
-  },
-  {
-    href: "/settings/skill-packs",
-    labelKey: "skill_packs",
-    icon: Boxes,
-  },
-  {
-    href: "/settings/agents",
-    labelKey: "agents",
-    icon: Bot,
-  },
-  {
-    href: "/settings/model-providers",
-    labelKey: "model_providers",
-    icon: Server,
-  },
-  {
-    href: "/settings/quick-messages",
-    labelKey: "quick_messages",
-    icon: MessageSquareText,
-  },
-  {
-    href: "/settings/shortcuts",
-    labelKey: "shortcuts",
-    icon: Keyboard,
-  },
-  {
-    href: "/settings/version-control",
-    labelKey: "version_control",
-    icon: GitBranch,
-  },
-  {
-    href: "/settings/chat-channels",
-    labelKey: "chat_channels",
-    icon: SendHorizontal,
-  },
-  {
-    href: "/settings/web-service",
-    labelKey: "web_service",
-    icon: Globe,
-  },
-  {
-    href: "/settings/logs",
-    labelKey: "logs",
-    icon: FileSpreadsheet,
-  },
-  {
-    href: "/settings/system",
-    labelKey: "system",
-    icon: Settings,
-  },
-]
+export { showsRemoteAccessNav }
 
 interface SettingsShellProps {
   children: ReactNode
@@ -171,7 +58,7 @@ export function SettingsShell({ children }: SettingsShellProps) {
 
       // Preserve current query string so the active remote workspace context
       // (`?remoteConnectionId=N`) carries over to sub-pages — without this,
-      // navigating from /settings/appearance to /settings/mcp drops the
+      // navigating from /settings/appearance to /settings/agents drops the
       // remote id and the next page falls back to the local Tauri backend.
       const search = window.location.search
       const fullTarget = search ? `${target}${search}` : target
@@ -187,14 +74,13 @@ export function SettingsShell({ children }: SettingsShellProps) {
     [router, setNavOpen]
   )
 
-  const filteredNavItems = SETTINGS_NAV_ITEMS.filter(
-    (item) =>
-      !(item.labelKey === "web_service" && detectEnvironment() === "web")
-  )
+  // From the one list of Settings pages (`settings-catalog`), which also
+  // decides what this window shows (Remote access, `showsRemoteAccessNav`).
+  const filteredNavItems = desktopSettingsNav()
 
   const navContent = (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="px-2 pb-2 text-[11px] font-medium text-muted-foreground">
+      <div className="px-2 pb-2 text-2xs font-medium text-muted-foreground">
         {t("preferences")}
       </div>
       <ScrollArea className="min-h-0 flex-1">
@@ -228,18 +114,20 @@ export function SettingsShell({ children }: SettingsShellProps) {
   )
 
   return (
-    <div className="h-screen flex flex-col overflow-hidden bg-background text-foreground">
+    <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
       <AppTitleBar
         left={
           isMobile ? (
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-8 w-8"
-              onClick={() => setNavOpen(true)}
-            >
-              <Menu className="h-4 w-4" />
-            </Button>
+            <div className="flex items-center gap-1">
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-8 w-8"
+                onClick={() => setNavOpen(true)}
+              >
+                <Menu className="h-4 w-4" />
+              </Button>
+            </div>
           ) : undefined
         }
         center={
@@ -250,23 +138,32 @@ export function SettingsShell({ children }: SettingsShellProps) {
       <div className="flex-1 min-h-0 flex">
         {/* Desktop sidebar */}
         {!isMobile && (
-          <aside className="flex min-h-0 w-56 shrink-0 flex-col border-r px-2 py-3">
+          <aside className="flex min-h-0 w-56 shrink-0 flex-col border-e px-2 py-3">
             {navContent}
           </aside>
         )}
 
-        {/* Mobile navigation Sheet */}
+        {/* Mobile navigation Drawer. Opts back into press-outside-to-close,
+            against the app-wide drawer default: it is navigation, and tapping
+            the page it partially covers is how you put it away on a phone. */}
         {isMobile && (
-          <Sheet open={navOpen} onOpenChange={setNavOpen}>
-            <SheetContent
-              side="left"
+          <Drawer
+            open={navOpen}
+            onOpenChange={setNavOpen}
+            swipeDirection="left"
+            disablePointerDismissal={false}
+          >
+            {/* rem so the nav grows with the zoom level like its own labels do,
+                but capped against the viewport: 16.25rem at 150% is 390px, wider
+                than the phone this drawer is for. */}
+            <DrawerContent
               showCloseButton={false}
-              className="w-[260px] p-3"
+              className="w-[min(16.25rem,85vw)] p-3"
             >
-              <SheetTitle className="sr-only">{t("title")}</SheetTitle>
+              <DrawerTitle className="sr-only">{t("title")}</DrawerTitle>
               {navContent}
-            </SheetContent>
-          </Sheet>
+            </DrawerContent>
+          </Drawer>
         )}
 
         <section className="flex-1 min-w-0 min-h-0 overflow-hidden">

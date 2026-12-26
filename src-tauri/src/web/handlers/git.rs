@@ -121,6 +121,28 @@ pub async fn git_show_file(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GitShowFileBase64Params {
+    pub path: String,
+    pub file: String,
+    pub ref_name: Option<String>,
+    pub max_bytes: Option<usize>,
+}
+
+pub async fn git_show_file_base64(
+    Json(params): Json<GitShowFileBase64Params>,
+) -> Result<Json<folder_commands::GitBlobBase64>, AppCommandError> {
+    let result = folder_commands::git_show_file_base64(
+        params.path,
+        params.file,
+        params.ref_name,
+        params.max_bytes,
+    )
+    .await?;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GitDiffParams {
     pub path: String,
     pub file: Option<String>,
@@ -232,10 +254,18 @@ pub async fn git_has_merge_head(
     Ok(Json(result))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitPushInfoParams {
+    pub path: String,
+    /// Target branch; omitted means the checked-out one.
+    pub branch: Option<String>,
+}
+
 pub async fn git_push_info(
-    Json(params): Json<PathParams>,
+    Json(params): Json<GitPushInfoParams>,
 ) -> Result<Json<folder_commands::GitPushInfo>, AppCommandError> {
-    let result = folder_commands::git_push_info(params.path).await?;
+    let result = folder_commands::git_push_info(params.path, params.branch).await?;
     Ok(Json(result))
 }
 
@@ -260,14 +290,23 @@ pub struct GitWorktreeAddParams {
     pub path: String,
     pub branch_name: String,
     pub worktree_path: String,
+    #[serde(default)]
+    pub base: Option<String>,
 }
 
+/// Answers the path the worktree was created at (an extension's
+/// `worktree.create.before` may have chosen another, plan §7.6).
 pub async fn git_worktree_add(
     Json(params): Json<GitWorktreeAddParams>,
-) -> Result<Json<()>, AppCommandError> {
-    folder_commands::git_worktree_add(params.path, params.branch_name, params.worktree_path)
-        .await?;
-    Ok(Json(()))
+) -> Result<Json<String>, AppCommandError> {
+    let created = folder_commands::git_worktree_add(
+        params.path,
+        params.branch_name,
+        params.worktree_path,
+        params.base,
+    )
+    .await?;
+    Ok(Json(created))
 }
 
 pub async fn git_checkout(
@@ -474,6 +513,33 @@ pub async fn git_delete_branch(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GitRemoveWorktreeParams {
+    pub path: String,
+    pub branch_name: String,
+    pub source_folder_id: i32,
+    pub delete_branch: bool,
+    pub force: bool,
+}
+
+pub async fn git_remove_worktree(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<GitRemoveWorktreeParams>,
+) -> Result<Json<folder_commands::GitWorktreeRemoval>, AppCommandError> {
+    let result = folder_commands::git_remove_worktree_core(
+        &state.emitter,
+        &state.db,
+        params.path,
+        params.branch_name,
+        params.source_folder_id,
+        params.delete_branch,
+        params.force,
+    )
+    .await?;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GitDeleteRemoteBranchParams {
     pub path: String,
     pub remote: String,
@@ -583,10 +649,38 @@ pub async fn git_fetch(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GitUpdateBranchParams {
+    pub path: String,
+    pub branch: String,
+    pub is_remote: bool,
+    pub credentials: Option<GitCredentials>,
+}
+
+pub async fn git_update_branch(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<GitUpdateBranchParams>,
+) -> Result<Json<folder_commands::GitPullResult>, AppCommandError> {
+    let db = &state.db;
+    let result = folder_commands::git_update_branch_core(
+        &params.path,
+        &params.branch,
+        params.is_remote,
+        params.credentials.as_ref(),
+        db,
+        &state.data_dir,
+    )
+    .await?;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GitPushParams {
     pub folder_id: Option<i32>,
     pub path: String,
     pub remote: Option<String>,
+    /// Target branch; omitted means the checked-out one.
+    pub branch: Option<String>,
     pub credentials: Option<GitCredentials>,
 }
 
@@ -602,6 +696,7 @@ pub async fn git_push(
         params.folder_id,
         &params.path,
         params.remote.as_deref(),
+        params.branch.as_deref(),
         params.credentials.as_ref(),
         db,
     )

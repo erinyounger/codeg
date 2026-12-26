@@ -4,8 +4,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { FlatFileEntry } from "@/hooks/use-file-tree"
 import type {
   AcpAgentInfo,
+  AgentType,
   DbConversationSummary,
   GitLogEntry,
+  RosterEntry,
 } from "@/lib/types"
 
 import type { ReferenceKind } from "./types"
@@ -47,6 +49,45 @@ function makeAgent(
   } as unknown as AcpAgentInfo
 }
 
+/** One of the owner's assistants on the roster: its work on Codex, its
+ *  persona unwritten unless one is given. */
+function makeAssistant(
+  id: number,
+  name: string,
+  over: {
+    persona?: string
+    hidden?: boolean
+    work_agent_type?: AgentType | null
+    kind?: "primary" | "worker"
+    sort_order?: number
+  } = {}
+): RosterEntry {
+  return {
+    id,
+    kind: over.kind ?? "worker",
+    uid: `u-${id}`,
+    name,
+    avatar: { kind: "face", shape: "ring", color: "blue" },
+    hidden: over.hidden ?? false,
+    has_brain: true,
+    legacy_assistant_id: null,
+    work_agent_type:
+      over.work_agent_type === undefined ? "codex" : over.work_agent_type,
+    created_at: "2026-10-16T00:00:00Z",
+    roster: {
+      sort_order: over.sort_order ?? id,
+      pinned_at: null,
+      section: null,
+      hidden: over.hidden ?? false,
+      muted: false,
+      unread_mark: false,
+      notify: true,
+    },
+    persona: over.persona ? `# Persona ${over.persona}` : "",
+    persona_unwritten: !over.persona,
+  } as unknown as RosterEntry
+}
+
 function makeConversation(id: number, title: string): DbConversationSummary {
   return {
     id,
@@ -80,6 +121,7 @@ function emptySources(
     files: [],
     workspaceRoot: null,
     agents: [],
+    assistants: [],
     sessions: [],
     commits: [],
     repoKey: null,
@@ -93,11 +135,65 @@ const itemsOf = (groups: SuggestionGroup[], kind: ReferenceKind) =>
 // --- pure builder -----------------------------------------------------------
 
 describe("buildReferenceGroups", () => {
-  it("returns the four groups in a fixed order (no skill group)", () => {
+  it("lists and searches each enabled custom account as a distinct mention target", () => {
+    const agents = [2, 3, 4, 5].map((slot) =>
+      makeAgent(`custom:claude-code-${slot}`, { name: `Claude Code ${slot}` })
+    )
+    const sources = emptySources({
+      agents: [
+        ...agents,
+        makeAgent("custom:codex-2", { name: "Codex 2", enabled: false }),
+      ],
+    })
+    const options = itemsOf(buildReferenceGroups("", sources), "agent")
+    expect(options.map((item) => item.reference.id)).toEqual(
+      agents.map((agent) => agent.agent_type)
+    )
+    expect(options.map((item) => item.reference.label)).toEqual(
+      agents.map((agent) => agent.name)
+    )
+    expect(
+      itemsOf(buildReferenceGroups("Claude Code 3", sources), "agent").map(
+        (item) => item.reference.id
+      )
+    ).toEqual(["custom:claude-code-3"])
+  })
+
+  it("offers whole folders ahead of the files, each by its absolute path", () => {
+    const sources = emptySources({
+      folders: [
+        { name: "my-app", path: "/work/my-app" },
+        { name: "docs", path: "/work/docs" },
+      ],
+      files: [makeFile("MEMORY.md")],
+      workspaceRoot: "/data/pa",
+    })
+    const all = itemsOf(buildReferenceGroups("", sources), "file")
+    expect(all.map((i) => i.reference.id)).toEqual([
+      "/work/my-app",
+      "/work/docs",
+      "MEMORY.md",
+    ])
+    expect(all[0].reference).toEqual({
+      refType: "file",
+      id: "/work/my-app",
+      label: "my-app",
+      uri: "file:///work/my-app",
+      meta: { fileKind: "dir" },
+    })
+    expect(
+      itemsOf(buildReferenceGroups("app", sources), "file").map(
+        (i) => i.reference.label
+      )
+    ).toEqual(["my-app"])
+  })
+
+  it("returns the five groups in a fixed order (no skill group)", () => {
     const groups = buildReferenceGroups("", emptySources())
     expect(groups.map((g) => g.kind)).toEqual([
       "file",
       "agent",
+      "assistant",
       "session",
       "commit",
     ])
@@ -105,7 +201,7 @@ describe("buildReferenceGroups", () => {
 
   it("keeps every group present (empty groups are not dropped)", () => {
     const groups = buildReferenceGroups("", emptySources())
-    expect(groups).toHaveLength(4)
+    expect(groups).toHaveLength(5)
     expect(groups.every((g) => g.items.length === 0)).toBe(true)
   })
 
@@ -114,6 +210,7 @@ describe("buildReferenceGroups", () => {
     expect(groups.map((g) => g.label)).toEqual([
       DEFAULT_GROUP_LABELS.file,
       DEFAULT_GROUP_LABELS.agent,
+      DEFAULT_GROUP_LABELS.assistant,
       DEFAULT_GROUP_LABELS.session,
       DEFAULT_GROUP_LABELS.commit,
     ])
@@ -123,6 +220,7 @@ describe("buildReferenceGroups", () => {
     const labels = {
       file: "文件",
       agent: "智能体",
+      assistant: "助手",
       session: "会话",
       commit: "提交",
       skill: "技能",
@@ -197,6 +295,103 @@ describe("buildReferenceGroups", () => {
     const agents = itemsOf(groups, "agent")
     expect(agents).toHaveLength(1)
     expect(agents[0].reference.id).toBe("codex")
+  })
+
+  it("adapts the owner's assistants into codeg://bot references", () => {
+    const groups = buildReferenceGroups(
+      "",
+      emptySources({
+        agents: [makeAgent("codex", { name: "Codex" })],
+        assistants: [
+          makeAssistant(3, "Reviewer", { persona: "Reviews diffs" }),
+          makeAssistant(4, "Planner"),
+        ],
+      })
+    )
+    const items = itemsOf(groups, "assistant")
+    expect(items.map((i) => i.reference)).toEqual([
+      {
+        refType: "assistant",
+        id: "u-3",
+        label: "Reviewer",
+        uri: "codeg://bot/u-3",
+        meta: { botUid: "u-3" },
+      },
+      {
+        refType: "assistant",
+        id: "u-4",
+        label: "Planner",
+        uri: "codeg://bot/u-4",
+        meta: { botUid: "u-4" },
+      },
+    ])
+    // Its persona's head, or the agent its work runs on when it has none.
+    expect(items.map((i) => i.detail)).toEqual([
+      "Persona Reviews diffs",
+      "Codex",
+    ])
+  })
+
+  it("offers only the assistants that can be handed work, the primary first", () => {
+    const groups = buildReferenceGroups(
+      "",
+      emptySources({
+        agents: [makeAgent("codex"), makeAgent("gemini", { enabled: false })],
+        assistants: [
+          makeAssistant(1, "Live"),
+          makeAssistant(2, "Hidden", { hidden: true }),
+          makeAssistant(3, "On a disabled agent", {
+            work_agent_type: "gemini",
+          }),
+          makeAssistant(4, "On an unknown agent", { work_agent_type: null }),
+          makeAssistant(5, "Primary", { kind: "primary", sort_order: 9 }),
+          makeAssistant(6, "Itself"),
+        ],
+        excludeAssistantUid: "u-6",
+      })
+    )
+    expect(itemsOf(groups, "assistant").map((i) => i.reference.label)).toEqual([
+      "Primary",
+      "Live",
+    ])
+  })
+
+  it("names one with no name of its own as its pill does: the primary by its role, the others by number", () => {
+    const sources = emptySources({
+      agents: [makeAgent("codex")],
+      assistants: [
+        makeAssistant(1, "  "),
+        makeAssistant(5, "", { kind: "primary" }),
+      ],
+      primaryAssistantName: "个人助手",
+    })
+    const items = (query: string) =>
+      itemsOf(buildReferenceGroups(query, sources), "assistant").map(
+        (i) => i.reference
+      )
+    expect(items("").map((r) => [r.label, r.uri])).toEqual([
+      ["个人助手", "codeg://bot/u-5"],
+      ["#1", "codeg://bot/u-1"],
+    ])
+    expect(items("个人").map((r) => r.id)).toEqual(["u-5"])
+  })
+
+  it("finds an assistant by its name, persona or agent", () => {
+    const sources = emptySources({
+      agents: [makeAgent("codex"), makeAgent("open_code")],
+      assistants: [
+        makeAssistant(1, "Reviewer", { persona: "Reads diffs" }),
+        makeAssistant(2, "Planner", { work_agent_type: "open_code" }),
+      ],
+    })
+    const labels = (query: string) =>
+      itemsOf(buildReferenceGroups(query, sources), "assistant").map(
+        (i) => i.reference.label
+      )
+    expect(labels("review")).toEqual(["Reviewer"])
+    expect(labels("diffs")).toEqual(["Reviewer"])
+    expect(labels("opencode")).toEqual(["Planner"])
+    expect(labels("open_code")).toEqual(["Planner"])
   })
 
   it("adapts sessions into codeg://session references", () => {
@@ -286,6 +481,8 @@ const mocks = vi.hoisted(() => ({
   files: { allFiles: [] as FlatFileEntry[], loaded: false },
   listAllConversations: vi.fn(),
   gitLog: vi.fn(),
+  searchWorkspaceFiles: vi.fn(),
+  prepareWorkspaceFileSearch: vi.fn(),
 }))
 
 vi.mock("@/hooks/use-file-tree", () => ({
@@ -299,20 +496,84 @@ vi.mock("@/hooks/use-file-tree", () => ({
 vi.mock("@/hooks/use-acp-agents", () => ({
   useAcpAgents: () => ({ agents: mocks.agents, fresh: true, refresh: vi.fn() }),
 }))
+/** The roster the hook reads (`useRoster`), set by a test, live. */
+const roster = vi.hoisted(() => ({
+  entries: [] as unknown[],
+  listeners: new Set<() => void>(),
+  set(entries: unknown[]) {
+    roster.entries = entries
+    for (const l of roster.listeners) l()
+  },
+}))
+vi.mock("@/stores/personal-agent-roster-store", async () => {
+  const { useSyncExternalStore } = await import("react")
+  return {
+    useRoster: () =>
+      useSyncExternalStore(
+        (l: () => void) => {
+          roster.listeners.add(l)
+          return () => roster.listeners.delete(l)
+        },
+        () => roster.entries
+      ),
+  }
+})
 vi.mock("@/lib/api", () => ({
   listAllConversations: (...args: unknown[]) =>
     mocks.listAllConversations(...args),
   gitLog: (...args: unknown[]) => mocks.gitLog(...args),
+  searchWorkspaceFiles: (...args: unknown[]) =>
+    mocks.searchWorkspaceFiles(...args),
+  prepareWorkspaceFileSearch: (...args: unknown[]) =>
+    mocks.prepareWorkspaceFileSearch(...args),
 }))
 
 describe("useReferenceSearch", () => {
   beforeEach(() => {
+    roster.set([])
     mocks.agents = []
     mocks.files = { allFiles: [], loaded: false }
+    mocks.prepareWorkspaceFileSearch.mockReset().mockResolvedValue(undefined)
+    mocks.searchWorkspaceFiles.mockReset().mockImplementation(async () =>
+      mocks.files.loaded
+        ? mocks.files.allFiles.map((f) => ({
+            name: f.name,
+            path: f.relativePath,
+            kind: f.kind,
+          }))
+        : []
+    )
     mocks.listAllConversations.mockReset().mockResolvedValue([])
     mocks.gitLog
       .mockReset()
       .mockResolvedValue({ entries: [], has_upstream: false })
+  })
+
+  it("starts no discovery or prewarm until the file group is requested", async () => {
+    const { result } = renderHook(() =>
+      useReferenceSearch({ defaultPath: "/repo" })
+    )
+    expect(mocks.prepareWorkspaceFileSearch).not.toHaveBeenCalled()
+    expect(mocks.searchWorkspaceFiles).not.toHaveBeenCalled()
+    await act(async () => {
+      await result.current("a", undefined, ["agent"])
+    })
+    expect(mocks.searchWorkspaceFiles).not.toHaveBeenCalled()
+    await act(async () => {
+      await result.current("a", undefined, ["file"])
+    })
+    expect(mocks.searchWorkspaceFiles).toHaveBeenCalledExactlyOnceWith(
+      "/repo",
+      "a",
+      {
+        limit: 51,
+        request: {
+          consumerId: expect.any(String),
+          generation: expect.any(Number),
+        },
+        signal: expect.any(AbortSignal),
+      }
+    )
   })
 
   it("returns a referentially stable search across data-source updates (R7)", async () => {
@@ -485,6 +746,98 @@ describe("useReferenceSearch", () => {
     expect(groups).toEqual([])
   })
 
+  it("loads nothing for the tabs the panel isn't showing", async () => {
+    mocks.agents = [makeAgent("codex", { name: "Codex" })]
+    mocks.files = { allFiles: [makeFile("a.ts")], loaded: true }
+    mocks.listAllConversations.mockResolvedValue([makeConversation(1, "x")])
+    mocks.gitLog.mockResolvedValue({
+      entries: [makeCommit("abc1234")],
+      has_upstream: false,
+    })
+
+    const { result } = renderHook(() =>
+      useReferenceSearch({ defaultPath: "/repo", enabled: true })
+    )
+    let groups!: SuggestionGroup[]
+    await act(async () => {
+      groups = (await result.current("", undefined, [
+        "file",
+      ])) as SuggestionGroup[]
+    })
+
+    // Sessions and commits were hidden: neither request goes out.
+    expect(mocks.listAllConversations).not.toHaveBeenCalled()
+    expect(mocks.gitLog).not.toHaveBeenCalled()
+    expect(itemsOf(groups, "file")).toHaveLength(1)
+    expect(itemsOf(groups, "agent")).toHaveLength(0)
+    expect(itemsOf(groups, "assistant")).toHaveLength(0)
+    expect(itemsOf(groups, "session")).toHaveLength(0)
+    expect(itemsOf(groups, "commit")).toHaveLength(0)
+    // Still every group, so the provider's shape doesn't depend on the tabs.
+    expect(groups.map((g) => g.kind)).toEqual([
+      "file",
+      "agent",
+      "assistant",
+      "session",
+      "commit",
+    ])
+  })
+
+  it("reads the assistants from the roster, and live", async () => {
+    mocks.agents = [makeAgent("codex", { name: "Codex" })]
+    roster.set([makeAssistant(3, "Reviewer")])
+    const { result } = renderHook(() =>
+      useReferenceSearch({ defaultPath: null, enabled: true })
+    )
+    const search = result.current
+    let groups!: SuggestionGroup[]
+    await act(async () => {
+      groups = (await search("", undefined, ["assistant"])) as SuggestionGroup[]
+    })
+    expect(itemsOf(groups, "assistant").map((i) => i.reference.id)).toEqual([
+      "u-3",
+    ])
+    // Only the shown tabs are adapted: the agent tab is hidden here.
+    expect(itemsOf(groups, "agent")).toHaveLength(0)
+
+    act(() => {
+      roster.set([makeAssistant(3, "Reviewer"), makeAssistant(4, "Planner")])
+    })
+    // Same search function, fresh rows.
+    expect(result.current).toBe(search)
+    await act(async () => {
+      groups = (await search("", undefined, ["assistant"])) as SuggestionGroup[]
+    })
+    expect(itemsOf(groups, "assistant").map((i) => i.reference.id)).toEqual([
+      "u-3",
+      "u-4",
+    ])
+  })
+
+  it("keeps the git-log cache while the commit tab is hidden", async () => {
+    mocks.gitLog.mockResolvedValue({
+      entries: [makeCommit("abc1234")],
+      has_upstream: false,
+    })
+    const { result } = renderHook(() =>
+      useReferenceSearch({ defaultPath: "/repo", enabled: true })
+    )
+    let shownAgain!: SuggestionGroup[]
+    await act(async () => {
+      await result.current("")
+      await result.current("", undefined, ["agent", "file"])
+      shownAgain = (await result.current("", undefined, [
+        "agent",
+        "file",
+        "commit",
+      ])) as SuggestionGroup[]
+    })
+    // Hiding the tab didn't throw away what was already loaded…
+    expect(mocks.gitLog).toHaveBeenCalledTimes(1)
+    // …so switching it back on shows it straight away.
+    expect(itemsOf(shownAgain, "commit")).toHaveLength(1)
+  })
+
   it("retries a lazy fetch after it rejects (a failure is never cached)", async () => {
     mocks.listAllConversations
       .mockRejectedValueOnce(new Error("transient"))
@@ -507,5 +860,96 @@ describe("useReferenceSearch", () => {
     expect(mocks.listAllConversations).toHaveBeenCalledTimes(2)
     // …which succeeds and populates the group.
     expect(itemsOf(second, "session")).toHaveLength(1)
+  })
+
+  it("publishes ready groups while file discovery is pending and merges each source independently", async () => {
+    mocks.agents = [makeAgent("codex")]
+    roster.set([makeAssistant(3, "Reviewer")])
+    let filesReady!: (
+      files: { name: string; path: string; kind: "file" }[]
+    ) => void
+    mocks.searchWorkspaceFiles.mockReturnValue(
+      new Promise((resolve) => {
+        filesReady = resolve
+      })
+    )
+    let sessionsReady!: (sessions: DbConversationSummary[]) => void
+    mocks.listAllConversations.mockReturnValue(
+      new Promise((resolve) => {
+        sessionsReady = resolve
+      })
+    )
+    const { result } = renderHook(() =>
+      useReferenceSearch({ defaultPath: "/repo" })
+    )
+    const update = vi.fn()
+    const pending = result.current("", undefined, undefined, update)
+    const ready = update.mock.lastCall![0] as SuggestionGroup[]
+    expect(itemsOf(ready, "agent")).toHaveLength(1)
+    expect(itemsOf(ready, "assistant")).toHaveLength(1)
+    expect(ready.find((g) => g.kind === "file")?.loading).toBe(true)
+    sessionsReady([makeConversation(7, "Session")])
+    await vi.waitFor(() => {
+      expect(itemsOf(update.mock.lastCall![0], "session")).toHaveLength(1)
+    })
+    expect(
+      update.mock.lastCall![0].find((g: SuggestionGroup) => g.kind === "file")
+        ?.loading
+    ).toBe(true)
+    filesReady([{ name: "a.ts", path: "a.ts", kind: "file" }])
+    expect(itemsOf(await pending, "file")).toHaveLength(1)
+    expect(itemsOf(update.mock.lastCall![0], "file")).toHaveLength(1)
+  })
+
+  it("keeps an in-flight query valid when the window regains focus", async () => {
+    let filesReady!: (
+      files: { name: string; path: string; kind: "file" }[]
+    ) => void
+    mocks.searchWorkspaceFiles.mockReturnValueOnce(
+      new Promise((resolve) => {
+        filesReady = resolve
+      })
+    )
+    const { result } = renderHook(() =>
+      useReferenceSearch({ defaultPath: "/repo" })
+    )
+    const update = vi.fn()
+    const pending = result.current("focus", undefined, ["file"], update)
+    const options = mocks.searchWorkspaceFiles.mock.calls[0][2]
+    act(() => window.dispatchEvent(new Event("focus")))
+    expect(options.signal.aborted).toBe(false)
+    filesReady([{ name: "focus.ts", path: "focus.ts", kind: "file" }])
+    const groups = await pending
+    expect(
+      itemsOf(groups, "file").map(({ reference }) => reference.id)
+    ).toEqual(["focus.ts"])
+    expect(itemsOf(update.mock.lastCall![0], "file")).toHaveLength(1)
+    expect(mocks.searchWorkspaceFiles).toHaveBeenCalledTimes(1)
+  })
+
+  it("cancels superseded file searches and suppresses stale partial updates", async () => {
+    let resolveOld!: (files: []) => void
+    mocks.searchWorkspaceFiles.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveOld = resolve
+      })
+    )
+    const { result, unmount } = renderHook(() =>
+      useReferenceSearch({ defaultPath: "/repo" })
+    )
+    const oldUpdate = vi.fn()
+    const old = result.current("a", undefined, ["file"], oldUpdate)
+    const first = mocks.searchWorkspaceFiles.mock.calls[0][2]
+    const newer = result.current("ab", undefined, ["file"])
+    const second = mocks.searchWorkspaceFiles.mock.calls[1][2]
+    expect(first.signal.aborted).toBe(true)
+    expect(second.request.consumerId).toBe(first.request.consumerId)
+    expect(second.request.generation).toBeGreaterThan(first.request.generation)
+    await newer
+    oldUpdate.mockClear()
+    resolveOld([])
+    expect(await old).toEqual([])
+    expect(oldUpdate).not.toHaveBeenCalled()
+    unmount()
   })
 })

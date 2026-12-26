@@ -25,22 +25,30 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
+import { AgentIcon } from "@/components/agent-icon"
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip"
 import { listModelProviders, deleteModelProvider } from "@/lib/api"
 import {
-  MODEL_PROVIDER_AGENT_TYPES,
-  type AgentType,
+  PROVIDER_PROTOCOLS,
   type ModelProviderInfo,
+  type ProviderProtocol,
 } from "@/lib/types"
 import { getAgentLabel } from "@/lib/custom-agents"
-import { AddModelProviderDialog } from "./add-model-provider-dialog"
-import { EditModelProviderDialog } from "./edit-model-provider-dialog"
+import { findPreset } from "@/lib/provider-presets"
+import { ModelProviderDialog, usePresetLabel } from "./model-provider-dialog"
 
 export function ModelProviderSettings() {
   const t = useTranslations("ModelProviderSettings")
   const [providers, setProviders] = useState<ModelProviderInfo[]>([])
   const [loading, setLoading] = useState(true)
-  const [filter, setFilter] = useState<AgentType | null>(null)
-  const [addDialogOpen, setAddDialogOpen] = useState(false)
+  const presetLabel = usePresetLabel()
+  const [filter, setFilter] = useState<ProviderProtocol | null>(null)
+  const [dialogOpen, setDialogOpen] = useState(false)
   const [editTarget, setEditTarget] = useState<ModelProviderInfo | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<ModelProviderInfo | null>(
     null
@@ -58,12 +66,15 @@ export function ModelProviderSettings() {
   }, [t])
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- initial provider list fetch
     loadProviders().catch(console.error)
   }, [loadProviders])
 
   const filteredProviders = useMemo(() => {
     if (!filter) return providers
-    return providers.filter((p) => p.agent_type === filter)
+    return providers.filter((p) =>
+      p.endpoints.some((e) => e.protocol === filter)
+    )
   }, [providers, filter])
 
   const handleDelete = useCallback(async () => {
@@ -103,29 +114,35 @@ export function ModelProviderSettings() {
       </section>
 
       <section className="mt-4 space-y-2 px-3 pb-3 md:px-4 md:pb-4">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <Select
             value={filter ?? "__all__"}
             onValueChange={(v) =>
-              setFilter(v === "__all__" ? null : (v as AgentType))
+              setFilter(v === "__all__" ? null : (v as ProviderProtocol))
             }
           >
-            <SelectTrigger className="h-8 w-40 text-xs">
+            <SelectTrigger
+              className="h-8 w-full text-xs sm:w-52"
+              aria-label={t("filterByProtocol")}
+            >
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="__all__">{t("filterAll")}</SelectItem>
-              {MODEL_PROVIDER_AGENT_TYPES.map((at) => (
-                <SelectItem key={at} value={at}>
-                  {getAgentLabel(at)}
+              {PROVIDER_PROTOCOLS.map((protocol) => (
+                <SelectItem key={protocol} value={protocol}>
+                  {t(`protocols.${protocol}`)}
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
           <Button
             size="sm"
-            className="h-8 text-xs"
-            onClick={() => setAddDialogOpen(true)}
+            className="h-8 self-end text-xs sm:self-auto"
+            onClick={() => {
+              setEditTarget(null)
+              setDialogOpen(true)
+            }}
           >
             <Plus className="h-3.5 w-3.5 mr-1" />
             {t("addProvider")}
@@ -142,64 +159,114 @@ export function ModelProviderSettings() {
             <span className="text-xs">{t("noProviders")}</span>
           </div>
         ) : (
-          <div className="space-y-2">
-            {filteredProviders.map((p) => (
-              <div
-                key={p.id}
-                className="flex items-center justify-between gap-3 rounded-md border px-3 py-2.5"
-              >
-                <div className="min-w-0 flex-1 flex items-center gap-3">
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="text-sm font-medium truncate">{p.name}</div>
-                    <div className="truncate text-xs text-muted-foreground font-mono">
-                      {p.api_url}
+          <TooltipProvider>
+            <div className="space-y-2">
+              {filteredProviders.map((p) => {
+                const preset = findPreset(p.preset_id)
+                return (
+                  <div
+                    key={p.id}
+                    className="flex items-center justify-between gap-3 rounded-md border px-3 py-2.5"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="truncate text-sm font-medium">
+                          {p.name}
+                        </span>
+                        {preset && presetLabel(preset) !== p.name && (
+                          <span className="truncate text-xs text-muted-foreground">
+                            {presetLabel(preset)}
+                          </span>
+                        )}
+                      </div>
+                      {/* Narrow or touch, where there is no hover to show
+                          it, each endpoint's URL is spelled out on a line of
+                          its own beside its format. */}
+                      <div className="flex flex-wrap items-center gap-1 max-sm:flex-col max-sm:items-start pointer-coarse:flex-col pointer-coarse:items-start">
+                        {p.endpoints.map((e) => (
+                          <span
+                            key={e.protocol}
+                            className="inline-flex min-w-0 max-w-full items-center gap-1.5"
+                          >
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <Badge
+                                  variant="secondary"
+                                  className="px-1.5 py-0 text-3xs"
+                                >
+                                  {t(`protocols.${e.protocol}`)}
+                                </Badge>
+                              </TooltipTrigger>
+                              <TooltipContent className="font-mono">
+                                {e.baseUrl}
+                              </TooltipContent>
+                            </Tooltip>
+                            <span className="hidden min-w-0 truncate font-mono text-2xs text-muted-foreground max-sm:inline pointer-coarse:inline">
+                              {e.baseUrl}
+                            </span>
+                          </span>
+                        ))}
+                        {p.bound_agents.length > 0 && (
+                          <span className="ml-1 flex items-center gap-1 text-2xs text-muted-foreground max-sm:ml-0 pointer-coarse:ml-0">
+                            {t("usedBy")}
+                            {p.bound_agents.map((b) => (
+                              <Tooltip key={b.agentType}>
+                                <TooltipTrigger asChild>
+                                  <span className="inline-flex">
+                                    <AgentIcon
+                                      agentType={b.agentType}
+                                      className="h-3.5 w-3.5"
+                                    />
+                                  </span>
+                                </TooltipTrigger>
+                                <TooltipContent>
+                                  {getAgentLabel(b.agentType)}
+                                </TooltipContent>
+                              </Tooltip>
+                            ))}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 gap-1">
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className="h-7 w-7 pointer-coarse:size-10"
+                        onClick={() => {
+                          setEditTarget(p)
+                          setDialogOpen(true)
+                        }}
+                        aria-label={t("editProvider")}
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </Button>
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className="h-7 w-7 text-destructive pointer-coarse:size-10"
+                        onClick={() => setDeleteTarget(p)}
+                        aria-label={t("delete")}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
                     </div>
                   </div>
-                  <div className="flex shrink-0 gap-1">
-                    <Badge
-                      variant="secondary"
-                      className="text-[10px] px-1.5 py-0"
-                    >
-                      {getAgentLabel(p.agent_type) ?? p.agent_type}
-                    </Badge>
-                  </div>
-                </div>
-                <div className="flex shrink-0 gap-1">
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    className="h-7 w-7"
-                    onClick={() => setEditTarget(p)}
-                  >
-                    <Pencil className="h-3.5 w-3.5" />
-                  </Button>
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    className="h-7 w-7 text-destructive"
-                    onClick={() => setDeleteTarget(p)}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
-                </div>
-              </div>
-            ))}
-          </div>
+                )
+              })}
+            </div>
+          </TooltipProvider>
         )}
       </section>
 
-      <AddModelProviderDialog
-        open={addDialogOpen}
-        onOpenChange={setAddDialogOpen}
-        onProviderAdded={loadProviders}
-      />
-
-      <EditModelProviderDialog
+      <ModelProviderDialog
         provider={editTarget}
+        open={dialogOpen}
         onOpenChange={(open) => {
+          setDialogOpen(open)
           if (!open) setEditTarget(null)
         }}
-        onProviderUpdated={loadProviders}
+        onSaved={loadProviders}
       />
 
       <AlertDialog

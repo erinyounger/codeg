@@ -8,6 +8,7 @@ import {
   parseStatusReports,
   parseTaskId,
   parseTaskIds,
+  taskEnding,
 } from "./delegation-status"
 import type { AdaptedToolCallPart } from "@/lib/adapters/ai-elements-adapter"
 
@@ -135,6 +136,38 @@ describe("parseStatusReports", () => {
       durationMs: 5,
     })
     expect(reports[1]).toMatchObject({ status: "running", taskId: "t2" })
+  })
+
+  it("carries each task's progress, from either copy of the batch", () => {
+    const progress = {
+      steps: 3,
+      marks: ["ok", "failed", "ok"],
+      last_step: "pnpm test",
+    }
+    const expected = {
+      steps: 3,
+      marks: ["ok", "failed", "ok"],
+      lastStep: "pnpm test",
+    }
+    const structured = parseStatusReports(
+      batchEnvelope([{ task_id: "t1", status: "running", progress }]),
+      null
+    )
+    expect(structured[0]!.progress).toEqual(expected)
+    // Claude Code keeps only the content text: the same JSON.
+    const contentOnly = parseStatusReports(
+      JSON.stringify({
+        tasks: [{ task_id: "t1", status: "completed", text: "ok", progress }],
+      }),
+      null
+    )
+    expect(contentOnly[0]!.progress).toEqual(expected)
+    // A report from before the field has none.
+    const old = parseStatusReports(
+      batchEnvelope([{ task_id: "t1", status: "completed", text: "ok" }]),
+      null
+    )
+    expect(old[0]!.progress).toBeNull()
   })
 
   it("recovers a tasks array from content-only JSON (no structuredContent)", () => {
@@ -389,6 +422,80 @@ describe("parseStatusReport", () => {
     )
   })
 
+  it("reads the two-line 'Running.\\nAwaiting your decision: …' blocked message", () => {
+    // #447: a sub-agent parked on a permission still reports status `running`,
+    // so a content-only host must recognize the blocked second line the same
+    // way it recognizes the live-reply one — otherwise the poll degrades to a
+    // false 'ok' ("done") for a sub-agent that has not moved at all.
+    const report = parseStatusReport(
+      "Running.\nAwaiting your decision: rm -rf /tmp/x",
+      null
+    )
+    expect(report.status).toBe("running")
+    expect(report.blockedOn).toBe("permission")
+    expect(deriveBadge("status", report, "output-available", false)).toEqual({
+      status: "waiting",
+    })
+  })
+
+  it("reads structured blocked_on from the report envelope", () => {
+    const report = parseStatusReport(
+      envelope({
+        task_id: "abc12345",
+        status: "running",
+        message: "Running.\nAwaiting your decision: a question",
+        blocked_on: { kind: "question", request_id: "q-1", title: "which?" },
+      }),
+      null
+    )
+    expect(report.status).toBe("running")
+    expect(report.blockedOn).toBe("question")
+    expect(deriveBadge("status", report, "output-available", false)).toEqual({
+      status: "waiting",
+    })
+  })
+
+  it("treats an unrecognized blocked_on kind as still blocked", () => {
+    // A newer backend adding a fourth kind must not silently degrade to
+    // "working" — the presence of the field is the load-bearing signal.
+    const report = parseStatusReport(
+      envelope({
+        task_id: "abc12345",
+        status: "running",
+        message: "Running.",
+        blocked_on: { kind: "some_future_kind", request_id: "x-1" },
+      }),
+      null
+    )
+    expect(report.blockedOn).toBe("permission")
+    expect(deriveBadge("status", report, "output-available", false)).toEqual({
+      status: "waiting",
+    })
+  })
+
+  it("leaves an ordinary running poll unblocked", () => {
+    const report = parseStatusReport(
+      "Running.\nLatest sub-agent reply: Reading config.rs",
+      null
+    )
+    expect(report.blockedOn).toBeNull()
+    expect(deriveBadge("status", report, "output-available", false)).toEqual({
+      status: "checked",
+    })
+  })
+
+  it("does NOT misread a completed single-line 'Running. Awaiting your decision: …' result as running", () => {
+    // Same anchoring rule as the live-reply variant: the marker must be a
+    // standalone first line, so child-controlled text that merely starts with
+    // the phrase can't fake a block.
+    const report = parseStatusReport(
+      "Running. Awaiting your decision: nothing, I already finished.",
+      null
+    )
+    expect(report.status).toBeNull()
+    expect(report.blockedOn).toBeNull()
+  })
+
   it("does NOT misread a completed single-line 'Running. Latest sub-agent reply: …' result as running", () => {
     // A completed child answer whose text merely STARTS WITH the running phrase
     // on one line (no standalone marker line) must resolve to a terminal status,
@@ -520,6 +627,36 @@ describe("deriveBadge", () => {
     expect(deriveBadge("status", report, "output-available", false)).toEqual({
       status: "ok",
     })
+  })
+})
+
+describe("taskEnding", () => {
+  const report = (body: Record<string, unknown>) =>
+    parseStatusReport(envelope({ task_id: "x", ...body }), null)
+
+  it("reads a finished task's outcome off the check", () => {
+    expect(taskEnding(report({ status: "completed", text: "ok" }))).toEqual({
+      status: "ok",
+      errorCode: undefined,
+    })
+    expect(
+      taskEnding(report({ status: "failed", error_code: "timeout" }))
+    ).toEqual({ status: "err", errorCode: "timeout" })
+    expect(taskEnding(report({ status: "canceled" }))).toEqual({
+      status: "err",
+      errorCode: "canceled",
+    })
+    // The broker no longer knows the task: it is not running anywhere.
+    expect(taskEnding(report({ status: "unknown" }))).toEqual({
+      status: "err",
+      errorCode: "unknown",
+    })
+  })
+
+  it("says nothing while the task runs, or when the check named no outcome", () => {
+    expect(taskEnding(report({ status: "running" }))).toBeNull()
+    expect(taskEnding(parseStatusReport("done", null))).toBeNull()
+    expect(taskEnding(null)).toBeNull()
   })
 })
 

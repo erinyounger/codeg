@@ -13,7 +13,13 @@
 
 import { detectEnvironment } from "./detect"
 import { getShellTransport, isRemoteDesktopMode } from "./index"
-import type { WebConnState, WebTransport } from "./web-transport"
+import type { UnauthorizedSource } from "./web-auth"
+import {
+  INITIAL_WEB_LINK,
+  type WebConnState,
+  type WebLink,
+  type WebTransport,
+} from "./web-transport"
 
 // Module-level constant so `getServerSnapshot` returns a STABLE reference on
 // every call — React warns / loops if the server snapshot identity changes.
@@ -38,6 +44,12 @@ function webTransport(): WebTransport | null {
   return transport as WebTransport
 }
 
+/** Whether this page was served by the server it talks to — false on desktop
+ *  and in remote-desktop windows, whose pages ship with the app. */
+export function usesWebTransport(): boolean {
+  return webTransport() !== null
+}
+
 export function subscribeWebConnection(callback: () => void): () => void {
   const transport = webTransport()
   if (!transport) return noop
@@ -52,9 +64,23 @@ export function getWebConnectionServerSnapshot(): WebConnState {
   return CONNECTED
 }
 
-/** Manual "Reconnect now" from the dialog: forces an immediate health probe. */
-export function reconnectWebNow(): void {
-  webTransport()?.reconnectNow()
+/** The link with what there is to say about it (`WebLink`). */
+export function getWebLinkSnapshot(): WebLink {
+  return webTransport()?.getLinkSnapshot() ?? INITIAL_WEB_LINK
+}
+
+export function getWebLinkServerSnapshot(): WebLink {
+  return INITIAL_WEB_LINK
+}
+
+/** The person's "Try again": an attempt right now, from scratch. */
+export function retryWebLink(): void {
+  webTransport()?.retryNow()
+}
+
+/** The link may have gone, or may be back (`WebTransport.nudge`). */
+export function nudgeWebLink(): void {
+  webTransport()?.nudge()
 }
 
 /**
@@ -62,6 +88,6 @@ export function reconnectWebNow(): void {
  * `lib/api.ts` that bypasses `WebTransport.call`) into the same unauthorized
  * dialog state, rather than an abrupt redirect. No-op off the web shell.
  */
-export function notifyWebUnauthorized(): void {
-  webTransport()?.markUnauthorized()
+export function notifyWebUnauthorized(source: UnauthorizedSource): void {
+  webTransport()?.markUnauthorized(source)
 }

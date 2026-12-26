@@ -1,7 +1,7 @@
 "use client"
 
 import type { ComponentProps, MouseEvent, ReactNode } from "react"
-import { useCallback, useState } from "react"
+import { useCallback, useContext, useState } from "react"
 import { FileText, Globe, Mail, Phone, type LucideIcon } from "lucide-react"
 import type { Components, LinkSafetyModalProps } from "streamdown"
 
@@ -11,7 +11,22 @@ import { FileReferenceActions } from "@/components/message/file-reference-action
 import type { ReferenceAttrs } from "@/components/chat/composer/types"
 import { classifyResourceKind, type ResourceKind } from "@/lib/resource-kind"
 import { cn } from "@/lib/utils"
-import { useStreamdownLinkSafety } from "./link-safety"
+import {
+  openExternalTab,
+  openLinkWithSafety,
+  parseLocalFileTarget,
+  useStreamdownLinkSafety,
+} from "./link-safety"
+import { SessionLinkOpenerContext } from "./session-link-opener"
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu"
+import { useOpenUrlTarget } from "@/hooks/use-open-url-target"
+import { copyTextToClipboard } from "@/lib/utils"
+import { useTranslations } from "next-intl"
 
 const RESOURCE_KIND_ICON: Record<ResourceKind, LucideIcon> = {
   file: FileText,
@@ -19,10 +34,6 @@ const RESOURCE_KIND_ICON: Record<ResourceKind, LucideIcon> = {
   email: Mail,
   phone: Phone,
 }
-
-// Streamdown swaps the href of a not-yet-closed markdown link with this
-// sentinel while the message is still streaming.
-const INCOMPLETE_LINK = "streamdown:incomplete-link"
 
 type MarkdownLinkProps = ComponentProps<"a"> & {
   // react-markdown passes the originating hast node; it must not reach the DOM.
@@ -62,21 +73,36 @@ export function MarkdownLink({
   ...rest
 }: MarkdownLinkProps) {
   const linkSafety = useStreamdownLinkSafety()
+  const openUrlTarget = useOpenUrlTarget()
+  const tLink = useTranslations("Browser.link")
   const [modalOpen, setModalOpen] = useState(false)
+  const openSession = useContext(SessionLinkOpenerContext)
 
-  const isIncomplete = href === INCOMPLETE_LINK
-
+  // Deliberately NOT async: `openLinkWithSafety` opens the tab inside this
+  // handler's own call stack, because awaiting the (synchronous) safety verdict
+  // costs the user gesture that WebKit's popup blocker requires — see #410.
   const handleClick = useCallback(
-    async (event: MouseEvent<HTMLButtonElement>) => {
-      if (!href || isIncomplete) return
+    (event: MouseEvent<HTMLButtonElement>) => {
+      if (!href) return
       event.preventDefault()
-      if (linkSafety.onLinkCheck && (await linkSafety.onLinkCheck(href))) {
-        window.open(href, "_blank", "noreferrer")
-        return
-      }
-      setModalOpen(true)
+      // The gesture's modifier rides along: ⌘/Ctrl-click opens a web link
+      // "the other way" (system browser instead of the built-in one, or vice
+      // versa) — see `resolveLinkAction`.
+      openLinkWithSafety(href, linkSafety, () => setModalOpen(true), event)
     },
-    [href, isIncomplete, linkSafety]
+    [href, linkSafety]
+  )
+
+  const handleAuxClick = useCallback(
+    (event: MouseEvent<HTMLButtonElement>) => {
+      if (event.button !== 1 || !href) return
+      event.preventDefault()
+      openLinkWithSafety(href, linkSafety, () => setModalOpen(true), {
+        metaKey: true,
+        ctrlKey: true,
+      })
+    },
+    [href, linkSafety]
   )
 
   // No usable href: render an inert anchor, matching Streamdown's fallback.
@@ -100,19 +126,42 @@ export function MarkdownLink({
   // bytes travel out of band, so it has no openable target). The same parser the
   // editor uses on draft restore recovers refType/id/meta from the uri; the link
   // text is the label.
-  if (!isIncomplete && href.toLowerCase().startsWith("codeg:")) {
+  if (href.toLowerCase().startsWith("codeg:")) {
     const reference = parseCodegReferenceUri(href, nodeText(children))
-    if (reference) return <ReferenceBadge data={reference} />
+    // A session link opens its conversation where the page says how (a
+    // `SessionLinkOpenerContext`); elsewhere it stays the inert badge.
+    const sessionId =
+      reference?.refType === "session" && /^\d+$/.test(reference.id)
+        ? Number(reference.id)
+        : null
+    if (reference && openSession && sessionId != null) {
+      return (
+        <button
+          type="button"
+          data-session-link={sessionId}
+          title={reference.label}
+          onClick={(event) => {
+            event.preventDefault()
+            openSession(sessionId)
+          }}
+          className="inline-flex max-w-full -translate-y-[1.5px] cursor-pointer appearance-none items-center rounded-sm align-middle leading-none hover:opacity-80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        >
+          <ReferenceBadge data={reference} />
+        </button>
+      )
+    }
+    // An assistant's opens its conversation (D8).
+    if (reference) return <ReferenceBadge data={reference} openable />
   }
 
-  const kind = isIncomplete ? null : classifyResourceKind(href)
+  const kind = classifyResourceKind(href)
   const Icon = kind ? RESOURCE_KIND_ICON[kind] : null
 
   const modalProps: LinkSafetyModalProps = {
     url: href,
     isOpen: modalOpen,
     onClose: () => setModalOpen(false),
-    onConfirm: () => window.open(href, "_blank", "noreferrer"),
+    onConfirm: () => openExternalTab(href),
   }
 
   // A file reference — a `file://` uri (rewritten to a local path by
@@ -140,11 +189,21 @@ export function MarkdownLink({
   //    A small upward `-translate-y` nudge (purely visual, no layout shift)
   //    seats it on that optical center.
   if (kind === "file") {
+    // Hover text shows the path the opener will actually use, not the raw
+    // sanitized href — a Windows path reaches us percent-encoded and
+    // slash-prefixed (`/C:%5Crepo%5Ca.png`), which reads as a broken path.
+    // `ReferenceBadge` renders `uri` as its own title and uses it for nothing
+    // else, so both tooltips resolve from the same value. The `:line` suffix is
+    // re-appended because the parser splits it off into its own field.
+    const target = parseLocalFileTarget(href)
+    const displayPath = target
+      ? `${target.path}${target.line ? `:${target.line}` : ""}`
+      : href
     const fileData: ReferenceAttrs = {
       refType: "file",
       id: href,
       label: nodeText(children) || href,
-      uri: href,
+      uri: displayPath,
       meta: { fileKind: "file" },
     }
     return (
@@ -155,7 +214,7 @@ export function MarkdownLink({
           <button
             type="button"
             data-resource-kind="file"
-            title={href}
+            title={displayPath}
             onClick={handleClick}
             className="inline-flex max-w-full -translate-y-[1.5px] cursor-pointer appearance-none items-center align-middle leading-none hover:opacity-80"
           >
@@ -167,28 +226,75 @@ export function MarkdownLink({
     )
   }
 
+  const button = (
+    <button
+      type="button"
+      data-streamdown="link"
+      data-resource-kind={kind ?? undefined}
+      title={href}
+      onClick={handleClick}
+      onAuxClick={kind === "web" ? handleAuxClick : undefined}
+      // A middle press over a button would start autoscroll (Windows/Linux
+      // Chromium); the link opens on the release instead.
+      onMouseDown={
+        kind === "web"
+          ? (event) => {
+              if (event.button === 1) event.preventDefault()
+            }
+          : undefined
+      }
+      className={cn(
+        "wrap-anywhere cursor-pointer appearance-none text-left font-medium text-primary underline",
+        className
+      )}
+    >
+      {Icon ? (
+        <Icon
+          aria-hidden="true"
+          className="mr-0.5 inline size-[1em] align-[-0.15em] opacity-80"
+        />
+      ) : null}
+      {children}
+    </button>
+  )
+
+  // A web link gets an explicit-choice menu: built-in browser, system
+  // browser, copy. Explicit choices bypass the per-source preference (but not
+  // the terminal rules — a blocked host stays blocked).
   return (
     <>
-      <button
-        type="button"
-        data-incomplete={isIncomplete}
-        data-streamdown="link"
-        data-resource-kind={kind ?? undefined}
-        title={isIncomplete ? undefined : href}
-        onClick={handleClick}
-        className={cn(
-          "wrap-anywhere appearance-none text-left font-medium text-primary underline",
-          className
-        )}
-      >
-        {Icon ? (
-          <Icon
-            aria-hidden="true"
-            className="mr-0.5 inline size-[1em] align-[-0.15em] opacity-80"
-          />
-        ) : null}
-        {children}
-      </button>
+      {kind === "web" ? (
+        <ContextMenu>
+          <ContextMenuTrigger asChild>{button}</ContextMenuTrigger>
+          <ContextMenuContent>
+            <ContextMenuItem
+              onSelect={() =>
+                openUrlTarget(href, {
+                  source: "transcript",
+                  forceTarget: "builtin",
+                })
+              }
+            >
+              {tLink("openBuiltin")}
+            </ContextMenuItem>
+            <ContextMenuItem
+              onSelect={() =>
+                openUrlTarget(href, {
+                  source: "transcript",
+                  forceTarget: "system",
+                })
+              }
+            >
+              {tLink("openSystem")}
+            </ContextMenuItem>
+            <ContextMenuItem onSelect={() => void copyTextToClipboard(href)}>
+              {tLink("copy")}
+            </ContextMenuItem>
+          </ContextMenuContent>
+        </ContextMenu>
+      ) : (
+        button
+      )}
       {linkSafety.renderModal ? linkSafety.renderModal(modalProps) : null}
     </>
   )

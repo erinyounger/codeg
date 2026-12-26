@@ -38,7 +38,11 @@ vi.mock("next-intl", () => ({
 const sendPrompt = vi.fn()
 
 vi.mock("@/contexts/acp-connections-context", () => ({
-  useAcpActions: () => ({ setActiveKey: vi.fn(), touchActivity: vi.fn() }),
+  useAcpActions: () => ({
+    setActiveKey: vi.fn(),
+    releaseActiveKey: vi.fn(),
+    touchActivity: vi.fn(),
+  }),
 }))
 
 vi.mock("@/contexts/task-context", () => ({
@@ -65,6 +69,9 @@ vi.mock("@/hooks/use-connection", () => ({
     hasCachedSelectors: true,
     isViewer: false,
     backgroundOutstanding: 0,
+    asyncTasks: [],
+    remoteControl: null,
+    delegatedChildren: [],
   }),
 }))
 
@@ -188,5 +195,48 @@ describe("useConnectionLifecycle send-failure surfacing", () => {
 
     expect(sendPrompt).toHaveBeenCalledTimes(1)
     expect(toastError).not.toHaveBeenCalled()
+  })
+  // E2Efix7 (E2E-R-mac O5): once a send went to the backend and until it
+  // answers (the extensions are still admitting it), the composer offers its
+  // stop. Not while the send still waits for a selector change: a stop then
+  // would not reach it.
+  it("reports a sent prompt as admitting until the backend answers", async () => {
+    let releaseSetter: () => void = () => {}
+    const setter = new Promise<void>((resolve) => {
+      releaseSetter = resolve
+    })
+    let answer: (sent: boolean) => void = () => {}
+    sendPrompt.mockImplementation(
+      async (_blocks: unknown, opts?: { onDispatch?: () => void }) => {
+        await setter
+        opts?.onDispatch?.()
+        return new Promise<boolean>((resolve) => {
+          answer = resolve
+        })
+      }
+    )
+
+    const { result } = renderLifecycle()
+    expect(result.current.admitting).toBe(false)
+    let sent: Promise<void> = Promise.resolve()
+    await act(async () => {
+      sent = result.current.handleSend(draft())
+      await flush()
+    })
+    // Still waiting for the selector change: nothing went out yet.
+    expect(result.current.admitting).toBe(false)
+
+    await act(async () => {
+      releaseSetter()
+      await setter
+      await flush()
+    })
+    expect(result.current.admitting).toBe(true)
+
+    await act(async () => {
+      answer(true)
+      await sent
+    })
+    expect(result.current.admitting).toBe(false)
   })
 })

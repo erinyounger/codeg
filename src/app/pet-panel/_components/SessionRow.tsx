@@ -26,12 +26,17 @@ const STATUS_DOT: Record<PetSessionStatusKind, string> = {
 export function SessionRow({ session }: SessionRowProps) {
   const t = useTranslations("Pet")
   const kind = sessionStatusKind(session)
+  const parent = session.parent
 
   const jump = () => {
+    // A delegation sub-agent is never openable as a tab, so its row navigates
+    // to the conversation that delegated it. (Answering the permission doesn't
+    // need this at all — the card below posts straight to the CHILD connection.)
+    const target = parent ?? session
     void focusConversation(
-      session.folderId,
-      session.conversationId,
-      session.agentType
+      target.folderId,
+      target.conversationId,
+      target.agentType
     )
       .then(() => closePetPanel())
       .catch((err) =>
@@ -57,11 +62,25 @@ export function SessionRow({ session }: SessionRowProps) {
         )}
       >
         <AgentIcon agentType={session.agentType} className="h-4 w-4 shrink-0" />
-        <span className="min-w-0 flex-1 truncate text-sm">
-          {formatConversationTitle(session.title) ||
-            getAgentLabel(session.agentType)}
+        <span className="flex min-w-0 flex-1 flex-col">
+          <span className="truncate text-sm">{rowTitle(session)}</span>
+          {parent ? (
+            <span className="truncate text-2xs text-muted-foreground">
+              {t("panel.subAgentOf")} ·{" "}
+              {formatConversationTitle(parent.title) ||
+                getAgentLabel(parent.agentType)}
+            </span>
+          ) : null}
+          {session.ask && !session.pending ? (
+            <span className="truncate text-2xs text-amber-600 dark:text-amber-400">
+              {session.ask.kind === "plan"
+                ? t("panel.askPlan")
+                : t("panel.askQuestion")}
+              {session.ask.text ? ` · ${session.ask.text}` : ""}
+            </span>
+          ) : null}
         </span>
-        <span className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
+        <span className="flex shrink-0 items-center gap-1 text-2xs text-muted-foreground">
           <span
             className={cn(
               "h-1.5 w-1.5 rounded-full",
@@ -78,8 +97,18 @@ export function SessionRow({ session }: SessionRowProps) {
         <PanelPermissionCard
           connectionId={session.connectionId}
           permission={session.pending}
+          agentType={session.agentType}
         />
       ) : null}
     </div>
   )
+}
+
+/** The row's name: the conversation's title — after the assistant a
+ *  sub-agent runs as, when it runs as one — or the agent's name. */
+function rowTitle(session: PetSessionEntry): string {
+  const title = formatConversationTitle(session.title)
+  const assistant = session.assistantName
+  if (assistant) return title ? `${assistant} · ${title}` : assistant
+  return title || getAgentLabel(session.agentType)
 }

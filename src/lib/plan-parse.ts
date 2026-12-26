@@ -111,34 +111,108 @@ export function isPlanLikeToolName(toolName: string): boolean {
   if (normalized === "todowrite") return true
   // Kimi Code's todo tool is named `TodoList` (normalizes to "todolist", which
   // also covers "todo_list" since `normalizeToolName` strips separators). Like
-  // `TodoWrite`, conversion to a <PlanCard> still requires non-empty parsed
-  // entries at the call site, so read/clear forms stay normal tool cards.
+  // `TodoWrite`, conversion to a plan still requires non-empty parsed entries
+  // at the call site, so read/clear forms stay normal tool calls.
   if (normalized === "todolist") return true
+  // Google Antigravity's checklist tool, `update_steps` — the bare name both
+  // the history parser and (rewritten from agy's "Run update_steps") the live
+  // path give the call.
+  if (normalized === ANTIGRAVITY_UPDATE_STEPS) return true
   return normalized.includes("plan")
 }
 
+const ANTIGRAVITY_UPDATE_STEPS = "updatesteps"
+
 /**
- * Plan-*mode* transition tools — Claude Code's `EnterPlanMode`/`ExitPlanMode`
- * and Cline's `switch_mode`. These are mode signals (not work tools), so they
- * render through a dedicated `<PlanModeCard>` and must NOT fold into the
- * "思考 N 次" tool-group the way `classifyToolKind` would otherwise group them.
+ * The checklist a persisted plan-like tool call wrote (`isPlanLikeToolName`
+ * first), for the history adapter and the plan overlay. Google Antigravity's
+ * `update_steps` reads exactly what the live builder reads
+ * (`antigravityUpdateStepsEntries`), so a call converts on reload iff it did
+ * live; every other tool keeps `parseTodosFromJson`.
+ */
+export function planEntriesForToolCall(
+  toolName: string,
+  input: string | null | undefined
+): PlanEntryInfo[] {
+  if (normalizeToolName(toolName) === ANTIGRAVITY_UPDATE_STEPS) {
+    return antigravityUpdateStepsEntries(toolName, input) ?? []
+  }
+  return input ? parseTodosFromJson(input) : []
+}
+
+/**
+ * The checklist of a live Google Antigravity `update_steps` call, or `null`
+ * for any other call.
+ *
+ * agy sends no ACP `plan` update for it — the tool call is the only record of
+ * the checklist — so the live builder turns the call itself into a plan, as
+ * the history adapter does for the persisted call (`isPlanLikeToolName` +
+ * `parseTodosFromJson`). Identity is the call's NAME (the backend rewrites
+ * agy's "Run update_steps" title to the bare name) plus a non-empty `steps`
+ * list: an empty or unparsable one stays an ordinary tool call.
+ */
+export function antigravityUpdateStepsEntries(
+  toolName: string | null | undefined,
+  input: string | null | undefined
+): PlanEntryInfo[] | null {
+  if (!toolName || !input) return null
+  if (normalizeToolName(toolName) !== ANTIGRAVITY_UPDATE_STEPS) return null
+  try {
+    const obj = asRecord(JSON.parse(input))
+    if (!obj || !Array.isArray(obj.steps)) return null
+    const entries = parsePlanEntriesArray(obj.steps)
+    return entries.length > 0 ? entries : null
+  } catch {
+    return null
+  }
+}
+
+const antigravityStepsByCall = new WeakMap<object, PlanEntryInfo[] | null>()
+
+/**
+ * `antigravityUpdateStepsEntries` of a live tool call, cached by the call's
+ * info object: a live call's info is replaced, never mutated, when a frame
+ * revises it, so an unchanged call keeps its entries — and the same array —
+ * across the streaming batches that re-read every call in the reply.
+ */
+export function antigravityStepsOfCall(call: {
+  title?: string | null
+  raw_input?: string | null
+}): PlanEntryInfo[] | null {
+  let entries = antigravityStepsByCall.get(call)
+  if (entries === undefined) {
+    entries = antigravityUpdateStepsEntries(call.title, call.raw_input)
+    antigravityStepsByCall.set(call, entries)
+  }
+  return entries
+}
+
+/**
+ * Plan-*mode* transition tools — Claude Code's `EnterPlanMode`/`ExitPlanMode`,
+ * Cline's `switch_mode`, and codex-acp ≥1.1.8's Plan-mode review gate
+ * (`plan_review`). These are mode signals (not work tools), drawn by the
+ * timeline's plan-mode row rather than as ordinary tool calls.
  *
  * Distinct from `isPlanLikeToolName`: that matches anything containing "plan"
- * (e.g. Codex's `update_plan`, which legitimately converts to a `<PlanCard>`
+ * (e.g. Codex's `update_plan`, which legitimately converts to a plan
  * checklist). `update_plan` normalizes to "updateplan" and is intentionally
- * NOT matched here, so its PlanCard path stays untouched.
+ * NOT matched here, so its checklist path stays untouched. `plan_review` DOES
+ * also match `isPlanLikeToolName`, but harmlessly: the seeded call carries no
+ * input, so `agent-plan.ts` extracts no entries from it.
  *
  * Uses the separator-stripping `normalizeToolName` above, so `switch_mode`
- * normalizes to "switchmode". (The renderer-side gate in `ToolCallPart` uses
- * the underscore-preserving `tool-call-normalization` form and matches
- * "switch_mode" directly — keep the two call sites in sync.)
+ * normalizes to "switchmode". (The timeline's gate, `PLAN_MODE_TOOLS` in
+ * `lib/activity/describe-tool-call.ts`, uses the underscore-preserving
+ * `tool-call-normalization` form and matches "switch_mode" directly — keep the
+ * two in sync.)
  */
 export function isPlanModeToolName(toolName: string): boolean {
   const normalized = normalizeToolName(toolName)
   return (
     normalized === "enterplanmode" ||
     normalized === "exitplanmode" ||
-    normalized === "switchmode"
+    normalized === "switchmode" ||
+    normalized === "planreview"
   )
 }
 
@@ -146,7 +220,7 @@ export function isPlanModeToolName(toolName: string): boolean {
  * Extract freeform plan markdown from a plan-mode tool's input. Looks at
  * `plan`/`Plan` directly and one level into a `rawInput`/`raw_input` envelope
  * (some hosts wrap the real arguments). Pure and dependency-free so the
- * `<PlanModeCard>` component can import it without an adapter/component cycle.
+ * plan-mode marker can import it without an adapter/component cycle.
  * Returns null when there is no non-empty plan string.
  */
 export function extractPlanMarkdown(

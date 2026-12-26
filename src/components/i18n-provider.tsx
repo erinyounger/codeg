@@ -10,6 +10,7 @@ import {
   useSyncExternalStore,
 } from "react"
 import { NextIntlClientProvider, type AbstractIntlMessages } from "next-intl"
+import { Direction } from "radix-ui"
 import { getFallbackMessages, getMessagesForLocale } from "@/i18n/messages"
 import {
   fromIntlLocale,
@@ -24,6 +25,7 @@ import {
 } from "@/lib/i18n"
 import { getSystemLanguageSettings } from "@/lib/api"
 import { disposeTauriListener } from "@/lib/tauri-listener"
+import { isTauriRuntime } from "@/lib/transport/detect"
 import { AppBootLoading } from "@/components/layout/app-boot-loading"
 import type { AppLocale, SystemLanguageSettings } from "@/lib/types"
 
@@ -67,6 +69,18 @@ function persistLanguageSettings(settings: SystemLanguageSettings) {
   }
 }
 
+/** The settings this browser last had from this server, or null. */
+function storedLanguageSettings(): SystemLanguageSettings | null {
+  try {
+    const raw = window.localStorage.getItem(LANGUAGE_SETTINGS_STORAGE_KEY)
+    return raw
+      ? normalizeLanguageSettings(JSON.parse(raw) as SystemLanguageSettings)
+      : null
+  } catch {
+    return null
+  }
+}
+
 function persistLanguageCookies(
   settings: SystemLanguageSettings,
   appLocale: AppLocale
@@ -89,13 +103,11 @@ export function useAppI18n() {
 interface AppI18nProviderProps {
   children: React.ReactNode
   initialLocale?: IntlLocale
-  initialMessages?: AbstractIntlMessages
 }
 
 export function AppI18nProvider({
   children,
   initialLocale = "en",
-  initialMessages,
 }: AppI18nProviderProps) {
   const initialAppLocale = fromIntlLocale(initialLocale)
   const [languageSettings, setLanguageSettingsState] =
@@ -104,11 +116,18 @@ export function AppI18nProvider({
       language: initialAppLocale,
     })
   const [languageSettingsLoaded, setLanguageSettingsLoaded] = useState(false)
-  const [messages, setMessages] = useState<AbstractIntlMessages>(
-    initialMessages ?? getFallbackMessages()
-  )
-  const [messagesLocale, setMessagesLocale] = useState<AppLocale>(
-    initialMessages ? initialAppLocale : "en"
+  // Starts from the English messages bundled with this module, never from
+  // messages handed over by the server: a prop here would be serialized into
+  // every route's HTML and RSC payloads (see the root layout).
+  const [messages, setMessages] =
+    useState<AbstractIntlMessages>(getFallbackMessages)
+  const [messagesLocale, setMessagesLocale] = useState<AppLocale>("en")
+  // The zone dates are shown in: the browser's own. A server-rendered
+  // provider would hand down the zone of the machine that ran `next build`
+  // (UTC on CI), and without one next-intl reports ENVIRONMENT_FALLBACK on
+  // every date it formats.
+  const [timeZone] = useState(
+    () => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"
   )
 
   const systemLocaleSnapshot = useSyncExternalStore(
@@ -182,6 +201,17 @@ export function AppI18nProvider({
   useEffect(() => {
     let cancelled = false
 
+    // Over the network the answer takes a round trip, with nothing but the
+    // boot screen meanwhile: start in the language of the last visit, and
+    // take the answer when it comes. (The desktop's own answer is there at
+    // once, and always right.)
+    const stored = isTauriRuntime() ? null : storedLanguageSettings()
+    if (stored) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- the static page has no storage to read
+      setLanguageSettingsState(stored)
+      setLanguageSettingsLoaded(true)
+    }
+
     getSystemLanguageSettings()
       .then((settings) => {
         if (cancelled) return
@@ -215,8 +245,7 @@ export function AppI18nProvider({
   // tray was built once at app startup with whatever was persisted then,
   // so without this it would stay stale after a language change.
   useEffect(() => {
-    if (typeof window === "undefined") return
-    if (!("__TAURI_INTERNALS__" in window)) return
+    if (!isTauriRuntime()) return
     void import("@/lib/tauri")
       .then((t) => t.setTrayLocale(appLocale))
       .catch(() => {
@@ -251,11 +280,12 @@ export function AppI18nProvider({
   const localeReady = appLocale === messagesLocale
   const appReady = languageSettingsLoaded && localeReady
   const activeIntlLocale = toIntlLocale(messagesLocale)
+  const dir = activeIntlLocale === "ar" ? "rtl" : "ltr"
 
   useEffect(() => {
     document.documentElement.lang = activeIntlLocale
-    document.documentElement.dir = activeIntlLocale === "ar" ? "rtl" : "ltr"
-  }, [activeIntlLocale])
+    document.documentElement.dir = dir
+  }, [activeIntlLocale, dir])
 
   const contextValue = useMemo<AppI18nContextValue>(
     () => ({
@@ -269,8 +299,18 @@ export function AppI18nProvider({
 
   return (
     <AppI18nContext.Provider value={contextValue}>
-      <NextIntlClientProvider locale={activeIntlLocale} messages={messages}>
-        {appReady ? children : <AppBootLoading />}
+      <NextIntlClientProvider
+        locale={activeIntlLocale}
+        messages={messages}
+        timeZone={timeZone}
+      >
+        {/* Radix components take their direction from context, not from the
+            page: without this, every Tabs root stamps `dir="ltr"` on itself,
+            so in Arabic whatever sits inside a tab (switches, rows, menus)
+            stays left-to-right while the page around it is right-to-left. */}
+        <Direction.DirectionProvider dir={dir}>
+          {appReady ? children : <AppBootLoading />}
+        </Direction.DirectionProvider>
       </NextIntlClientProvider>
     </AppI18nContext.Provider>
   )

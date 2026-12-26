@@ -12,6 +12,7 @@ import {
 } from "@/lib/drag-selection-guard"
 import type { ConversationStatus } from "@/lib/types"
 import { ConversationStatusDot } from "@/components/conversations/conversation-status-dot"
+import { useAwaitingAnswer } from "@/hooks/use-conversation-attention"
 import {
   ContextMenu,
   ContextMenuContent,
@@ -41,11 +42,10 @@ interface TabItemProps {
   /** Browser-style shrink: fill/shrink to share the row width instead of a
    *  fixed intrinsic size (title-bar embedded strips). Off = mobile scroll row. */
   embedded?: boolean
-  /** Whether this tab immediately precedes/follows the active tab. With a
-   *  workspace background image the active tab's transparent reverse-corner foot
-   *  flares 0.5rem over this neighbour; the strip drives this so the neighbour can
-   *  inset its baseline to meet the foot instead of poking a stub under it. */
-  adjacentActive?: "before" | "after"
+  /** The strip sits on the canvas above an island (the wide workspace): the
+   *  active embedded tab takes the island's fill. Off = the narrow drawer
+   *  layout, where it takes the conversation surface's. */
+  onIsland?: boolean
   folderName: string | null
   folderBranch: string | null
   /** More than one split group exists — shows the group-management items. */
@@ -94,7 +94,7 @@ export const TabItem = memo(function TabItem({
   isActive,
   isTileMode,
   embedded = false,
-  adjacentActive,
+  onIsland = true,
   folderName,
   folderBranch,
   isSplit,
@@ -120,7 +120,14 @@ export const TabItem = memo(function TabItem({
   onTouchSortingEnd,
 }: TabItemProps) {
   const t = useTranslations("Folder.tabs")
+  // 等待原因复用侧栏已翻译好的三种说法，不新增文案。
+  const tSidebar = useTranslations("Folder.sidebar")
   const itemRef = useRef<HTMLDivElement>(null)
+  // Read off the same conversation-keyed index as the sidebar, so the tab and
+  // its row agree (a delegated sub-agent's prompt marks both). The value is a
+  // primitive: a prompt raised elsewhere re-renders only the tab it concerns.
+  // A draft has no conversation row yet, so there is nothing to mark.
+  const awaiting = useAwaitingAnswer(tab.conversationId)
 
   const resolvedFolderName = folderName ?? String(tab.folderId)
   const tooltip = folderBranch
@@ -251,7 +258,6 @@ export const TabItem = memo(function TabItem({
       onLayoutAnimationComplete={clearResidualStyles}
       data-tab-item
       data-active={embedded && isActive ? "true" : undefined}
-      data-adjacent-active={embedded ? adjacentActive : undefined}
       className={cn(
         "cursor-grab active:cursor-grabbing",
         // Embedded (browser-style): every tab is EQUAL width (`basis-48` = 12rem,
@@ -268,7 +274,7 @@ export const TabItem = memo(function TabItem({
         // pill, intrinsic size + horizontal scroll (mobile).
         embedded
           ? "browser-tab-item min-w-0 grow-0 shrink basis-48 data-[active=true]:z-10"
-          : "rounded-full shrink-0",
+          : "rounded-4xl shrink-0",
         !isCoarsePointer &&
           (embedded
             ? "active:z-50"
@@ -293,18 +299,10 @@ export const TabItem = memo(function TabItem({
               "cursor-pointer select-none transition-colors",
               embedded
                 ? [
-                    // Browser-style tab: seats against the shaded strip with a
-                    // white (bg-background) active fill and a rounded top, reaching
-                    // the strip's bottom so it merges into the detail header below.
-                    // With a workspace background image on, the whole strip + all
-                    // tabs go transparent (reveal the image); a hairline bottom
-                    // border (ws-strip-line) runs under every non-active region
-                    // while the active tab omits it and instead is outlined by a
-                    // top+side "archway" (the browser-tab-item `::after`, globals.css)
-                    // whose reverse-corner feet (browser-tab-seat) drop back onto
-                    // that line — so the active tab is a gap the border detours
-                    // around, not a filled box.
-                    // `overflow-hidden` clips the shrunken
+                    // Browser-style tab: the active one has the island's fill
+                    // (`island-bg`) and a rounded top, reaching the strip's
+                    // bottom so it runs into the conversation island below; the
+                    // others are the canvas. `overflow-hidden` clips the shrunken
                     // row so a tight tab can't paint/click over its neighbor.
                     // `pb-1.5` balances the group's `pt-1.5` gap so the content
                     // (dot/title/close) centers on the h-10 strip's midline, not
@@ -315,11 +313,16 @@ export const TabItem = memo(function TabItem({
                     // widens the mask so the close button never covers the title).
                     "browser-tab-content w-full min-w-0 overflow-hidden rounded-t-lg px-2 pb-1.5",
                     isActive
-                      ? "bg-background ws-transparent-bg text-foreground"
-                      : "isolate browser-tab-hover text-muted-foreground hover:text-foreground ws-strip-line",
+                      ? cn(
+                          "text-foreground",
+                          onIsland
+                            ? "island-bg"
+                            : "bg-background ws-transparent-bg"
+                        )
+                      : "isolate browser-tab-hover text-muted-foreground hover:text-foreground",
                   ]
                 : [
-                    "shrink-0 rounded-full px-3 hover:bg-primary/8",
+                    "shrink-0 rounded-4xl px-3 hover:bg-primary/8",
                     isActive
                       ? "bg-primary/10 text-foreground"
                       : "text-muted-foreground",
@@ -328,6 +331,12 @@ export const TabItem = memo(function TabItem({
           >
             <ConversationStatusDot
               status={tab.status as ConversationStatus | undefined}
+              attention={awaiting}
+              // 悬停可读到"在等什么"：静态紫色点本身说明不了原因，标签标题上
+              // 的 folder / branch / title 组合也不会替它解释。
+              title={
+                awaiting ? tSidebar(`statusAwaiting.${awaiting}`) : undefined
+              }
             />
             <span
               className={cn(
@@ -337,7 +346,7 @@ export const TabItem = memo(function TabItem({
                 // the whole width is used. Standalone: ellipsis cap in the scroll row.
                 embedded
                   ? "min-w-0 flex-1 overflow-hidden whitespace-nowrap browser-tab-label"
-                  : "truncate max-w-[140px]",
+                  : "truncate max-w-[8.75rem]",
                 !tab.isPinned && "[font-style:oblique]"
               )}
               title={tooltip}

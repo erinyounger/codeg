@@ -1,3 +1,4 @@
+import { liftShellWrapper } from "@/lib/activity/command"
 import { normalizeToolName } from "@/lib/tool-call-normalization"
 import {
   countUnifiedDiffLineChanges,
@@ -25,16 +26,62 @@ export interface PermissionAllowedPrompt {
   tool: string
 }
 
+/**
+ * One parameter of the tool call being approved, for the card's generic view
+ * (an MCP tool's arguments, say). `path` is where it sits in the input — one
+ * name, or a nested object's name and then the field's — kept as names, so a
+ * field literally called `a.b` is never mistaken for `b` inside `a`. A string
+ * `value` is the text as the tool gets it, line breaks included, anything else
+ * its JSON.
+ */
+export interface PermissionInputField {
+  path: string[]
+  value: string
+  multiline: boolean
+}
+
 export interface ParsedPermissionToolCall {
   title: string
   /**
    * Human-readable description from `_meta.claudeCode.title`
    * (claude-agent-acp ≥0.63; for Bash it is the model-authored `description`
-   * input). The permission path carries the RAW serde spelling `_meta` —
-   * unlike tool parts, whose `AcpEvent` field is named `meta`. Null when the
-   * agent supplied none; the dialog then falls back to `title`.
+   * input), else the hoisted `_meta.permission.title`. The permission path
+   * carries the RAW serde spelling `_meta` — unlike tool parts, whose
+   * `AcpEvent` field is named `meta`. Null when the agent supplied none; the
+   * dialog then falls back to `title`.
+   *
+   * A meta heading that merely restates {@link command} is not used — see
+   * {@link shellCommandLabel} for what replaces it and why.
    */
   description: string | null
+  /**
+   * The agent's stated REASON for asking, from `_meta.permission.description`
+   * (codex-acp ≥1.7.0, hoisted onto the tool call by the backend). Distinct
+   * from {@link description}, which names the ACTION; this says why it needs
+   * approval. Null for every agent that sends no such block.
+   */
+  reason: string | null
+  /**
+   * `_meta.permission.defaultToNo` (claude-agent-acp ≥0.77.0, from the CLI's
+   * SDK 0.3.268+ hint): this ask "must not be approvable by a stray
+   * keystroke". The adapter already orders the reject options first; the
+   * dialog additionally hands them the emphasis, so the one accent-coloured
+   * button on the card is the decline rather than an approve.
+   *
+   * False for every agent that sends no such hint — the absence of the flag
+   * must never read as "this ask is dangerous".
+   */
+  defaultToNo: boolean
+  /**
+   * The host a Claude Code sandbox asks to let a command reach —
+   * claude-agent-acp's `SandboxNetworkAccess {host}` request, the CLI's
+   * "Network request outside of sandbox". Read only when the request names
+   * that tool in `_meta.claudeCode.toolName`, which the adapter leaves off a
+   * request and the connection store copies over from the live call it is
+   * about (`mergePermissionToolCallWithLiveInfo`); an input that merely has a
+   * `host` is someone else's. Null for every other request.
+   */
+  networkHost: string | null
   normalizedKind: string
   command: string | null
   cwd: string | null
@@ -51,8 +98,22 @@ export interface ParsedPermissionToolCall {
   query: string | null
   prompt: string | null
   contentText: string | null
+  /**
+   * Every parameter of the input, for the card's view when nothing above
+   * applies — instead of the whole call as JSON, where a long text's line
+   * breaks and quotes read as escapes. Nothing is left out or unwrapped: a
+   * nested object's fields are listed under its key. Empty when the input is
+   * not an object, is empty, or has too many fields to list (the JSON then).
+   * The card keeps the whole request's JSON one click away beside it.
+   */
+  inputFields: PermissionInputField[]
+  /** The agent's one-line account of the call (Antigravity's `_meta.prompt`). */
+  inputNote: string | null
   jsonPreview: string
 }
+
+/** Claude Code's name for a sandbox's network request (see `networkHost`). */
+const SANDBOX_NETWORK_TOOL = "SandboxNetworkAccess"
 
 function asObject(value: unknown): ObjectLike | null {
   if (!value) return null
@@ -89,6 +150,16 @@ function pickString(record: ObjectLike | null, keys: string[]): string | null {
   if (typeof value !== "string") return null
   const trimmed = value.trim()
   return trimmed.length > 0 ? trimmed : null
+}
+
+/**
+ * A file text as written: {@link pickString} trims, and a change that only
+ * adds or removes leading or trailing whitespace (an indent, a tab column)
+ * would then preview as no change at all.
+ */
+function pickText(record: ObjectLike | null, keys: string[]): string | null {
+  const value = pickValue(record, keys)
+  return typeof value === "string" && value.length > 0 ? value : null
 }
 
 function joinStringArray(values: unknown): string | null {
@@ -207,7 +278,7 @@ function buildDiffPreviewFromChanges(
     const block =
       typeof change.unifiedDiff === "string" &&
       change.unifiedDiff.trim().length > 0
-        ? change.unifiedDiff.trim()
+        ? trimNewlines(change.unifiedDiff)
         : buildCompactDiffFromTexts(
             change.path,
             change.oldText,
@@ -232,8 +303,53 @@ function buildDiffPreviewFromChanges(
     lines.push("# ... diff preview truncated")
   }
 
-  const preview = lines.join("\n").trim()
-  return preview.length > 0 ? preview : null
+  const preview = trimNewlines(lines.join("\n"))
+  return preview.trim().length > 0 ? preview : null
+}
+
+/** `text` without its leading and trailing line breaks — and nothing else: a
+ *  diff line's own trailing whitespace is part of the change. */
+function trimNewlines(text: string): string {
+  return text.replace(/^[\r\n]+|[\r\n]+$/g, "")
+}
+
+/** Past this many fields the generic view gives way to the JSON. */
+const MAX_INPUT_FIELDS = 40
+/** Nested objects listed field by field down to this depth. */
+const MAX_INPUT_FIELD_DEPTH = 2
+
+function collectInputFields(input: ObjectLike | null): PermissionInputField[] {
+  if (!input) return []
+  const out: PermissionInputField[] = []
+  let overflow = false
+  const visit = (obj: ObjectLike, prefix: string[], depth: number) => {
+    for (const [name, value] of Object.entries(obj)) {
+      if (value === undefined) continue
+      if (out.length >= MAX_INPUT_FIELDS) {
+        overflow = true
+        return
+      }
+      const path = [...prefix, name]
+      if (
+        value !== null &&
+        typeof value === "object" &&
+        !Array.isArray(value) &&
+        depth < MAX_INPUT_FIELD_DEPTH &&
+        Object.keys(value).length > 0
+      ) {
+        visit(value as ObjectLike, path, depth + 1)
+        continue
+      }
+      const text = typeof value === "string" ? value : stringifyJson(value)
+      out.push({
+        path,
+        value: text,
+        multiline: text.includes("\n") || text.length > 80,
+      })
+    }
+  }
+  visit(input, [], 0)
+  return overflow ? [] : out
 }
 
 function stringifyJson(value: unknown): string {
@@ -244,22 +360,60 @@ function stringifyJson(value: unknown): string {
   }
 }
 
+/**
+ * The command a permission request is asking to run, dug out of whatever shape
+ * the agent used.
+ *
+ * `verbatim` marks a string LEAF sitting directly under a key that names a
+ * command (`command`, `cmd`, `script`, `args`, `argv`, `command_args`). Such a
+ * string is the command, so two heuristics that otherwise discard it do not
+ * apply. Both exist to stop the broad walk over an unknown outer value from
+ * mistaking a stringified payload for a command, and on a command leaf they
+ * only ever produce false negatives:
+ *
+ * - The `{` / `[` prefix is an envelope hint, and plenty of ordinary shell
+ *   opens with it — `[ -f package.json ] && pnpm test`, `{ npm test; }`, and
+ *   on PowerShell every `[System.Environment]::OSVersion`-style expression.
+ *   Only a string that FAILS to parse is shell: one that parses is a real
+ *   envelope and is unwrapped exactly as before, so an `argv` sent as
+ *   `["bash","-lc","ls"]` keeps joining and a parse that finds no command
+ *   still yields null.
+ * - {@link looksLikeDiffPayload} matches any command that WRITES a patch, e.g.
+ *   a `cat <<'EOF' > fix.patch` heredoc.
+ *
+ * Each of those left `command` null, and a null command means the approval card
+ * renders no command block at all — the one thing a command approval must never
+ * do, and exactly what claude-agent-acp 0.79.0 (#1070) set out to guarantee
+ * from its own side.
+ *
+ * The mark is granted for ONE hop and never travels. `args` is a command key on
+ * some agents and a generic MCP argument bag on others, so descending from it
+ * into an object drops straight back to the conservative reading: with
+ * `{args: {payload: '{"query":"hello"}'}}` the leaf is reached through
+ * `payload`, a wrapper key, and stays null rather than becoming a "command"
+ * that is really a tool argument — which would also suppress the card's
+ * description block.
+ */
 function extractCommandFromUnknownValue(
   value: unknown,
-  depth: number = 0
+  depth: number = 0,
+  verbatim: boolean = false
 ): string | null {
   if (depth > 4 || value === null || value === undefined) return null
   if (typeof value === "string") {
     const trimmed = value.trim()
-    if (!trimmed || looksLikeDiffPayload(trimmed)) return null
+    if (!trimmed) return null
     if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
-      return trimmed
+      return !verbatim && looksLikeDiffPayload(trimmed) ? null : trimmed
     }
     try {
-      const parsed: unknown = JSON.parse(trimmed)
-      return extractCommandFromUnknownValue(parsed, depth + 1)
+      // A real envelope: read it exactly as before. The unwrapped value is
+      // structured data again, so it re-earns the mark through its own keys.
+      return extractCommandFromUnknownValue(JSON.parse(trimmed), depth + 1)
     } catch {
-      return null
+      // Not JSON at all. On a command leaf that makes it shell syntax; in the
+      // open it stays an unreadable payload.
+      return verbatim ? trimmed : null
     }
   }
 
@@ -280,7 +434,7 @@ function extractCommandFromUnknownValue(
     "command_args",
   ]
   for (const key of directKeys) {
-    const direct = extractCommandFromUnknownValue(obj[key], depth + 1)
+    const direct = extractCommandFromUnknownValue(obj[key], depth + 1, true)
     if (direct) return direct
   }
 
@@ -293,6 +447,9 @@ function extractCommandFromUnknownValue(
     "payload",
   ]
   for (const key of nestedKeys) {
+    // A wrapper, not a command field. Never carry the caller's mark in here:
+    // that is what would let an `args` bag's generic `payload` leaf be read as
+    // a command. Unmarked descent is exactly the pre-existing behaviour.
     const nested = extractCommandFromUnknownValue(obj[key], depth + 1)
     if (nested) return nested
   }
@@ -350,7 +507,7 @@ function parseChangeRecord(
   }
 
   const oldText =
-    pickString(record, [
+    pickText(record, [
       "old_string",
       "oldString",
       "old_text",
@@ -359,7 +516,7 @@ function parseChangeRecord(
       "before",
     ]) ?? ""
   const newText =
-    pickString(record, [
+    pickText(record, [
       "new_string",
       "newString",
       "new_text",
@@ -416,14 +573,14 @@ function extractRawInputFileChanges(
 
   if (directPath) {
     const oldText =
-      pickString(rawInputObj, [
+      pickText(rawInputObj, [
         "old_string",
         "oldString",
         "old_text",
         "oldText",
       ]) ?? ""
     const newText =
-      pickString(rawInputObj, [
+      pickText(rawInputObj, [
         "new_string",
         "newString",
         "new_text",
@@ -448,6 +605,9 @@ function extractRawInputFileChanges(
   return changes
 }
 
+/** The line between two hunks of one file (`HUNK_SEPARATOR` in Rust). */
+const HUNK_SEPARATOR = "⋯"
+
 function extractContentDiffChanges(
   toolCallObj: ObjectLike | null
 ): PermissionFileChange[] {
@@ -456,6 +616,8 @@ function extractContentDiffChanges(
   if (!content) return []
 
   const changes: PermissionFileChange[] = []
+  const byPath = new Map<string, PermissionFileChange>()
+  const hunksByPath = new Map<string, { oldText: string; newText: string }[]>()
   for (const item of content) {
     const record = asObject(item)
     if (!record) continue
@@ -464,12 +626,47 @@ function extractContentDiffChanges(
 
     const path = pickString(record, ["path"])
     if (!path) continue
-    changes.push({
+    const oldText = pickText(record, ["old_text", "oldText"]) ?? ""
+    const newText = pickText(record, ["new_text", "newText"]) ?? ""
+    // Several blocks for one path are hunks of ONE edit (agy 1.5.22 previews
+    // a multi-site `edit_file` one block per edit). Keep them together, or the
+    // merge keeps only the first: the texts joined as the backend joins live
+    // diffs (`HUNK_SEPARATOR`), and the preview one hunk per block, so no hunk
+    // is diffed against another.
+    const prev = byPath.get(path)
+    if (prev) {
+      prev.oldText = `${prev.oldText}\n${HUNK_SEPARATOR}\n${oldText}`
+      prev.newText = `${prev.newText}\n${HUNK_SEPARATOR}\n${newText}`
+      hunksByPath.get(path)?.push({ oldText, newText })
+      continue
+    }
+    const change: PermissionFileChange = {
       path,
-      oldText: pickString(record, ["old_text", "oldText"]) ?? "",
-      newText: pickString(record, ["new_text", "newText"]) ?? "",
+      oldText,
+      newText,
       unifiedDiff: undefined,
-    })
+    }
+    byPath.set(path, change)
+    hunksByPath.set(path, [{ oldText, newText }])
+    changes.push(change)
+  }
+  for (const change of changes) {
+    const hunks = hunksByPath.get(change.path) ?? []
+    if (hunks.length < 2) continue
+    const parts: string[] = []
+    for (const hunk of hunks) {
+      const diff = buildCompactDiffFromTexts(
+        change.path,
+        hunk.oldText,
+        hunk.newText
+      )
+      if (!diff) continue
+      // Every hunk carries the same `---` / `+++` header; keep the first.
+      parts.push(
+        parts.length === 0 ? diff : diff.split("\n").slice(2).join("\n")
+      )
+    }
+    if (parts.length > 0) change.unifiedDiff = parts.join("\n")
   }
   return changes
 }
@@ -643,6 +840,35 @@ function parseAllowedPrompts(
   return prompts
 }
 
+/**
+ * Longest agent-authored label promoted to the card's heading. The heading is a
+ * single truncated line on both surfaces, so this is not what keeps it on one
+ * line — it keeps a pathological `description` (the field is agent-authored and
+ * unbounded on the wire) from riding the broadcast event and the snapshot as a
+ * heading. Same reasoning, and the same number, as
+ * {@link MAX_PERMISSION_CHANGE_CHARS}.
+ */
+const MAX_HEADING_CHARS = 200
+
+/**
+ * The model's own one-line label for a shell command, read straight off the
+ * tool input — the field claude-agent-acp itself used as the approval heading
+ * through 0.78.0 (`compactText(input.description)`) before #1070 replaced it
+ * with the command.
+ *
+ * Returns null when the label is missing or merely restates the command, so the
+ * caller keeps whatever heading it already had rather than printing the command
+ * a third time.
+ */
+function shellCommandLabel(
+  rawInputObj: ObjectLike | null,
+  command: string
+): string | null {
+  const label = pickString(rawInputObj, ["description"])
+  if (!label || label === command) return null
+  return label.slice(0, MAX_HEADING_CHARS)
+}
+
 function formatFallbackTitle(kind: string): string {
   const normalized = kind.replace(/_/g, " ").trim()
   if (!normalized) return "Permission Request"
@@ -677,9 +903,17 @@ export function parsePermissionToolCall(
     ]) ?? null
   const rawInputObj = asObject(rawInputValue)
 
-  const command =
+  const found =
     extractCommandFromUnknownValue(rawInputValue) ??
     extractCommandFromUnknownValue(toolCallObj)
+  // Only a command sent as one string carries its quoting; one joined from an
+  // argv has lost it, and lifting that would misread the script.
+  const command =
+    found !== null &&
+    typeof rawInputObj?.command === "string" &&
+    rawInputObj.command.trim() === found
+      ? liftShellWrapper(found)
+      : found
 
   const cwd =
     pickString(rawInputObj, [
@@ -773,20 +1007,75 @@ export function parsePermissionToolCall(
     pickString(toolCallObj, ["title", "tool_name", "toolName", "name"]) ??
     formatFallbackTitle(normalizedKind)
 
-  // `_meta.claudeCode.title` — NOTE the underscore key: the permission
-  // request forwards the raw ACP ToolCallUpdate serialization (serde renames
-  // `meta` → `_meta`), unlike tool parts whose event field is plain `meta`.
+  // NOTE the underscore key: the permission request forwards the raw ACP
+  // ToolCallUpdate serialization (serde renames `meta` → `_meta`), unlike tool
+  // parts whose event field is plain `meta`.
+  const metaObj = asObject(pickValue(toolCallObj, ["_meta"]))
+
+  // `_meta.claudeCode.title` (claude-agent-acp ≥0.63), else `_meta.permission
+  // .title` — the backend hoists the latter off the REQUEST for codex-acp
+  // ≥1.7.0, whose four fixed titles ("Run command?", "Make edits?", …) read
+  // better as a heading than the generic `toolCall.title` beside them
+  // ("Run command", "Edit files").
+  const metaHeading =
+    pickString(asObject(pickValue(metaObj, ["claudeCode"])), ["title"]) ??
+    pickString(asObject(pickValue(metaObj, ["permission"])), ["title"]) ??
+    null
+
+  // …unless that heading IS the command the card already renders in its own
+  // block, in which case it is not a heading at all. claude-agent-acp 0.79.0
+  // (#1070) made a `Bash`/`PowerShell` approval's `_meta.permission.title` the
+  // raw command — byte-identical to `toolCall.title` — so that a client with no
+  // command view cannot approve a command it was never shown. codeg has that
+  // view, so taking the string as its heading would print the command twice and
+  // push the model's own one-line label off the card entirely: the adapter
+  // still ships it (as `toolCall.content`, since codeg advertises no
+  // `terminal_output` capability), but the dialog surfaces `contentText` only
+  // when NO structured view exists, and a command card always has one.
+  //
+  // Keyed on the SHAPE, not on an adapter version — the pinned version only
+  // governs what codeg INSTALLS, while `resolve_npx_command` launches whatever
+  // is on PATH, so "this is claude_code" never implies "this is ≥0.79.0". An
+  // equal-to-the-command heading reads the same on every agent and every
+  // version, including 0.78.0, whose `shellTitle` fell back to the bare tool
+  // name once a description passed its 160-char compaction limit.
   const description =
-    pickString(
-      asObject(
-        pickValue(asObject(pickValue(toolCallObj, ["_meta"])), ["claudeCode"])
-      ),
-      ["title"]
-    ) ?? null
+    metaHeading !== null &&
+    command !== null &&
+    (metaHeading === command || metaHeading === found)
+      ? (shellCommandLabel(rawInputObj, command) ?? metaHeading)
+      : metaHeading
+
+  // Why the agent needs this approval, in its own words. codex-acp ≥1.7.0 puts
+  // Codex's `reason` here; before 1.7.0 the same sentence WAS `toolCall.title`,
+  // so leaving it unread would quietly drop the most decision-relevant line on
+  // the card. Only `version: 1` is honoured — a reshaped revision is better
+  // shown as nothing than half-understood.
+  const reason = parsePermissionMetaDescription(
+    pickValue(metaObj, ["permission"])
+  )
+
+  // Same block, same `version: 1` gate as `reason` above. Strictly `true`: the
+  // extension documents the field as the literal `true` when present, and a
+  // truthy-coerced string or number would be a reshaped block this build does
+  // not understand.
+  const defaultToNo = parsePermissionMetaFlag(
+    pickValue(metaObj, ["permission"]),
+    "defaultToNo"
+  )
+
+  const networkHost =
+    pickString(asObject(pickValue(metaObj, ["claudeCode"])), ["toolName"]) ===
+    SANDBOX_NETWORK_TOOL
+      ? pickString(rawInputObj, ["host"])
+      : null
 
   return {
     title,
     description,
+    reason,
+    defaultToNo,
+    networkHost,
     normalizedKind,
     command,
     cwd,
@@ -803,6 +1092,159 @@ export function parsePermissionToolCall(
     query,
     prompt,
     contentText,
+    inputFields: collectInputFields(rawInputObj),
+    inputNote: pickString(metaObj, ["prompt"]),
     jsonPreview: stringifyJson(toolCallObj ?? toolCall),
   }
+}
+
+/**
+ * Maximum permission-change descriptions rendered for one option, and the
+ * per-description character cap. The wire list is agent-authored and rides the
+ * broadcast event + snapshot, so a bound keeps a pathological (or simply very
+ * broad) grant from turning the permission card into a wall of text. Anything
+ * past the cap is dropped rather than summarized — the option's own name still
+ * states what it does.
+ */
+const MAX_PERMISSION_CHANGES = 6
+const MAX_PERMISSION_CHANGE_CHARS = 200
+
+/**
+ * How long a permission change lasts, and where it is written — normalized from
+ * the wire's `lifetime: {scope, storage?}` pair into one flat token the card can
+ * label directly.
+ *
+ * `persistent` is the deliberate catch-all for a `scope: "persistent"` whose
+ * `storage` we do not recognize: the destination is unknown but the fact that it
+ * OUTLIVES the session is the part the user must not miss, so it degrades to a
+ * weaker warning rather than to silence.
+ */
+export type PermissionChangeScope =
+  | "session"
+  | "process"
+  | "user"
+  | "project"
+  | "project_local"
+  | "persistent"
+
+export interface PermissionOptionChange {
+  /** The agent's own rendered sentence for this change. */
+  description: string
+  /**
+   * `null` when the change carries no lifetime, reports `scope: "unknown"`, or
+   * uses a scope this build does not know — the card then says nothing about
+   * duration rather than guessing at one.
+   */
+  scope: PermissionChangeScope | null
+}
+
+/** Wire `lifetime` → {@link PermissionChangeScope}; see the type's doc. */
+function parseChangeScope(lifetime: unknown): PermissionChangeScope | null {
+  const record = asObject(lifetime)
+  const scope = pickString(record, ["scope"])
+  if (scope === "session") return "session"
+  if (scope === "process") return "process"
+  if (scope !== "persistent") return null
+  switch (pickString(record, ["storage"])) {
+    case "user":
+      return "user"
+    case "project":
+      return "project"
+    case "project_local":
+      return "project_local"
+    default:
+      return "persistent"
+  }
+}
+
+/**
+ * The plain `description` of a version-1 `_meta.permission` block, trimmed to the
+ * card's budget. Shared by the request level and the flat option form; the
+ * `changes[]` form is parsed by {@link parsePermissionOptionChanges} instead.
+ *
+ * Only `version: 1` is honoured — a future revision may reshape the block, and
+ * showing it half-understood is worse than showing nothing.
+ */
+function parsePermissionMetaDescription(permission: unknown): string | null {
+  const record = asObject(permission)
+  if (!record || record.version !== 1) return null
+  const description = pickString(record, ["description"])
+  return description ? description.slice(0, MAX_PERMISSION_CHANGE_CHARS) : null
+}
+
+/**
+ * Read a boolean flag out of the same request-level `_meta.permission` block
+ * {@link parsePermissionMetaDescription} reads, under the same `version: 1`
+ * gate.
+ *
+ * Only a real `true` counts. These flags gate a SAFER presentation, so the
+ * failure direction matters: an unrecognised shape has to fall back to the
+ * ordinary card, never to a card that claims a hint it did not understand.
+ */
+function parsePermissionMetaFlag(permission: unknown, key: string): boolean {
+  const record = asObject(permission)
+  if (!record || record.version !== 1) return false
+  return record[key] === true
+}
+
+/**
+ * What picking a permission option would change: the agent's own sentence for
+ * each change, plus how long it lasts.
+ *
+ * Two shapes, both under `_meta.permission` on a `PermissionOption`:
+ *
+ * - `{version: 1, changes: [...]}` — claude-agent-acp 0.64.1–0.72.0 (#930) and
+ *   codex-acp 1.1.8–1.6.2 (#342). Every change carries a rendered English
+ *   sentence ("Allow access to api.example.com for this session", "Allow all
+ *   Bash calls").
+ * - `{version: 1, description}` — codex-acp ≥1.7.0, which dropped `changes[]`
+ *   entirely. It sends this only on MCP elicitation approvals ("Run the tool and
+ *   remember this choice for this session."); command and file-change options
+ *   now spell the grant out in the option NAME instead, which the button already
+ *   renders. Read as a single scope-less change so those cards keep their
+ *   per-option explanation.
+ *
+ * BOTH producers are now historical: claude-agent-acp 0.73.0 rebuilt its
+ * permission layer the way codex 1.7.0 did and its options carry NO `_meta` at
+ * all, so on the pinned versions this returns `[]` every time. It is kept
+ * because the adapter version is user-selectable (`supports_custom_version()`
+ * is true for every npx agent), so a pin anywhere in the ranges above still
+ * feeds it.
+ *
+ * `lifetime` is read (in the `changes[]` form) because `description` alone does
+ * NOT always answer "for how long": codex wrote the duration into its sentences,
+ * claude (through 0.72.0) did not — it reported `{scope: "session"}` vs
+ * `{scope: "persistent", storage: "project"}` structurally instead. Left unread,
+ * claude's most common card would pair an "Always Allow" button with "Allow all
+ * Bash calls" and never reveal that the grant expires with the session (or,
+ * worse, that it is about to be written into settings the repo commits). 0.73.0
+ * closes that gap on its own by naming the grant AND its duration in the button
+ * ("Yes, and always allow access to <paths> from this project", "Yes, during
+ * this session"), which is why losing the scope chip there is acceptable rather
+ * than a regression to repair. The remaining structural fields (`targets`,
+ * `ruleBehavior`) stay ignored: those `description` really does summarize.
+ * codex's flat form carries no lifetime at all, hence `scope: null`.
+ */
+export function parsePermissionOptionChanges(
+  meta: Record<string, unknown> | null | undefined
+): PermissionOptionChange[] {
+  const permission = asObject(pickValue(asObject(meta), ["permission"]))
+  if (!permission || permission.version !== 1) return []
+  const changes = permission.changes
+  if (!Array.isArray(changes)) {
+    const description = parsePermissionMetaDescription(permission)
+    return description ? [{ description, scope: null }] : []
+  }
+  const out: PermissionOptionChange[] = []
+  for (const change of changes) {
+    if (out.length >= MAX_PERMISSION_CHANGES) break
+    const record = asObject(change)
+    const description = pickString(record, ["description"])
+    if (!description) continue
+    out.push({
+      description: description.slice(0, MAX_PERMISSION_CHANGE_CHARS),
+      scope: parseChangeScope(pickValue(record, ["lifetime"])),
+    })
+  }
+  return out
 }

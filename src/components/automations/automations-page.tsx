@@ -28,6 +28,7 @@ import {
   RotateCw,
   SlidersHorizontal,
   SquareArrowOutUpRight,
+  SquareKanban,
   Trash2,
   X,
   Zap,
@@ -54,6 +55,11 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { AgentIcon } from "@/components/agent-icon"
+import { WorkbenchPageTitle } from "@/components/workbench/workbench-page-title"
+import {
+  FolderSelect,
+  type FolderSelectOption,
+} from "@/components/shared/folder-select"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Switch } from "@/components/ui/switch"
@@ -96,7 +102,12 @@ import {
 } from "@/lib/api"
 import { onTransportReconnect, subscribe } from "@/lib/platform"
 import { cn } from "@/lib/utils"
+import {
+  clearAutomationsFocus,
+  peekAutomationsFocus,
+} from "@/lib/workbench-focus"
 import type { Automation, AutomationDraft, AutomationRun } from "@/lib/types"
+import { useAgentVocabulary } from "@/hooks/use-agent-vocabulary"
 
 const AUTOMATION_CHANGED_EVENT = "automation://changed"
 
@@ -122,7 +133,7 @@ function StatusChip({ status }: { status: string | null }) {
   return (
     <span
       className={cn(
-        "inline-flex h-5 shrink-0 items-center rounded-full px-2 text-[0.6875rem] font-medium",
+        "inline-flex h-5 shrink-0 items-center rounded-4xl px-2 text-[0.6875rem] font-medium",
         STATUS_STYLES[status] ?? "bg-muted text-muted-foreground"
       )}
     >
@@ -133,7 +144,7 @@ function StatusChip({ status }: { status: string | null }) {
 
 // Compact, i18n-free relative time ("now"/"5m"/"2h"/"3d"/"2mo"/"1y"), matching
 // the sidebar conversation list's style. Absolute time rides in the title attr.
-function formatRelative(iso: string | null, now: number): string {
+export function formatRelative(iso: string | null, now: number): string {
   if (!iso) return "—"
   const ts = Date.parse(iso)
   if (Number.isNaN(ts)) return "—"
@@ -200,13 +211,47 @@ type EditingState =
   | { kind: "create"; seed: AutomationDraft | null }
   | { kind: "edit"; automation: Automation }
 
+/** Page title rendered into the window-chrome strip above the page (the h-10
+ *  band shared with the fixed corner overlays) — the shared breadcrumb header,
+ *  so all three workbench routes open with an identical header rhythm and the
+ *  same way back to the conversation workspace. */
+export function AutomationsPageTitle() {
+  const t = useTranslations("Automations")
+  return <WorkbenchPageTitle title={t("title")} />
+}
+
 export function AutomationsPage() {
   const t = useTranslations("Automations")
   const { automations, unseenFailures, refetch } = useAutomationsView()
   const folders = useAppWorkspaceStore((s) => s.folders)
-  const [selectedId, setSelectedId] = useState<number | null>(null)
-  const [mode, setMode] = useState<"detail" | "gallery" | "editor">("detail")
-  const [editing, setEditing] = useState<EditingState | null>(null)
+  // Every folder codeg knows, open or closed — for naming a folder the list is
+  // filtered by that the sidebar no longer shows.
+  const allFolders = useAppWorkspaceStore((s) => s.allFolders)
+  const activeFolderId = useAppWorkspaceStore((s) => s.activeFolderId)
+  // Opened from the aux panel's automations tab: start on the project — and
+  // the automation, or the action — it was showing. Read in the initializers
+  // below so the first paint is already focused; cleared once applied (see
+  // `workbench-focus.ts`).
+  const [focus] = useState(peekAutomationsFocus)
+  useEffect(() => clearAutomationsFocus(focus), [focus])
+  const [selectedId, setSelectedId] = useState<number | null>(
+    () => focus?.automationId ?? null
+  )
+  // An edit asked for from the panel opens straight into the editor on that
+  // automation; a create opens the template gallery. The provider is always
+  // mounted, so the list is already here to resolve the id against.
+  const [editing, setEditing] = useState<EditingState | null>(() => {
+    if (focus?.intent !== "edit" || focus.automationId == null) return null
+    const target = automations.find((a) => a.id === focus.automationId)
+    return target ? { kind: "edit", automation: target } : null
+  })
+  const [mode, setMode] = useState<"detail" | "gallery" | "editor">(() =>
+    editing != null
+      ? "editor"
+      : focus?.intent === "create"
+        ? "gallery"
+        : "detail"
+  )
 
   // Clear the unseen-failure badges while the page is open — on entry and again
   // whenever a new failure arrives live (the failed run is already on screen, so
@@ -222,31 +267,87 @@ export function AutomationsPage() {
   }, [unseenFailures, refetch])
 
   const hasAutomations = automations.length > 0
-  // The shown automation: the explicit selection, else the first row, so the
-  // detail pane is never blank when automations exist. Derived (no effect) so a
-  // deleted selection cleanly falls back instead of dangling.
-  const current =
-    automations.find((a) => a.id === selectedId) ?? automations[0] ?? null
   // Frozen at mount — the page remounts on each route entry, so relative labels
   // ("Next in 3h") are anchored to when Automations was opened. Reading Date.now
   // during render is impure (react-hooks/purity); this is the RunHistory idiom.
   const [now] = useState(() => Date.now())
 
   // List filters (folder + enabled state), ephemeral per page mount.
-  const [folderFilter, setFolderFilter] = useState<number | "all">("all")
+  const [folderFilter, setFolderFilter] = useState<number | "all">(
+    () => focus?.folderId ?? "all"
+  )
   const [statusFilter, setStatusFilter] = useState<
     "all" | "enabled" | "disabled"
   >("all")
+  // Folder options: the workspace's project folders (same set the Tasks board
+  // filters by), plus any other folder an automation actually targets — the
+  // editor lets a launch_session run point at a worktree subfolder, which is
+  // not a project folder but must still be filterable.
+  const folderOptions = useMemo(() => {
+    const options = new Map<number, FolderSelectOption>()
+    for (const f of folders) {
+      if (f.parent_id == null && f.kind === "regular")
+        options.set(f.id, {
+          id: f.id,
+          name: f.name,
+          alias: f.alias,
+          path: f.path,
+        })
+    }
+    const byId = new Map(allFolders.map((f) => [f.id, f]))
+    const addFolder = (id: number) => {
+      if (options.has(id)) return
+      const known = byId.get(id)
+      options.set(id, {
+        id,
+        // A folder closed in the sidebar is still named; one that no longer
+        // exists at all is still filterable — by the only handle left, its id.
+        name: known?.name ?? `#${id}`,
+        alias: known?.alias ?? null,
+        path: known?.path ?? null,
+      })
+    }
+    for (const a of automations) {
+      if (a.root_folder_id != null) addFolder(a.root_folder_id)
+    }
+    // The folder the aux panel opened this page on, whatever the list holds:
+    // a project whose root is closed (only a worktree of it open), or a
+    // worktree no automation targets yet, must stay the filter rather than
+    // dropping the page to "all folders".
+    if (focus?.folderId != null) addFolder(focus.folderId)
+    // Sorted by what the row leads with, so the list reads in the order it looks.
+    return [...options.values()].sort((a, b) =>
+      (a.alias ?? a.name).localeCompare(b.alias ?? b.name)
+    )
+  }, [automations, folders, allFolders, focus])
+  // Deleting the last automation of a folder strands the filter on an option
+  // that no longer exists. Fall back to "all" by derivation (no effect) so the
+  // pill never renders blank over an empty list.
+  const activeFolderFilter =
+    folderFilter !== "all" && !folderOptions.some((f) => f.id === folderFilter)
+      ? "all"
+      : folderFilter
   const visibleAutomations = useMemo(
     () =>
       automations.filter(
         (a) =>
-          (folderFilter === "all" || a.root_folder_id === folderFilter) &&
+          (activeFolderFilter === "all" ||
+            a.root_folder_id === activeFolderFilter) &&
           (statusFilter === "all" ||
             (statusFilter === "enabled" ? a.enabled : !a.enabled))
       ),
-    [automations, folderFilter, statusFilter]
+    [automations, activeFolderFilter, statusFilter]
   )
+  // The shown automation: the explicit selection, else the first row, so the
+  // detail pane is never blank while the list shows anything. Both out of the
+  // FILTERED list — the detail must be a row the list beside it shows, or a
+  // narrowed list sits next to an automation from another folder. Derived (no
+  // effect) so a deleted or filtered-out selection cleanly falls back instead
+  // of dangling.
+  const current =
+    visibleAutomations.find((a) => a.id === selectedId) ??
+    visibleAutomations[0] ??
+    null
 
   const openGallery = () => {
     setEditing(null)
@@ -260,12 +361,18 @@ export function AutomationsPage() {
     setEditing(null)
     setMode("detail")
   }
+  const createFolderId = pickCreateFolder(
+    activeFolderFilter,
+    folders,
+    activeFolderId
+  )
   const pickTemplate = (tpl: AutomationTemplate | null) => {
     const seed = tpl
       ? templateToDraft(tpl, {
-          name: t(tpl.titleKey),
+          // An extension template carries its own name (plan deltas D50).
+          name: tpl.kind === "extension" ? tpl.title : t(tpl.titleKey),
           agentType: "claude_code",
-          folderId: folders[0]?.id ?? null,
+          folderId: createFolderId,
         })
       : null
     setEditing({ kind: "create", seed })
@@ -308,7 +415,10 @@ export function AutomationsPage() {
   const editorPane =
     editing != null ? (
       <ScrollArea className="h-full">
-        <div className="mx-auto w-full max-w-2xl p-4 sm:p-6">
+        {/* PANEL_PAD everywhere inside a panel — the pane used to jump from
+            p-4 to p-6 at the sm breakpoint while the panel's own margins
+            didn't, which read as inconsistent gutters. */}
+        <div className="mx-auto w-full max-w-2xl p-4">
           <AutomationEditor
             // Key by edit target so switching to a different automation (e.g.
             // ⋯ → Edit on another row while the editor is open) remounts with
@@ -326,6 +436,7 @@ export function AutomationsPage() {
             onBackToTemplates={
               editing.kind === "create" ? backToGallery : undefined
             }
+            defaultFolderId={createFolderId}
           />
         </div>
       </ScrollArea>
@@ -333,109 +444,164 @@ export function AutomationsPage() {
 
   const picker = (onboarding: boolean) => (
     <ScrollArea className="h-full">
-      <div className="mx-auto flex w-full max-w-4xl flex-col gap-6 p-4 sm:p-6">
-        {onboarding ? (
-          <div className="flex flex-col items-center gap-2 pt-4 text-center">
-            <span className="flex size-12 items-center justify-center rounded-2xl bg-muted text-muted-foreground">
-              <Zap className="size-6" aria-hidden="true" />
-            </span>
-            <h2 className="text-base font-semibold">{t("onboardTitle")}</h2>
-            <p className="max-w-md text-sm text-muted-foreground">
-              {t("onboardHint")}
-            </p>
-          </div>
-        ) : (
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-              {t("startFromTemplate")}
-            </h2>
-            <Button size="sm" variant="ghost" onClick={closeToDetail}>
-              {t("cancel")}
-            </Button>
-          </div>
-        )}
-        <TemplateGallery onPick={pickTemplate} />
+      {/* Onboarding is the whole page, so the gallery is centered in the shell
+          both ways. Vertical centering rides on `my-auto` inside a
+          `min-h-full` column rather than `justify-center`: when the gallery is
+          taller than the viewport the free space goes negative, auto margins
+          collapse to 0, and it scrolls from the top instead of having its head
+          clipped out of reach. */}
+      <div className="flex min-h-full flex-col">
+        <div
+          className={cn(
+            "mx-auto flex w-full max-w-4xl flex-col gap-6 p-4",
+            onboarding && "my-auto"
+          )}
+        >
+          {onboarding ? (
+            <div className="flex flex-col items-center gap-2 text-center">
+              <span className="flex size-12 items-center justify-center rounded-2xl bg-muted text-muted-foreground">
+                <Zap className="size-6" aria-hidden="true" />
+              </span>
+              <h2 className="text-base font-semibold">{t("onboardTitle")}</h2>
+              <p className="max-w-md text-sm text-muted-foreground">
+                {t("onboardHint")}
+              </p>
+            </div>
+          ) : (
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                {t("startFromTemplate")}
+              </h2>
+              <Button size="sm" variant="ghost" onClick={closeToDetail}>
+                {t("cancel")}
+              </Button>
+            </div>
+          )}
+          <TemplateGallery onPick={pickTemplate} />
+        </div>
       </div>
     </ScrollArea>
   )
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-background">
+    // No background of its own: the route overlay already paints
+    // `bg-background ws-transparent-bg` (workspace/layout.tsx), so an opaque
+    // layer here would hide the workspace background image behind the page.
+    <div className="flex h-full min-h-0 flex-col">
       {hasAutomations ? (
-        <ResizablePanelGroup direction="horizontal" className="min-h-0 flex-1">
-          <ResizablePanel
-            id="automations-list"
-            order={1}
-            defaultSize={32}
-            minSize={22}
-          >
-            <div className="@container flex h-full flex-col">
-              <PageHeader showNew={mode === "detail"} onNew={openGallery} />
-              {automations.length > 1 ? (
-                <ListFilters
-                  folders={folders}
-                  folderFilter={folderFilter}
-                  onFolderFilter={setFolderFilter}
-                  statusFilter={statusFilter}
-                  onStatusFilter={setStatusFilter}
-                />
-              ) : null}
-              <ScrollArea className="min-h-0 flex-1">
-                {visibleAutomations.length === 0 ? (
-                  <p className="px-3 py-6 text-center text-xs text-muted-foreground">
-                    {t("noMatches")}
-                  </p>
-                ) : (
-                  <ul className="flex flex-col gap-0.5 p-1.5">
-                    {visibleAutomations.map((a) => (
-                      <AutomationListItem
-                        key={a.id}
-                        automation={a}
-                        now={now}
-                        selected={mode === "detail" && current?.id === a.id}
-                        onSelect={() => selectAutomation(a)}
-                        onRunNow={() => runAction(() => automationRunNow(a.id))}
-                        onToggleEnabled={() =>
-                          runAction(() =>
-                            automationSetEnabled(a.id, !a.enabled)
-                          )
-                        }
-                        onEdit={() => startEdit(a)}
-                        onDelete={() => runAction(() => automationDelete(a.id))}
+        <>
+          <PageToolbar
+            folderOptions={folderOptions}
+            folderFilter={activeFolderFilter}
+            onFolderFilter={setFolderFilter}
+            statusFilter={statusFilter}
+            onStatusFilter={setStatusFilter}
+            showNew={mode === "detail"}
+            onNew={openGallery}
+          />
+          {/* 1rem of clearance on all four sides of the shell: left/right/bottom
+              from px-4 pb-4, top from pt-2 plus the toolbar's own pb-2. */}
+          <div className="min-h-0 flex-1 px-4 pb-4 pt-2">
+            <div className={SHELL_CLASS}>
+              <ResizablePanelGroup
+                direction="horizontal"
+                className="min-h-0 flex-1"
+              >
+                <ResizablePanel
+                  id="automations-list"
+                  order={1}
+                  defaultSize={32}
+                  minSize={22}
+                >
+                  <div className={LIST_SURFACE_CLASS}>
+                    <ScrollArea className="h-full">
+                      {visibleAutomations.length === 0 ? (
+                        <p className="px-3 py-6 text-center text-xs text-muted-foreground">
+                          {t("noMatches")}
+                        </p>
+                      ) : (
+                        <ul className="flex flex-col gap-0.5 p-2">
+                          {visibleAutomations.map((a) => (
+                            <AutomationListItem
+                              key={a.id}
+                              automation={a}
+                              now={now}
+                              selected={
+                                mode === "detail" && current?.id === a.id
+                              }
+                              onSelect={() => selectAutomation(a)}
+                              onRunNow={() =>
+                                runAction(() => automationRunNow(a.id))
+                              }
+                              onToggleEnabled={() =>
+                                runAction(() =>
+                                  automationSetEnabled(a.id, !a.enabled)
+                                )
+                              }
+                              onEdit={() => startEdit(a)}
+                              onDelete={() =>
+                                runAction(() => automationDelete(a.id))
+                              }
+                            />
+                          ))}
+                        </ul>
+                      )}
+                    </ScrollArea>
+                  </div>
+                </ResizablePanel>
+                {/* The handle's own 1px rule IS the column divider now, and
+                    inside a single shell that's the honest reading of it: one
+                    container split in two, not two boards with a line wedged
+                    between them. Tone alone can't carry the split — in the
+                    light theme `--muted` and `--card` are one step apart, which
+                    measures ~2% on screen; the fixes for that (frosting or an
+                    opaque fill) would block the workspace background image. */}
+                <ResizableHandle />
+                <ResizablePanel
+                  id="automations-detail"
+                  order={2}
+                  defaultSize={68}
+                >
+                  <div className={DETAIL_SURFACE_CLASS}>
+                    {mode === "editor" && editing ? (
+                      editorPane
+                    ) : mode === "gallery" ? (
+                      picker(false)
+                    ) : current ? (
+                      <AutomationDetail
+                        automation={current}
+                        refetch={refetch}
+                        onEdit={() => startEdit(current)}
                       />
-                    ))}
-                  </ul>
-                )}
-              </ScrollArea>
+                    ) : (
+                      // The filters match nothing: the list says so, and the
+                      // detail has no row of it to show.
+                      <div className="flex h-full items-center justify-center p-4 text-center text-xs text-muted-foreground">
+                        {t("selectHint")}
+                      </div>
+                    )}
+                  </div>
+                </ResizablePanel>
+              </ResizablePanelGroup>
             </div>
-          </ResizablePanel>
-          <ResizableHandle withHandle />
-          <ResizablePanel id="automations-detail" order={2} defaultSize={68}>
-            {mode === "editor" && editing ? (
-              editorPane
-            ) : mode === "gallery" ? (
-              picker(false)
-            ) : current ? (
-              <AutomationDetail
-                automation={current}
-                refetch={refetch}
-                onEdit={() => startEdit(current)}
-              />
-            ) : (
-              // Defensive only: `current` falls back to automations[0], which is
-              // always present inside this hasAutomations branch, so this arm is
-              // not reached in practice.
-              <div className="flex h-full items-center justify-center p-8 text-center text-xs text-muted-foreground">
-                {t("selectHint")}
-              </div>
-            )}
-          </ResizablePanel>
-        </ResizablePanelGroup>
+          </div>
+        </>
       ) : (
-        <div className="flex h-full min-h-0 flex-col">
-          <PageHeader showNew={false} onNew={openGallery} />
-          <div className="min-h-0 flex-1">
-            {mode === "editor" && editing ? editorPane : picker(true)}
+        // Nothing to filter or list yet — the onboarding gallery carries its own
+        // call to action, so no toolbar here. Same shell and the same 1rem of
+        // clearance on all four sides as the populated state (p-4 alone, since
+        // there is no toolbar padding to add to).
+        <div className="min-h-0 flex-1 p-4">
+          <div className={cn(SHELL_CLASS, DETAIL_SURFACE_CLASS)}>
+            {/* SHELL_CLASS is a flex row (it splits into two columns when the
+                list exists), so its lone child here must be told to fill it.
+                Without `flex-1` the scroller shrink-wraps the gallery's
+                intrinsic width, pinning the whole empty state to the left edge
+                with a dead gutter on the right — and `mx-auto` inside it has no
+                free space left to center in. */}
+            <div className="min-w-0 flex-1">
+              {mode === "editor" && editing ? editorPane : picker(true)}
+            </div>
           </div>
         </div>
       )}
@@ -443,31 +609,106 @@ export function AutomationsPage() {
   )
 }
 
-// Folder + enabled-state filters above the list. The folder select only appears
-// when the workspace has more than one folder; the status select is always shown.
-function ListFilters({
-  folders,
+/**
+ * The folder a new automation starts in: the one the list is narrowed to —
+ * the one you are evidently working on — and the first folder otherwise.
+ *
+ * Only an OPEN folder will do: the editor resolves the folder's path from the
+ * open list and will not save without it. So a narrowed-to folder that is
+ * closed (a project whose root was closed in the sidebar, kept as the filter by
+ * the aux panel's hand-off) hands over to an open worktree of it — the active
+ * one when the active conversation is in one — rather than to whatever folder
+ * happens to come first, which would be another repository.
+ */
+export function pickCreateFolder(
+  filter: number | "all",
+  folders: readonly { id: number; parent_id: number | null }[],
+  activeFolderId: number | null
+): number | null {
+  if (filter !== "all") {
+    if (folders.some((f) => f.id === filter)) return filter
+    const worktrees = folders.filter((f) => f.parent_id === filter)
+    const active = worktrees.find((f) => f.id === activeFolderId)
+    const worktree = active ?? worktrees[0]
+    if (worktree) return worktree.id
+  }
+  return folders[0]?.id ?? null
+}
+
+/** ONE shell around both columns — a single rounded border for the whole
+ *  content area. Two separately-bordered panels put their facing edges a gutter
+ *  apart, which reads as a divider line down the middle even though nothing
+ *  draws one. `overflow-hidden` is what makes the rounded corners actually clip
+ *  the columns and their scrolling content. */
+const SHELL_CLASS =
+  "flex h-full overflow-hidden rounded-2xl border border-border ws-chrome-border"
+
+/** Inside the shell the list sits on muted and the detail on card — a quiet
+ *  tonal step that backs up the divider rather than replacing it. Both are
+ *  translucent so a workspace background image still reads through the shell. */
+const LIST_SURFACE_CLASS = "h-full bg-muted/50"
+const DETAIL_SURFACE_CLASS = "h-full bg-card/50"
+
+/** Filter-pill trigger, shared verbatim with the Tasks board toolbar
+ *  (tasks-page.tsx) so both workbench routes' controls read as one family:
+ *  borderless muted pill, `ws-msg-chip` keeping it legible over a workspace
+ *  background image (inert without one). */
+const FILTER_PILL_CLASS =
+  "h-8 w-auto min-w-0 gap-1.5 rounded-4xl border-transparent bg-muted/70 px-3 text-[0.8125rem] font-medium shadow-none ws-msg-chip hover:bg-muted"
+
+/**
+ * The page toolbar: filter pills left, the New primary right — the title itself
+ * lives in the chrome strip above (AutomationsPageTitle), so this is a single
+ * borderless row rather than the two stacked bordered bars it replaces. Metrics
+ * mirror the Tasks board toolbar.
+ */
+function PageToolbar({
+  folderOptions,
   folderFilter,
   onFolderFilter,
   statusFilter,
   onStatusFilter,
+  showNew,
+  onNew,
 }: {
-  folders: Array<{ id: number; name: string }>
+  folderOptions: readonly FolderSelectOption[]
   folderFilter: number | "all"
   onFolderFilter: (v: number | "all") => void
   statusFilter: "all" | "enabled" | "disabled"
   onStatusFilter: (v: "all" | "enabled" | "disabled") => void
+  showNew: boolean
+  onNew: () => void
 }) {
   const t = useTranslations("Automations")
   return (
-    <div className="flex flex-wrap items-center gap-2 border-b border-border px-2 py-1.5">
+    // pt-4 / px-4, not py-2: everything else on this page clears its neighbour
+    // by 1rem (the shell's four sides), so an 8px gap above the pills was the
+    // one odd measure — the row sat tight under the title bar while its left
+    // edge and the shell below it were both a full 1rem away. pb-2 stays,
+    // because the shell adds its own pt-2 underneath for the same 1rem.
+    <div className="flex shrink-0 flex-wrap items-center gap-2 px-4 pb-2 pt-4">
+      {/* Always rendered (like the Tasks board's folder pill) — a filter that
+          comes and goes with the data is more disorienting than one that is
+          briefly redundant. Searchable, and every row shows `alias [ name ]`
+          over the folder's path (the shared picker), so an aliased folder is
+          still identifiable — and findable by its real name. */}
+      <FolderSelect
+        folders={folderOptions}
+        value={folderFilter === "all" ? null : folderFilter}
+        onChange={onFolderFilter}
+        allLabel={t("allFolders")}
+        onSelectAll={() => onFolderFilter("all")}
+      />
+
       <Select
         value={statusFilter}
         onValueChange={(v) =>
           onStatusFilter(v as "all" | "enabled" | "disabled")
         }
       >
-        <SelectTrigger size="sm" className="h-7 w-auto gap-1.5 text-xs">
+        {/* Both pills lead with an icon: "All" alone doesn't say WHICH axis it
+            filters, and a lone icon on the folder pill would read as odd. */}
+        <SelectTrigger size="sm" className={FILTER_PILL_CLASS}>
           <ListFilter
             className="size-3.5 text-muted-foreground"
             aria-hidden="true"
@@ -480,66 +721,25 @@ function ListFilters({
           <SelectItem value="disabled">{t("statusDisabled")}</SelectItem>
         </SelectContent>
       </Select>
-      {folders.length > 1 ? (
-        <Select
-          value={folderFilter === "all" ? "all" : String(folderFilter)}
-          onValueChange={(v) => onFolderFilter(v === "all" ? "all" : Number(v))}
-        >
-          <SelectTrigger
-            size="sm"
-            className="h-7 w-auto max-w-[12rem] gap-1.5 text-xs"
-          >
-            <Folder
-              className="size-3.5 text-muted-foreground"
-              aria-hidden="true"
-            />
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">{t("allFolders")}</SelectItem>
-            {folders.map((f) => (
-              <SelectItem key={f.id} value={String(f.id)}>
-                {f.name}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      ) : null}
-    </div>
-  )
-}
 
-function PageHeader({
-  showNew,
-  onNew,
-}: {
-  showNew: boolean
-  onNew: () => void
-}) {
-  const t = useTranslations("Automations")
-  return (
-    <header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border pl-3.5 pr-2.5">
-      <div className="flex min-w-0 items-center gap-2">
-        <Zap
-          className="size-4 shrink-0 text-muted-foreground"
-          aria-hidden="true"
-        />
-        <h1 className="truncate text-sm font-semibold">{t("title")}</h1>
-      </div>
+      <div className="flex-1" />
+
+      {/* Detail mode only: the gallery IS the new-automation flow, and the
+          editor has its own cancel / back-to-templates exits — offering "New"
+          there would silently discard a draft. Right-aligned, so its absence
+          never shifts the filters. */}
       {showNew ? (
         <Button
+          type="button"
           size="sm"
+          className="h-8 gap-1 rounded-4xl px-3.5 text-[0.8125rem]"
           onClick={onNew}
-          aria-label={t("new")}
-          title={t("new")}
         >
-          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-          {/* Collapses to a "+"-only button when the pane is too narrow for both
-              the title and the labeled button (the @container is the list pane). */}
-          <span className="hidden @[16rem]:inline">{t("new")}</span>
+          <Plus className="size-4" aria-hidden="true" />
+          {t("new")}
         </Button>
       ) : null}
-    </header>
+    </div>
   )
 }
 
@@ -588,7 +788,13 @@ function AutomationDot({
   )
 }
 
-function AutomationListItem({
+/**
+ * One automation row: agent mark with its run-state dot, the name, the next /
+ * last run time, and the ⋯ menu (also on right-click). Exported for the aux
+ * panel's automations tab, which lists the active project's automations with
+ * the very same row.
+ */
+export function AutomationListItem({
   automation,
   now,
   selected,
@@ -685,14 +891,27 @@ function AutomationListItem({
         <ContextMenuTrigger asChild>
           <div
             className={cn(
-              "group flex h-8 w-full items-center rounded-full pr-1 transition-colors",
-              selected ? "bg-accent" : "hover:bg-accent/60"
+              // The border is always in the box (transparent when unselected)
+              // so selecting a row never shifts its height by 2px.
+              "group flex h-8 w-full items-center rounded-4xl border pr-1 transition-colors",
+              // Selection can't lean on fill alone: in the light theme
+              // `--accent` and `--muted` are the SAME token value
+              // (oklch(0.97)), so `bg-accent` on the muted list panel is a
+              // ~0.02 lightness difference — invisible. The outline carries the
+              // signal instead (boosted by ws-chrome-border over a background
+              // image), and ws-msg-chip keeps the fill translucent there so the
+              // row doesn't punch an opaque hole in the picture. Unselected
+              // rows stay off the chip so their layered hover:bg-* keeps
+              // working — the chip's unlayered background would swallow it.
+              selected
+                ? "border-border ws-chrome-border bg-accent ws-msg-chip"
+                : "border-transparent hover:bg-accent/60"
             )}
           >
             <button
               type="button"
               onClick={onSelect}
-              className="flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-full pl-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+              className="flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-4xl pl-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
             >
               <span className="relative flex size-5 shrink-0 items-center justify-center">
                 <AgentIcon
@@ -728,10 +947,11 @@ function AutomationListItem({
                 )}
               >
                 {isRunning ? (
-                  <Loader2
-                    className="size-3.5 animate-spin text-amber-600 dark:text-amber-400"
-                    aria-hidden="true"
-                  />
+                  // Turned on a span, not the icon (an SVG's turn lays the
+                  // page out every frame; see the sidebar's running badge).
+                  <span className="inline-flex animate-spin" aria-hidden="true">
+                    <Loader2 className="size-3.5 text-amber-600 dark:text-amber-400" />
+                  </span>
                 ) : timeLabel ? (
                   <span
                     className={cn(
@@ -794,10 +1014,11 @@ function AutomationListItem({
   )
 }
 
-// One fact per card — icon + uppercase label on top, value below. Replaces the
-// old dense InfoRow grid so the detail's "Schedule & target" reads as a tidy set
-// of stat cards rather than a cramped two-column list.
-function StatCard({
+// One fact — icon + uppercase label on top, value below. Deliberately NOT a
+// card: these live inside the overview Section, and boxing each of six
+// facts inside an already-boxed section read as card-in-card confetti. Grid
+// spacing alone separates them.
+function StatItem({
   icon,
   label,
   children,
@@ -809,12 +1030,7 @@ function StatCard({
   className?: string
 }) {
   return (
-    <div
-      className={cn(
-        "flex flex-col gap-1.5 rounded-xl border border-border bg-card p-3",
-        className
-      )}
-    >
+    <div className={cn("flex min-w-0 flex-col gap-1", className)}>
       <div className="flex items-center gap-1.5 text-muted-foreground [&>svg]:size-3.5">
         {icon}
         <span className="text-[0.6875rem] font-medium uppercase tracking-wide">
@@ -826,31 +1042,53 @@ function StatCard({
   )
 }
 
-function SectionCard({
+/**
+ * A titled block inside the detail panel. Deliberately NOT a card: the panel
+ * already draws the outer boundary, so boxing each block again would stack
+ * three borders (panel → card → stat). A rule above the title carries the
+ * separation instead; the top rule doubles as the divider from the block above.
+ */
+function Section({
   title,
+  action,
   children,
 }: {
   title: string
+  /** Optional trailing control on the title row (e.g. run history's refresh). */
+  action?: React.ReactNode
   children: React.ReactNode
 }) {
   return (
-    <section className="rounded-xl border border-border bg-card p-4">
-      <h3 className="mb-3 text-[0.6875rem] font-medium uppercase tracking-wide text-muted-foreground">
-        {title}
-      </h3>
+    <section className="flex flex-col gap-3 border-t border-border ws-chrome-border pt-4">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-[0.6875rem] font-medium uppercase tracking-wide text-muted-foreground">
+          {title}
+        </h3>
+        {action}
+      </div>
       {children}
     </section>
   )
 }
 
-function AutomationDetail({
+/**
+ * The selected automation: its schedule, prompt and run history. Exported for
+ * the aux panel's automations tab, which drills into the same view — narrow
+ * there, which the `@container` grid below is already built for.
+ */
+export function AutomationDetail({
   automation,
   refetch,
   onEdit,
+  onConversationOpened,
 }: {
   automation: Automation
   refetch: () => Promise<void>
   onEdit: () => void
+  /** Called after a run's conversation has been opened in the workspace — the
+   *  aux panel closes its mobile drawer here, which would otherwise cover the
+   *  conversation it just opened. */
+  onConversationOpened?: () => void
 }) {
   const t = useTranslations("Automations")
   const folders = useAppWorkspaceStore((s) => s.folders)
@@ -877,39 +1115,75 @@ function AutomationDetail({
   const config = automation.config ?? null
   const labels = config?.label_snapshot
   const configEntries = Object.entries(config?.config_values ?? {})
+  // `label_snapshot` freezes whatever the agent CALLED these when the
+  // automation was saved — deliberately, so the badges survive the agent being
+  // uninstalled. For an agent that hardcodes one language that also freezes the
+  // language, and for every automation saved before this existed. Resolve from
+  // the stable ids first, fall back to the frozen label, then to the raw id.
+  const vocabulary = useAgentVocabulary(automation.agent_type)
   const isSchedule = automation.trigger_kind === "schedule" && !!automation.cron
 
   return (
     <ScrollArea className="h-full">
-      <div className="@container mx-auto flex w-full max-w-3xl flex-col gap-4 p-4 sm:p-6">
-        <div className="flex items-start justify-between gap-3">
-          <div className="flex min-w-0 flex-col gap-1">
+      <div className="@container flex w-full flex-col gap-4 p-4">
+        {/* Title block: name + last-run status on the left, the enable toggle
+            on the right, then the primary actions on their own row. The actions
+            used to sit between the prompt and the run-history cards, where they
+            read as belonging to neither. */}
+        <div className="flex flex-col gap-3">
+          {/* Narrower than @md — the aux panel's tab, or a squeezed detail
+              pane — the name wraps onto a second line instead of losing its
+              end to an ellipsis, and the switch drops its visible word (its
+              own accessible name says the same) to leave the name the room. */}
+          <div className="flex items-start justify-between gap-3">
             <div className="flex min-w-0 items-center gap-2">
-              <h2 className="truncate text-lg font-semibold">
+              <h2
+                className="truncate text-lg font-semibold @max-md:line-clamp-2 @max-md:whitespace-normal @max-md:break-words"
+                title={automation.name}
+              >
                 {automation.name}
               </h2>
               <StatusChip status={automation.last_run_status} />
             </div>
+            <label className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
+              <span className="@max-md:sr-only">
+                {automation.enabled ? t("enabled") : t("statusDisabled")}
+              </span>
+              <Switch
+                checked={automation.enabled}
+                disabled={busy}
+                onCheckedChange={(v) =>
+                  run(() => automationSetEnabled(automation.id, v))
+                }
+                aria-label={t("enabled")}
+              />
+            </label>
           </div>
-          <label className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
-            {automation.enabled ? t("enabled") : t("statusDisabled")}
-            <Switch
-              checked={automation.enabled}
+          <div className="flex gap-2">
+            <Button
+              size="sm"
+              className="h-8 gap-1.5 rounded-4xl px-3.5 text-[0.8125rem]"
+              onClick={() => run(() => automationRunNow(automation.id))}
               disabled={busy}
-              onCheckedChange={(v) =>
-                run(() => automationSetEnabled(automation.id, v))
-              }
-              aria-label={t("enabled")}
-            />
-          </label>
+            >
+              <Play className="size-3.5" aria-hidden="true" />
+              {t("runNow")}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 gap-1.5 rounded-4xl px-3.5 text-[0.8125rem]"
+              onClick={onEdit}
+            >
+              <Pencil className="size-3.5" aria-hidden="true" />
+              {t("edit")}
+            </Button>
+          </div>
         </div>
 
-        <div className="flex flex-col gap-2">
-          <h3 className="text-[0.6875rem] font-medium uppercase tracking-wide text-muted-foreground">
-            {t("sectionSchedule")}
-          </h3>
-          <div className="grid grid-cols-1 gap-3 @sm:grid-cols-2 @xl:grid-cols-3">
-            <StatCard
+        <Section title={t("sectionSchedule")}>
+          <div className="grid grid-cols-1 gap-x-4 gap-y-4 @sm:grid-cols-2 @xl:grid-cols-3">
+            <StatItem
               icon={isSchedule ? <CalendarClock /> : <MousePointerClick />}
               label={t("trigger")}
             >
@@ -923,8 +1197,8 @@ function AutomationDetail({
               ) : (
                 t("manual")
               )}
-            </StatCard>
-            <StatCard
+            </StatItem>
+            <StatItem
               icon={
                 <AgentIcon
                   agentType={automation.agent_type}
@@ -936,38 +1210,49 @@ function AutomationDetail({
               <span className="block truncate">
                 {labels?.agent_label ?? automation.agent_type}
               </span>
-            </StatCard>
-            <StatCard icon={<Folder />} label={t("folder")}>
+            </StatItem>
+            <StatItem icon={<Folder />} label={t("folder")}>
               <span className="block truncate">
                 {labels?.folder_label ?? folderName}
               </span>
-            </StatCard>
-            <StatCard icon={<GitBranch />} label={t("isolation")}>
-              <span className="block">
-                {automation.isolation === "worktree_per_run"
-                  ? t("isolationWorktree")
-                  : t("isolationShared")}
-                {automation.isolation === "shared_in_root" &&
-                automation.branch ? (
-                  <span className="ml-1 font-mono text-xs text-muted-foreground">
-                    {automation.branch}
-                  </span>
-                ) : null}
-              </span>
-            </StatCard>
+            </StatItem>
+            {config?.action === "enqueue_task" ? (
+              // Isolation/branch never apply to enqueued tasks (the work-task
+              // engine mints the worktree); show what firing does instead.
+              <StatItem icon={<SquareKanban />} label={t("sectionAction")}>
+                {t("actionEnqueueTask")}
+              </StatItem>
+            ) : (
+              <StatItem icon={<GitBranch />} label={t("isolation")}>
+                <span className="block">
+                  {automation.isolation === "worktree_per_run"
+                    ? t("isolationWorktree")
+                    : t("isolationShared")}
+                  {automation.isolation === "shared_in_root" &&
+                  automation.branch ? (
+                    <span className="ml-1 font-mono text-xs text-muted-foreground">
+                      {automation.branch}
+                    </span>
+                  ) : null}
+                </span>
+              </StatItem>
+            )}
             {isSchedule ? (
-              <StatCard icon={<Clock />} label={t("nextRun")}>
+              <StatItem icon={<Clock />} label={t("nextRun")}>
                 {automation.next_run_at
                   ? new Date(automation.next_run_at).toLocaleString()
                   : "—"}
-              </StatCard>
+              </StatItem>
             ) : null}
             {config?.mode_id || configEntries.length > 0 ? (
-              <StatCard icon={<SlidersHorizontal />} label={t("config")}>
+              <StatItem icon={<SlidersHorizontal />} label={t("config")}>
                 <div className="flex flex-wrap gap-1">
                   {config?.mode_id ? (
                     <Badge variant="outline" className="text-[0.625rem]">
-                      {labels?.mode_label ?? config.mode_id}
+                      {vocabulary.modeLabel(
+                        config.mode_id,
+                        labels?.mode_label ?? config.mode_id
+                      )}
                     </Badge>
                   ) : null}
                   {configEntries.map(([k, v]) => (
@@ -976,39 +1261,30 @@ function AutomationDetail({
                       variant="outline"
                       className="text-[0.625rem]"
                     >
-                      {labels?.config_labels?.[k] ?? v}
+                      {vocabulary.configValueLabel(
+                        k,
+                        v,
+                        labels?.config_labels?.[k] ?? v
+                      )}
                     </Badge>
                   ))}
                 </div>
-              </StatCard>
+              </StatItem>
             ) : null}
           </div>
-        </div>
+        </Section>
 
-        <SectionCard title={t("sectionPrompt")}>
+        <Section title={t("sectionPrompt")}>
           <p className="whitespace-pre-wrap text-sm text-foreground/90">
             {config?.display_text || "—"}
           </p>
-        </SectionCard>
-
-        <div className="flex gap-2">
-          <Button
-            onClick={() => run(() => automationRunNow(automation.id))}
-            disabled={busy}
-          >
-            <Play className="size-3.5" aria-hidden="true" />
-            {t("runNow")}
-          </Button>
-          <Button variant="outline" onClick={onEdit}>
-            <Pencil className="size-3.5" aria-hidden="true" />
-            {t("edit")}
-          </Button>
-        </div>
+        </Section>
 
         <RunHistory
           key={automation.id}
           automation={automation}
           onChanged={refetch}
+          onConversationOpened={onConversationOpened}
         />
       </div>
     </ScrollArea>
@@ -1018,9 +1294,11 @@ function AutomationDetail({
 function RunHistory({
   automation,
   onChanged,
+  onConversationOpened,
 }: {
   automation: Automation
   onChanged: () => Promise<void>
+  onConversationOpened?: () => void
 }) {
   const t = useTranslations("Automations")
   const { openTab } = useTabActions()
@@ -1044,6 +1322,7 @@ function RunHistory({
   }, [automation.id])
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- loading flag for the fetch + subscription below
     setLoading(true)
     void load()
     let unsub: (() => void) | undefined
@@ -1076,6 +1355,7 @@ function RunHistory({
     if (r.conversation_id == null || folderId == null) return
     openConversations()
     openTab(folderId, r.conversation_id, automation.agent_type)
+    onConversationOpened?.()
   }
 
   const cancel = async (r: AutomationRun) => {
@@ -1089,29 +1369,30 @@ function RunHistory({
   }
 
   return (
-    <div className="flex flex-col gap-2">
-      <div className="flex items-center justify-between">
-        <span className="text-[0.6875rem] font-medium uppercase tracking-wide text-muted-foreground">
-          {t("runHistory")}
-        </span>
+    // A titled Section like the others: it used to be the one block on the page
+    // with no boundary at all, which over a background image read as loose text
+    // floating on the photo.
+    <Section
+      title={t("runHistory")}
+      action={
         <Button
           size="icon"
           variant="ghost"
-          className="h-6 w-6 text-muted-foreground"
+          className="-my-1 h-6 w-6 text-muted-foreground"
           onClick={() => void load()}
           title={t("refresh")}
           aria-label={t("refresh")}
         >
           <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
         </Button>
-      </div>
-
+      }
+    >
       {loading && runs.length === 0 ? (
-        <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
           <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
         </div>
       ) : runs.length === 0 ? (
-        <p className="py-4 text-xs text-muted-foreground">{t("noRuns")}</p>
+        <p className="text-xs text-muted-foreground">{t("noRuns")}</p>
       ) : (
         <ol className="flex flex-col">
           {runs.map((r, i) => (
@@ -1204,6 +1485,6 @@ function RunHistory({
           ))}
         </ol>
       )}
-    </div>
+    </Section>
   )
 }

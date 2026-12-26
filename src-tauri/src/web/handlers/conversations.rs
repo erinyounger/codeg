@@ -26,12 +26,16 @@ pub async fn list_all_conversations(
     Ok(Json(
         conv_commands::list_all_conversations_core(
             &state.db.conn,
-            params.folder_ids,
-            params.agent_type,
-            params.search,
-            params.sort_by,
-            params.status,
-            params.include_children.unwrap_or(false),
+            &state.emitter,
+            &state.chat_channel_manager,
+            conv_commands::ListAllConversationsOptions {
+                folder_ids: params.folder_ids,
+                agent_type: params.agent_type,
+                search: params.search,
+                sort_by: params.sort_by,
+                status: params.status,
+                include_children: params.include_children.unwrap_or(false),
+            },
         )
         .await?,
     ))
@@ -95,9 +99,11 @@ pub struct ListConversationsParams {
 }
 
 pub async fn list_conversations(
+    Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<ListConversationsParams>,
 ) -> Result<Json<Vec<ConversationSummary>>, AppCommandError> {
-    let result = conv_commands::list_conversations(
+    let result = conv_commands::list_conversations_core(
+        &state.db.conn,
         params.agent_type,
         params.search,
         params.sort_by,
@@ -115,9 +121,15 @@ pub struct GetConversationParams {
 }
 
 pub async fn get_conversation(
+    Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<GetConversationParams>,
 ) -> Result<Json<ConversationDetail>, AppCommandError> {
-    let result = conv_commands::get_conversation(params.agent_type, params.conversation_id).await?;
+    let result = conv_commands::get_conversation_core(
+        &state.db.conn,
+        params.agent_type,
+        params.conversation_id,
+    )
+    .await?;
     Ok(Json(result))
 }
 
@@ -125,6 +137,12 @@ pub async fn get_conversation(
 #[serde(rename_all = "camelCase")]
 pub struct GetFolderConversationParams {
     pub conversation_id: i32,
+    /// Optional turn-window selectors (mutually exclusive). Absent = legacy
+    /// full response.
+    #[serde(default)]
+    pub tail_turns: Option<usize>,
+    #[serde(default)]
+    pub from_index: Option<usize>,
 }
 
 pub async fn get_folder_conversation(
@@ -132,29 +150,79 @@ pub async fn get_folder_conversation(
     Json(params): Json<GetFolderConversationParams>,
 ) -> Result<Json<DbConversationDetail>, AppCommandError> {
     let db = &state.db;
+    let window = conv_commands::resolve_turn_window_req(params.tail_turns, params.from_index)?;
     let result = conv_commands::get_folder_conversation_with_live_core(
         &db.conn,
         &state.connection_manager,
         &state.chat_channel_manager,
         &state.emitter,
         params.conversation_id,
+        window,
     )
     .await?;
     Ok(Json(result))
 }
 
-pub async fn list_folders() -> Result<Json<Vec<FolderInfo>>, AppCommandError> {
-    let result = conv_commands::list_folders().await?;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetFolderConversationTurnsParams {
+    pub conversation_id: i32,
+    pub before_index: usize,
+    pub limit: usize,
+}
+
+pub async fn get_folder_conversation_turns(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<GetFolderConversationTurnsParams>,
+) -> Result<Json<ConversationTurnsPage>, AppCommandError> {
+    let result = conv_commands::get_folder_conversation_turns_core(
+        &state.db.conn,
+        params.conversation_id,
+        params.before_index,
+        params.limit,
+    )
+    .await?;
     Ok(Json(result))
 }
 
-pub async fn get_stats() -> Result<Json<AgentStats>, AppCommandError> {
-    let result = conv_commands::get_stats().await?;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetFolderConversationOutlineParams {
+    pub conversation_id: i32,
+    pub before_index: usize,
+}
+
+pub async fn get_folder_conversation_outline(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<GetFolderConversationOutlineParams>,
+) -> Result<Json<ConversationOutline>, AppCommandError> {
+    let result = conv_commands::get_folder_conversation_outline_core(
+        &state.db.conn,
+        params.conversation_id,
+        params.before_index,
+    )
+    .await?;
     Ok(Json(result))
 }
 
-pub async fn get_sidebar_data() -> Result<Json<SidebarData>, AppCommandError> {
-    let result = conv_commands::get_sidebar_data().await?;
+pub async fn list_folders(
+    Extension(state): Extension<Arc<AppState>>,
+) -> Result<Json<Vec<FolderInfo>>, AppCommandError> {
+    let result = conv_commands::list_folders_core(&state.db.conn).await?;
+    Ok(Json(result))
+}
+
+pub async fn get_stats(
+    Extension(state): Extension<Arc<AppState>>,
+) -> Result<Json<AgentStats>, AppCommandError> {
+    let result = conv_commands::get_stats_core(&state.db.conn).await?;
+    Ok(Json(result))
+}
+
+pub async fn get_sidebar_data(
+    Extension(state): Extension<Arc<AppState>>,
+) -> Result<Json<SidebarData>, AppCommandError> {
+    let result = conv_commands::get_sidebar_data_core(&state.db.conn).await?;
     Ok(Json(result))
 }
 
@@ -172,6 +240,7 @@ pub async fn import_local_conversations(
         conv_commands::import_local_conversations_core(
             &state.db.conn,
             &state.emitter,
+            &state.chat_channel_manager,
             params.folder_id,
         )
         .await?,
@@ -182,7 +251,12 @@ pub async fn scan_importable_sessions(
     Extension(state): Extension<Arc<AppState>>,
 ) -> Result<Json<ScanResult>, AppCommandError> {
     Ok(Json(
-        conv_commands::scan_importable_sessions_core(&state.db.conn, &state.emitter).await?,
+        conv_commands::scan_importable_sessions_core(
+            &state.db.conn,
+            &state.emitter,
+            &state.chat_channel_manager,
+        )
+        .await?,
     ))
 }
 
@@ -228,6 +302,76 @@ pub async fn create_conversation(
     .await?;
     conv_commands::emit_conversation_upsert(&state.emitter, &db.conn, result).await;
     Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAskConversationParams {
+    pub parent_conversation_id: i32,
+    pub folder_id: i32,
+    pub agent_type: AgentType,
+    pub title: Option<String>,
+}
+
+pub async fn create_ask_conversation(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<CreateAskConversationParams>,
+) -> Result<Json<conv_commands::AskConversationCreated>, AppCommandError> {
+    let created = conv_commands::create_ask_conversation_core(
+        &state.emitter,
+        &state.db.conn,
+        params.parent_conversation_id,
+        params.folder_id,
+        params.agent_type,
+        params.title,
+    )
+    .await?;
+    Ok(Json(created))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListAskConversationsParams {
+    pub parent_conversation_id: i32,
+}
+
+pub async fn list_ask_conversations(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<ListAskConversationsParams>,
+) -> Result<Json<Vec<DbConversationSummary>>, AppCommandError> {
+    let rows =
+        conv_commands::list_ask_conversations_core(&state.db.conn, params.parent_conversation_id)
+            .await?;
+    Ok(Json(rows))
+}
+
+pub async fn list_check_conversations(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<ListAskConversationsParams>,
+) -> Result<Json<Vec<DbConversationSummary>>, AppCommandError> {
+    let rows =
+        conv_commands::list_check_conversations_core(&state.db.conn, params.parent_conversation_id)
+            .await?;
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetachAskConversationParams {
+    pub conversation_id: i32,
+}
+
+pub async fn detach_ask_conversation(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<DetachAskConversationParams>,
+) -> Result<Json<()>, AppCommandError> {
+    conv_commands::detach_ask_conversation_core(
+        &state.emitter,
+        &state.db.conn,
+        params.conversation_id,
+    )
+    .await?;
+    Ok(Json(()))
 }
 
 #[derive(Deserialize)]
@@ -341,6 +485,27 @@ pub async fn update_conversation_pinned(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MarkConversationReadParams {
+    pub conversation_id: i32,
+    pub seen_turn_ended_at: i64,
+}
+
+pub async fn mark_conversation_read(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<MarkConversationReadParams>,
+) -> Result<Json<()>, AppCommandError> {
+    conv_commands::mark_conversation_read_core(
+        &state.db.conn,
+        &state.emitter,
+        params.conversation_id,
+        params.seen_turn_ended_at,
+    )
+    .await?;
+    Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeleteConversationParams {
     pub conversation_id: i32,
 }
@@ -352,8 +517,31 @@ pub async fn delete_conversation(
     conv_commands::delete_conversation_with_cleanup_core(
         &state.emitter,
         &state.db.conn,
+        &state.connection_manager,
         params.conversation_id,
     )
     .await?;
     Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveConversationsParams {
+    pub conversation_ids: Vec<i32>,
+    pub target_folder_id: i32,
+}
+
+pub async fn move_conversations(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<MoveConversationsParams>,
+) -> Result<Json<conv_commands::MoveConversationsResult>, AppCommandError> {
+    let result = conv_commands::move_conversations_core(
+        &state.emitter,
+        &state.db.conn,
+        &state.connection_manager,
+        params.conversation_ids,
+        params.target_folder_id,
+    )
+    .await?;
+    Ok(Json(result))
 }

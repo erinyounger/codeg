@@ -13,12 +13,32 @@ export interface ModelOptionGroup {
   options: SessionConfigSelectOptionInfo[]
 }
 
+// The id every agent codeg ships publishes its model selector under. ACP
+// reserves none, so this is a convention rather than a guarantee — the backend
+// pairs it with the `model` category for the same reason
+// (`connection.rs::is_model_config_option`).
+export const MODEL_CONFIG_OPTION_ID = "model"
+
 // Only the model picker groups by `/` prefix — never the mode picker or any
 // other agent config option. The backend ships the model option with
 // `id === "model"` and no category; Codex's approval-preset option uses
 // `category === "mode"`. Match on either signal so a future relabel stays safe.
 export function isModelConfigOption(option: SessionConfigOptionInfo): boolean {
-  return option.id === "model" || option.category === "model"
+  return option.id === MODEL_CONFIG_OPTION_ID || option.category === "model"
+}
+
+// Whether an option the agent lists AHEAD of its model selector is one the
+// model list can hang off — goose re-lists `model` for the `provider` it lists
+// first (#1504): anything but the mode and thought-level selectors, which never
+// decide which models are offered. The backend replays saved values in the
+// same order (`connection.rs::order_preferred_config_values`).
+export function scopesModelList(option: SessionConfigOptionInfo): boolean {
+  return (
+    !isModelConfigOption(option) &&
+    option.id !== "mode" &&
+    option.category !== "mode" &&
+    option.category !== "thought_level"
+  )
 }
 
 // The namespace before the FIRST "/", or `null` when there is no usable prefix

@@ -6,8 +6,15 @@ import { useTranslations } from "next-intl"
 import { useConnectionStore } from "@/contexts/acp-connections-context"
 import { useTabStore } from "@/contexts/tab-context"
 import { useConversationRuntimeStore } from "@/stores/conversation-runtime-store"
+import { ComposerUsageLimits } from "@/components/usage-limits/composer-usage-limits"
+import type { AgentType } from "@/lib/types"
 import { formatTokenCount } from "@/lib/token-format"
 import { formatContextWindowPercent } from "@/lib/context-window"
+import {
+  CACHE_HIT_RATE_DIGITS,
+  cacheHitRatio,
+  formatPercent,
+} from "@/lib/token-usage"
 import {
   Popover,
   PopoverContent,
@@ -25,8 +32,17 @@ const ICON_CIRCUMFERENCE = 2 * Math.PI * ICON_RADIUS
  * window comes from that tab's connection (`contextKey`), and the fallback /
  * token breakdown from that conversation's own runtime-store session stats — so
  * every loaded/tiled composer shows its own context, not the active one's.
+ *
+ * With `agentType`, the popover ends with the limits of the account that
+ * agent draws on — the session's own login's, once the backend bound it.
  */
-export function ComposerContextUsage({ tabId }: { tabId: string | null }) {
+export function ComposerContextUsage({
+  tabId,
+  agentType = null,
+}: {
+  tabId: string | null
+  agentType?: AgentType | null
+}) {
   const t = useTranslations("Folder.statusBar.tokens")
   const store = useConnectionStore()
   // This tab's own conversation → its per-conversation session stats, read
@@ -54,18 +70,34 @@ export function ComposerContextUsage({ tabId }: { tabId: string | null }) {
     },
     [store, tabId]
   )
-  const getConnSnapshot = useCallback(
-    () => (tabId ? store.getConnection(tabId) : undefined),
+  // The connection's `usage` alone, not the connection: the connection is a
+  // new object on every event a streaming reply brings, and reading it whole
+  // drew this ring and its popover again some forty times a second for figures
+  // that change once a turn or so.
+  const getUsageSnapshot = useCallback(
+    () => (tabId ? store.getConnection(tabId)?.usage : undefined),
     [store, tabId]
   )
-  const conn = useSyncExternalStore(
+  const liveUsage = useSyncExternalStore(
     subscribeConn,
-    getConnSnapshot,
-    getConnSnapshot
+    getUsageSnapshot,
+    getUsageSnapshot
+  )
+  // The usage report this session's own login draws on, when the backend
+  // bound one (a hook may have moved the agent off its configured account):
+  // the limits below are that login's.
+  const getUsageReportId = useCallback(
+    () => (tabId ? (store.getConnection(tabId)?.usageReportId ?? null) : null),
+    [store, tabId]
+  )
+  const usageReportId = useSyncExternalStore(
+    subscribeConn,
+    getUsageReportId,
+    getUsageReportId
   )
 
-  const rawLiveUsed = conn?.usage?.used ?? null
-  const rawLiveSize = conn?.usage?.size ?? null
+  const rawLiveUsed = liveUsage?.used ?? null
+  const rawLiveSize = liveUsage?.size ?? null
   // Treat live used=0 as "no data" so we fall back to sessionStats —
   // Claude Code sends used=0 for synthetic local commands (/context etc.)
   const liveContextUsed =
@@ -89,14 +121,29 @@ export function ComposerContextUsage({ tabId }: { tabId: string | null }) {
       ? null
       : Math.max(0, Math.min(100, contextPercentRaw))
   const hasContext = contextPercent != null
-  const hasUsage = usage != null
+  // All-zero counters are "nobody said", not "nothing was spent" — the same
+  // judgement the cache rows below already make, applied to the whole section.
+  // A session that produced replies cannot have cost zero tokens; qoder zeroes
+  // every counter for its own hosted models (see `QODER_EXPOSE_TOKEN_USAGE` in
+  // the registry), and a breakdown of zeros reads as a broken counter. Those
+  // sessions still light the ring — qoder states its occupancy separately, as
+  // a ratio that survives the redaction.
+  const hasUsage =
+    usage != null &&
+    usage.input_tokens +
+      usage.output_tokens +
+      usage.cache_creation_input_tokens +
+      usage.cache_read_input_tokens >
+      0
   const fallbackTotal = hasUsage
     ? usage.input_tokens +
       usage.output_tokens +
       usage.cache_creation_input_tokens +
       usage.cache_read_input_tokens
     : null
-  const total = sessionStats?.total_tokens ?? fallbackTotal
+  const reportedTotal = sessionStats?.total_tokens
+  const total =
+    reportedTotal != null && reportedTotal > 0 ? reportedTotal : fallbackTotal
 
   const dashOffset = ICON_CIRCUMFERENCE * (1 - (contextPercent ?? 0) / 100)
 
@@ -117,6 +164,27 @@ export function ComposerContextUsage({ tabId }: { tabId: string | null }) {
   }
 
   const hasTokenSection = rows.length > 0
+
+  // Cache hit rate, by the dashboard's definition (one shared `cacheHitRatio`,
+  // so the popover and the Token Usage page can never disagree about what the
+  // number means): cache reads over everything that entered as context.
+  //
+  // Gated on the session having ANY cache activity. Plenty of backends — a
+  // self-hosted OpenAI-compatible endpoint above all — report no cache counters
+  // at all, and codeg cannot tell "the cache did nothing" from "nobody said".
+  // Rendering a confident `0.0%` for the latter is worse than rendering
+  // nothing. A session with writes but no reads yet is genuinely 0% and still
+  // shows.
+  const hasCacheActivity =
+    hasUsage &&
+    usage.cache_read_input_tokens + usage.cache_creation_input_tokens > 0
+  const cacheHit = hasCacheActivity
+    ? cacheHitRatio(
+        usage.input_tokens,
+        usage.cache_creation_input_tokens,
+        usage.cache_read_input_tokens
+      )
+    : null
 
   if (!hasContext && !hasTokenSection) return null
 
@@ -179,32 +247,53 @@ export function ComposerContextUsage({ tabId }: { tabId: string | null }) {
         </button>
       </PopoverTrigger>
       <PopoverContent side="top" align="end" className="w-56 gap-2 p-3 text-xs">
-        {hasContext ? (
+        {hasContext || cacheHit != null ? (
           <div
             className={`space-y-1 ${
               hasUsage ? "mb-0.5 border-b border-border pb-0.5" : ""
             }`}
           >
-            <div className="flex items-center justify-between gap-2 text-xs font-medium whitespace-nowrap">
-              <span>{t("contextWindow")}</span>
-              <span className="tabular-nums shrink-0">
-                {formatContextWindowPercent(contextPercent)}
-              </span>
-            </div>
-            <div className="relative h-1.5 overflow-hidden rounded-full bg-muted">
-              <div
-                className="absolute inset-y-0 left-0 bg-foreground/70"
-                style={{ width: `${contextPercent ?? 0}%` }}
-              />
-            </div>
-            <div className="flex items-center justify-between text-xs leading-none text-muted-foreground">
-              <span>{t("usedMax")}</span>
-              <span className="tabular-nums">
-                {contextUsed == null || contextMax == null
-                  ? "--"
-                  : `${formatTokenCount(contextUsed)} / ${formatTokenCount(contextMax)}`}
-              </span>
-            </div>
+            {hasContext ? (
+              <>
+                <div className="flex items-center justify-between gap-2 text-xs font-medium whitespace-nowrap">
+                  <span>{t("contextWindow")}</span>
+                  <span className="tabular-nums shrink-0">
+                    {formatContextWindowPercent(contextPercent)}
+                  </span>
+                </div>
+                <div className="relative h-1.5 overflow-hidden rounded-4xl bg-muted">
+                  <div
+                    className="absolute inset-y-0 left-0 bg-foreground/70"
+                    style={{ width: `${contextPercent ?? 0}%` }}
+                  />
+                </div>
+                {/* Dropped entirely rather than shown as "--": an agent can
+                    state its occupancy as a percentage without ever naming the
+                    two token counts behind it (qoder does exactly that once it
+                    has redacted them), and a labelled row with nothing in it
+                    reads as a figure that failed to load rather than one that
+                    was never reported. */}
+                {contextUsed != null && contextMax != null ? (
+                  <div className="flex items-center justify-between text-xs leading-none text-muted-foreground">
+                    <span>{t("usedMax")}</span>
+                    <span className="tabular-nums">
+                      {`${formatTokenCount(contextUsed)} / ${formatTokenCount(contextMax)}`}
+                    </span>
+                  </div>
+                ) : null}
+              </>
+            ) : null}
+            {/* Sits with the context figures rather than under the token
+                breakdown: it is a ratio, not a count, and a rule of its own
+                above it only fenced off a single line. */}
+            {cacheHit != null ? (
+              <div className="flex items-center justify-between gap-2 text-xs leading-none text-muted-foreground">
+                <span className="whitespace-nowrap">{t("cacheHit")}</span>
+                <span className="tabular-nums shrink-0">
+                  {formatPercent(cacheHit, CACHE_HIT_RATE_DIGITS)}
+                </span>
+              </div>
+            ) : null}
           </div>
         ) : null}
         {hasTokenSection ? (
@@ -230,6 +319,9 @@ export function ComposerContextUsage({ tabId }: { tabId: string | null }) {
               ))}
             </div>
           </>
+        ) : null}
+        {agentType ? (
+          <ComposerUsageLimits agentType={agentType} reportId={usageReportId} />
         ) : null}
       </PopoverContent>
     </Popover>

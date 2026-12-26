@@ -1,10 +1,20 @@
 pub mod auth;
-pub mod event_bridge;
+pub mod browser_bridge;
+pub mod browser_tunnel;
+pub mod compression;
+pub mod device_groups;
+pub mod direct_devices;
+pub mod direct_pairing;
+pub use codeg_core::web::event_bridge;
 pub mod handlers;
 pub mod port_probe;
+pub mod proxy_auth;
+pub mod relay_guard;
 pub mod router;
+pub mod runtime;
 pub mod shutdown;
 pub mod socket_inherit;
+pub use codeg_core::web::upload_limit;
 pub mod ws;
 pub mod ws_attach;
 
@@ -27,7 +37,25 @@ use crate::db::service::app_metadata_service;
 const WEB_SERVICE_TOKEN_KEY: &str = "web_service_token";
 const WEB_SERVICE_PORT_KEY: &str = "web_service_port";
 const WEB_SERVICE_AUTO_START_KEY: &str = "web_service_auto_start";
+const WEB_SERVICE_HOST_KEY: &str = "web_service_host";
 pub const DEFAULT_WEB_SERVICE_PORT: u16 = 3080;
+/// Wildcard bind: every interface, so the service is reachable from the LAN.
+pub const DEFAULT_WEB_SERVICE_HOST: &str = "0.0.0.0";
+/// The bind hosts the desktop web service may be configured with. A closed
+/// set rather than free text: the settings page offers exactly these, and a
+/// loopback-only bind (`127.0.0.1`, e.g. behind a reverse proxy or Tailscale
+/// Serve) is the one alternative to the LAN-wide default worth naming. The
+/// standalone `codeg-server` keeps taking any host from `CODEG_HOST`.
+pub const WEB_SERVICE_HOST_CANDIDATES: &[&str] = &[DEFAULT_WEB_SERVICE_HOST, "127.0.0.1"];
+
+/// One of [`WEB_SERVICE_HOST_CANDIDATES`], or `None` for anything else.
+fn normalize_web_service_host(raw: &str) -> Option<&'static str> {
+    let raw = raw.trim();
+    WEB_SERVICE_HOST_CANDIDATES
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == raw)
+}
 
 pub struct WebServerState {
     handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -100,6 +128,10 @@ pub struct WebServerInfo {
     pub port: u16,
     pub token: String,
     pub addresses: Vec<String>,
+    /// The address the listener is bound to (`0.0.0.0` for every interface,
+    /// `127.0.0.1` for this machine only), so a UI can say how far the
+    /// service reaches without inferring it from `addresses`.
+    pub bind_host: String,
 }
 
 pub fn generate_random_token() -> String {
@@ -189,12 +221,44 @@ async fn resolve_web_service_port(
     Ok(port)
 }
 
+/// Resolve the desktop bind host: an explicit override (which must be one of
+/// [`WEB_SERVICE_HOST_CANDIDATES`]), else the saved choice, else the wildcard
+/// default. A saved value outside the set (hand-edited database) falls back to
+/// the default instead of failing every start, auto-start included.
+/// Desktop only: `codeg-server` binds whatever `CODEG_HOST` names.
+#[cfg(any(feature = "tauri-runtime", test))]
+async fn resolve_web_service_host(
+    conn: &DatabaseConnection,
+    override_host: Option<String>,
+) -> Result<&'static str, AppCommandError> {
+    if let Some(raw) = override_host {
+        return normalize_web_service_host(&raw).ok_or_else(|| unsupported_host_error(&raw));
+    }
+    let saved = app_metadata_service::get_value(conn, WEB_SERVICE_HOST_KEY)
+        .await
+        .map_err(AppCommandError::from)?;
+    Ok(saved
+        .as_deref()
+        .and_then(normalize_web_service_host)
+        .unwrap_or(DEFAULT_WEB_SERVICE_HOST))
+}
+
+fn unsupported_host_error(raw: &str) -> AppCommandError {
+    AppCommandError::new(AppErrorCode::InvalidInput, ERR_INVALID_ADDRESS)
+        .with_detail(format!("unsupported bind host: {raw}"))
+}
+
 /// Persist token and port atomically so a partial failure cannot leave
 /// `app_metadata` in a mixed old/new state.
+///
+/// `host` is written only when given — the desktop start path, whose host is
+/// always one of [`WEB_SERVICE_HOST_CANDIDATES`] — so a later start without
+/// one (the status-bar toggle, auto-start) binds what this one did.
 async fn persist_web_service_config(
     conn: &DatabaseConnection,
     token: &str,
     port: u16,
+    host: Option<&'static str>,
 ) -> Result<(), AppCommandError> {
     // Own the values so the inner future is 'static (required by transaction).
     let token_owned = token.to_string();
@@ -207,6 +271,11 @@ async fn persist_web_service_config(
             app_metadata_service::upsert_value(txn, WEB_SERVICE_PORT_KEY, &port_str)
                 .await
                 .map_err(AppCommandError::from)?;
+            if let Some(host) = host {
+                app_metadata_service::upsert_value(txn, WEB_SERVICE_HOST_KEY, host)
+                    .await
+                    .map_err(AppCommandError::from)?;
+            }
             Ok(())
         })
     })
@@ -232,7 +301,17 @@ fn parse_bool_metadata(value: Option<String>) -> bool {
 pub struct WebServiceConfig {
     pub token: Option<String>,
     pub port: Option<u16>,
+    /// Whether direct access was left running, so the next launch brings it
+    /// back. Not a setting: written only by the person's own start and stop
+    /// ([`remember_web_service_running`]); an update ignores it.
+    #[serde(default)]
     pub auto_start: bool,
+    /// Desktop bind host, one of [`WEB_SERVICE_HOST_CANDIDATES`]. `None` on
+    /// load means "never chosen" (the default applies); `None` on update
+    /// leaves the saved choice alone, so a client that predates the field
+    /// cannot reset it.
+    #[serde(default)]
+    pub host: Option<String>,
 }
 
 pub async fn load_web_service_config(
@@ -251,10 +330,17 @@ pub async fn load_web_service_config(
             .await
             .map_err(AppCommandError::from)?,
     );
+    let host = app_metadata_service::get_value(conn, WEB_SERVICE_HOST_KEY)
+        .await
+        .map_err(AppCommandError::from)?
+        .as_deref()
+        .and_then(normalize_web_service_host)
+        .map(str::to_string);
     Ok(WebServiceConfig {
         token: token.filter(|value| !value.trim().is_empty()),
         port,
         auto_start,
+        host,
     })
 }
 
@@ -264,8 +350,13 @@ pub async fn update_web_service_config_core(
 ) -> Result<WebServiceConfig, AppCommandError> {
     let token = config.token.unwrap_or_default().trim().to_string();
     let port = config.port.unwrap_or(DEFAULT_WEB_SERVICE_PORT);
-    let auto_start = if config.auto_start { "true" } else { "false" }.to_string();
     let port_str = port.to_string();
+    let host = match config.host {
+        Some(raw) => {
+            Some(normalize_web_service_host(&raw).ok_or_else(|| unsupported_host_error(&raw))?)
+        }
+        None => None,
+    };
 
     conn.transaction::<_, (), AppCommandError>(move |txn| {
         Box::pin(async move {
@@ -275,9 +366,11 @@ pub async fn update_web_service_config_core(
             app_metadata_service::upsert_value(txn, WEB_SERVICE_PORT_KEY, &port_str)
                 .await
                 .map_err(AppCommandError::from)?;
-            app_metadata_service::upsert_value(txn, WEB_SERVICE_AUTO_START_KEY, &auto_start)
-                .await
-                .map_err(AppCommandError::from)?;
+            if let Some(host) = host {
+                app_metadata_service::upsert_value(txn, WEB_SERVICE_HOST_KEY, host)
+                    .await
+                    .map_err(AppCommandError::from)?;
+            }
             Ok(())
         })
     })
@@ -291,6 +384,20 @@ pub async fn update_web_service_config_core(
     })?;
 
     load_web_service_config(conn).await
+}
+
+/// Records whether direct access was left running (`auto_start`), so the
+/// next launch brings it back as it was. Called only where the person
+/// starts or stops it: the launch-time start and the app-exit stop leave
+/// the record alone. A failure is logged, not returned: the service itself
+/// did start or stop.
+pub(crate) async fn remember_web_service_running(conn: &DatabaseConnection, running: bool) {
+    let value = if running { "true" } else { "false" };
+    if let Err(err) =
+        app_metadata_service::upsert_value(conn, WEB_SERVICE_AUTO_START_KEY, value).await
+    {
+        tracing::warn!("[WEB] could not remember whether direct access is on: {err}");
+    }
 }
 
 /// Stable i18n-key prefixes — the frontend maps these to localized text.
@@ -538,20 +645,8 @@ pub(crate) async fn do_start_web_server_with_state(
     let host = host.unwrap_or_else(|| "0.0.0.0".to_string());
     let token = resolve_web_service_token(&app_state.db.conn, token).await?;
 
-    // Validate the upload-quota strict-mode posture before any I/O. A
-    // misconfigured env var must surface as a clean `AppCommandError`
-    // on the desktop — the standalone server's process-exit path is
-    // wrong here because that would take down the whole webview app
-    // (and the persisted web-service config would survive the crash,
-    // re-tripping on every relaunch).
-    handlers::files::log_upload_quota_config_at_startup();
-    if let Err(err) = handlers::files::validate_upload_quota_config() {
-        return Err(AppCommandError::new(
-            AppErrorCode::InvalidInput,
-            "Upload quota configuration is invalid",
-        )
-        .with_detail(err.to_string()));
-    }
+    // Validate the upload-quota strict-mode posture before any I/O.
+    runtime::validate_upload_quota()?;
 
     let addr: SocketAddr =
         format!("{}:{}", host, port)
@@ -577,7 +672,7 @@ pub(crate) async fn do_start_web_server_with_state(
     // mode check, so a misconfiguration doesn't overwrite saved state
     // and lock the desktop into a permanent "Web service won't start"
     // loop.
-    persist_web_service_config(&app_state.db.conn, &token, port).await?;
+    persist_web_service_config(&app_state.db.conn, &token, port, None).await?;
 
     // Reset before any handler subscribes, so a leftover signal from the
     // previous cycle cannot make a new handler exit immediately.
@@ -600,10 +695,17 @@ pub(crate) async fn do_start_web_server_with_state(
     // Advertise the IP the socket is actually bound to, not the raw config.
     let advertised_host = advertise_host(local_addr, &host);
     tracing::info!("[WEB] Starting web server on {}", addr);
+    configure_browser_bridge(&advertised_host, actual_port);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
-        let serve = axum::serve(listener, router).with_graceful_shutdown(async move {
+        // The peer address reaches the handlers (`ConnectInfo`): direct
+        // pairing shows it and limits failed attempts by it.
+        let serve = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
             let _ = shutdown_rx.await;
         });
         if let Err(e) = serve.await {
@@ -624,10 +726,61 @@ pub(crate) async fn do_start_web_server_with_state(
         port: actual_port,
         token,
         addresses,
+        bind_host: advertised_host,
     })
 }
 
+/// Bridge listeners follow the web service: the address its socket is
+/// actually bound to (so a `localhost` that resolves to two families lands
+/// on the same one), the ports after its own unless `CODEG_BRIDGE_PORTS`
+/// says otherwise — or no port of its own at all when
+/// `CODEG_BRIDGE_HOST_PATTERN` names the targets by hostname.
+fn configure_browser_bridge(bind_host: &str, port: u16) {
+    let config = browser_bridge::BridgeConfig::from_env(bind_host, port);
+    match &config {
+        Some(config) => tracing::info!(
+            "[WEB] Port bridge for dev servers: {}",
+            describe_bridge(config)
+        ),
+        None => tracing::info!("[WEB] Port bridge for dev servers: {}", BRIDGE_OFF),
+    }
+    browser_bridge::configure(config);
+}
+
+/// What the startup log says when no bridge is configured. Both switches can
+/// be the reason: either turns it off, and an unreadable value in either does
+/// too rather than fall back to a default the operator did not write.
+pub const BRIDGE_OFF: &str = "off (CODEG_BRIDGE_PORTS / CODEG_BRIDGE_HOST_PATTERN)";
+
+/// How the bridge puts a dev server in front of the browser, for the log.
+pub fn describe_bridge(config: &browser_bridge::BridgeConfig) -> String {
+    match &config.host_pattern {
+        Some(pattern) => format!(
+            "hostnames {} on this port (CODEG_BRIDGE_HOST_PATTERN)",
+            pattern.to_text()
+        ),
+        None => format!(
+            "ports {} (CODEG_BRIDGE_PORTS)",
+            describe_ports(&config.ports)
+        ),
+    }
+}
+
+/// `3081-3090` for a contiguous pool, the list otherwise, `any free port` for `0`.
+pub fn describe_ports(ports: &[u16]) -> String {
+    if ports == [0] {
+        return "any free port".to_string();
+    }
+    let contiguous = ports.windows(2).all(|w| w[1] == w[0] + 1);
+    match (ports.first(), ports.last()) {
+        (Some(first), Some(last)) if contiguous && ports.len() > 2 => format!("{first}-{last}"),
+        _ => ports.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", "),
+    }
+}
+
 pub(crate) async fn do_stop_web_server(state: &WebServerState) {
+    // The bridge listeners belong to this web service: no API, no grants.
+    browser_bridge::configure(None);
     let handle_opt = state.handle.lock().unwrap().take();
     let shutdown_tx = state.shutdown_tx.lock().unwrap().take();
 
@@ -677,7 +830,23 @@ pub(crate) fn do_get_web_server_status(state: &WebServerState) -> Option<WebServ
         port,
         token,
         addresses,
+        bind_host: host,
     })
+}
+
+/// The direct-access listener as it is now, `None` while it is off. The
+/// desktop's real [`WebServerState`] is the one Tauri manages (the one in
+/// [`AppState`] only stands in for it there); codeg-server's is in
+/// [`AppState`].
+pub(crate) fn direct_access_info(state: &AppState) -> Option<WebServerInfo> {
+    #[cfg(feature = "tauri-runtime")]
+    if let event_bridge::EventEmitter::Tauri(app) = &state.emitter {
+        use tauri::Manager;
+        if let Some(server) = app.try_state::<WebServerState>() {
+            return do_get_web_server_status(&server);
+        }
+    }
+    do_get_web_server_status(&state.web_server_state)
 }
 
 /// Probe whether the configured port (or `override_port`) is currently
@@ -703,9 +872,9 @@ pub(crate) async fn do_start_web_server_tauri(
     host: Option<String>,
     token: Option<String>,
 ) -> Result<WebServerInfo, AppCommandError> {
-    // In Tauri mode, we still need to start via the legacy path because
-    // the full AppState isn't easily available from tauri::State here.
-    // The embedded web server uses Tauri's resource directory for static files.
+    // The router runs on the shared runtime (`runtime::SharedWebRuntime`);
+    // what this adds is the listener, the token and the sticky shutdown
+    // signal, all of them the web service's alone.
     use tauri::Manager;
 
     let ws = state;
@@ -721,20 +890,14 @@ pub(crate) async fn do_start_web_server_tauri(
 
     let db = app.state::<crate::db::AppDatabase>();
     let port_val = resolve_web_service_port(&db.conn, port).await?;
-    let host_val = host.unwrap_or_else(|| "0.0.0.0".to_string());
+    let host_val = resolve_web_service_host(&db.conn, host).await?;
     let token = resolve_web_service_token(&db.conn, token).await?;
 
-    // Same strict-mode validation as `do_start_web_server_with_state`:
-    // run before any I/O so a misconfiguration cleanly fails the toggle
-    // instead of taking the desktop down.
-    handlers::files::log_upload_quota_config_at_startup();
-    if let Err(err) = handlers::files::validate_upload_quota_config() {
-        return Err(AppCommandError::new(
-            AppErrorCode::InvalidInput,
-            "Upload quota configuration is invalid",
-        )
-        .with_detail(err.to_string()));
-    }
+    // The port-independent half, shared with the relay: built (and the
+    // upload-quota settings checked) the first time either needs it, before
+    // any I/O here, so a misconfiguration cleanly fails the toggle instead of
+    // taking the desktop down.
+    let shared = runtime::ensure_shared_web_runtime_tauri(&app).await?;
 
     let addr: SocketAddr =
         format!("{}:{}", host_val, port_val)
@@ -756,114 +919,41 @@ pub(crate) async fn do_start_web_server_tauri(
     // Persist only after a successful bind AND strict-mode validation,
     // so a misconfiguration doesn't lock the desktop into a permanent
     // "Web service won't start" loop.
-    persist_web_service_config(&db.conn, &token, port_val).await?;
-
-    let static_dir = find_static_dir_tauri(&app);
-
-    // Build AppState for the router
-    let app_state = Arc::new(AppState {
-        db: crate::db::AppDatabase {
-            conn: app.state::<crate::db::AppDatabase>().conn.clone(),
-        },
-        connection_manager: (*app.state::<crate::acp::manager::ConnectionManager>()).clone_ref(),
-        terminal_manager: (*app.state::<crate::terminal::manager::TerminalManager>()).clone_ref(),
-        event_broadcaster: app
-            .state::<Arc<crate::web::event_bridge::WebEventBroadcaster>>()
-            .inner()
-            .clone(),
-        // Reuse the same bus the Tauri webview & subscribers read from.
-        acp_event_bus: app
-            .state::<Arc<crate::acp::InternalEventBus>>()
-            .inner()
-            .clone(),
-        emitter: crate::web::event_bridge::EventEmitter::Tauri(app.clone()),
-        // Resolve through the effective data dir so a custom
-        // `CODEG_DATA_DIR` reaches the credential helper and any HTTP
-        // handler that reads `state.data_dir`.
-        data_dir: crate::paths::resolve_effective_data_dir(
-            &app.path().app_data_dir().unwrap_or_default(),
-        ),
-        web_server_state: WebServerState::new(), // placeholder; not used by handlers
-        chat_channel_manager: crate::app_state::default_chat_channel_manager(),
-        workspace_transfer: app
-            .try_state::<Arc<crate::workspace_transfer::WorkspaceTransferManager>>()
-            .map(|state| state.inner().clone())
-            .unwrap_or_else(|| {
-                Arc::new(crate::workspace_transfer::WorkspaceTransferManager::new_from_env())
-            }),
-        // Reuse the same handle the Tauri-mode subscriber writes to so HTTP
-        // and webview readers see the identical snapshot.
-        pet_state: app
-            .state::<crate::pet_state_mapper::PetStateHandle>()
-            .inner()
-            .clone(),
-        // Reuse the live broker / token registry / socket path from the
-        // Tauri-managed state so HTTP-side delegation commands target the
-        // same listener the desktop process is already running.
-        delegation_broker: app
-            .state::<Arc<crate::acp::delegation::broker::DelegationBroker>>()
-            .inner()
-            .clone(),
-        delegation_tokens: app
-            .state::<Arc<crate::acp::delegation::listener::TokenRegistry>>()
-            .inner()
-            .clone(),
-        delegation_socket_path: app
-            .state::<crate::commands::delegation::DelegationSocketPath>()
-            .0
-            .clone(),
-        // Reuse the same live-feedback config handle the desktop MCP injection
-        // reads, so HTTP-side feedback settings target the identical flag.
-        feedback_config: app
-            .state::<crate::acp::feedback::FeedbackRuntimeConfig>()
-            .inner()
-            .clone(),
-        // Reuse the same ask-user-question config handle the desktop MCP
-        // injection reads, so HTTP-side question settings target the same flag.
-        question_config: app
-            .state::<crate::acp::question::QuestionRuntimeConfig>()
-            .inner()
-            .clone(),
-        // Reuse the same get-session-info config handle the desktop MCP injection
-        // reads, so HTTP-side session-info settings target the same flag.
-        session_info_config: app
-            .state::<crate::acp::session_info::SessionInfoRuntimeConfig>()
-            .inner()
-            .clone(),
-        system_op_lock: crate::app_state::default_system_op_lock(),
-        // Reuse the same handle the desktop `app_update` commands write to so
-        // HTTP and webview readers see the identical update snapshot.
-        update_state: app
-            .state::<crate::update::AppUpdateStateHandle>()
-            .inner()
-            .clone(),
-    });
+    persist_web_service_config(&db.conn, &token, port_val, Some(host_val)).await?;
 
     // See do_start_web_server_with_state for rationale on the reset.
     ws.shutdown_signal.reset();
     let shutdown_signal = ws.shutdown_signal.clone();
 
-    // Sweep abandoned upload staging files. See the matching call in
-    // `do_start_web_server_with_state` for rationale. Quota log/validate
-    // already ran earlier in this function before the bind.
-    handlers::files::purge_upload_staging().await;
+    // Codeg Web's SRN sign-in for this service's browsers: the same three
+    // variables as codeg-server, read when the service first starts, and its
+    // key in the keychain (`srn-web-key`). Its own Web client — never the
+    // desktop's, whose sign-in this does not touch.
+    crate::srn::web::start_for_desktop(&shared.state.db.conn);
 
     let router = router::build_router(
-        app_state,
+        shared.state.clone(),
         token.clone(),
-        static_dir,
+        shared.static_dir.clone(),
         shutdown_signal.clone(),
     );
 
     let local_addr = listener.local_addr().ok();
     let actual_port = local_addr.map(|a| a.port()).unwrap_or(port_val);
     // Advertise the IP the socket is actually bound to, not the raw config.
-    let advertised_host = advertise_host(local_addr, &host_val);
+    let advertised_host = advertise_host(local_addr, host_val);
     tracing::info!("[WEB] Starting web server on {}", addr);
+    configure_browser_bridge(&advertised_host, actual_port);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
-        let serve = axum::serve(listener, router).with_graceful_shutdown(async move {
+        // The peer address reaches the handlers (`ConnectInfo`): direct
+        // pairing shows it and limits failed attempts by it.
+        let serve = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
             let _ = shutdown_rx.await;
         });
         if let Err(e) = serve.await {
@@ -878,13 +968,27 @@ pub(crate) async fn do_start_web_server_tauri(
     *ws.host.lock().unwrap() = advertised_host.clone();
     // running already true from compare_exchange; disarm guard so it doesn't flip back.
     guard.disarm();
+    // One place for every desktop start: the Settings command, the status-bar
+    // toggle and auto-start at launch all come through here. At launch no
+    // webview is listening yet; each one reads the status when it mounts.
+    emit_web_service_status_changed(&app, true);
 
     let addresses = addresses_for_bind(&advertised_host, actual_port);
     Ok(WebServerInfo {
         port: actual_port,
         token,
         addresses,
+        bind_host: advertised_host,
     })
+}
+
+#[cfg(feature = "tauri-runtime")]
+fn emit_web_service_status_changed(app: &tauri::AppHandle, running: bool) {
+    event_bridge::emit_event(
+        &event_bridge::EventEmitter::from_app(app),
+        event_bridge::WEB_SERVICE_STATUS_CHANGED_EVENT,
+        event_bridge::WebServiceStatusChanged { running },
+    );
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -892,19 +996,29 @@ pub(crate) async fn do_start_web_server_tauri(
 pub async fn start_web_server(
     app: tauri::AppHandle,
     state: tauri::State<'_, WebServerState>,
+    db: tauri::State<'_, crate::db::AppDatabase>,
     port: Option<u16>,
     host: Option<String>,
     token: Option<String>,
 ) -> Result<WebServerInfo, AppCommandError> {
-    do_start_web_server_tauri(app, &state, port, host, token).await
+    let info = do_start_web_server_tauri(app, &state, port, host, token).await?;
+    remember_web_service_running(&db.conn, true).await;
+    Ok(info)
 }
 
 #[cfg(feature = "tauri-runtime")]
 #[tauri::command]
 pub async fn stop_web_server(
+    app: tauri::AppHandle,
     state: tauri::State<'_, WebServerState>,
+    db: tauri::State<'_, crate::db::AppDatabase>,
 ) -> Result<(), AppCommandError> {
     do_stop_web_server(&state).await;
+    remember_web_service_running(&db.conn, false).await;
+    // After the listener is released, so a window reacting to this already
+    // finds the service gone. (The app-exit stop does not announce: nothing
+    // is left to listen.)
+    emit_web_service_status_changed(&app, false);
     Ok(())
 }
 
@@ -914,6 +1028,14 @@ pub async fn get_web_server_status(
     state: tauri::State<'_, WebServerState>,
 ) -> Result<Option<WebServerInfo>, AppCommandError> {
     Ok(do_get_web_server_status(&state))
+}
+
+/// Browsers connected through direct access right now (live `/ws/events`
+/// sockets on the web service; relay tunnels are not counted).
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn web_service_online_clients() -> Result<ws::DirectClients, AppCommandError> {
+    Ok(ws::direct_clients())
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -1056,5 +1178,147 @@ mod local_address_tests {
             assert!(addr.ends_with(&format!(":{port}")), "bad port: {addr}");
             assert!(seen.insert(addr.clone()), "duplicate address: {addr}");
         }
+    }
+}
+
+#[cfg(test)]
+mod web_service_host_tests {
+    use super::{
+        load_web_service_config, persist_web_service_config, remember_web_service_running,
+        resolve_web_service_host, update_web_service_config_core, WebServiceConfig,
+        DEFAULT_WEB_SERVICE_HOST, ERR_INVALID_ADDRESS, WEB_SERVICE_HOST_KEY,
+    };
+    use crate::db::service::app_metadata_service;
+    use crate::db::test_helpers::fresh_in_memory_db;
+
+    fn config(host: Option<&str>) -> WebServiceConfig {
+        WebServiceConfig {
+            token: Some("tok".into()),
+            port: Some(3080),
+            auto_start: false,
+            host: host.map(str::to_string),
+        }
+    }
+
+    #[tokio::test]
+    async fn host_defaults_to_wildcard_and_follows_the_saved_choice() {
+        let db = fresh_in_memory_db().await;
+        assert_eq!(
+            resolve_web_service_host(&db.conn, None).await.unwrap(),
+            DEFAULT_WEB_SERVICE_HOST
+        );
+        assert_eq!(load_web_service_config(&db.conn).await.unwrap().host, None);
+
+        let saved = update_web_service_config_core(&db.conn, config(Some(" 127.0.0.1 ")))
+            .await
+            .unwrap();
+        assert_eq!(saved.host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(
+            resolve_web_service_host(&db.conn, None).await.unwrap(),
+            "127.0.0.1"
+        );
+        // An explicit override wins over the saved choice.
+        assert_eq!(
+            resolve_web_service_host(&db.conn, Some("0.0.0.0".into()))
+                .await
+                .unwrap(),
+            "0.0.0.0"
+        );
+    }
+
+    /// A client that predates the field sends no `host`; that must not reset
+    /// a loopback-only choice back to every interface.
+    #[tokio::test]
+    async fn update_without_host_keeps_the_saved_choice() {
+        let db = fresh_in_memory_db().await;
+        update_web_service_config_core(&db.conn, config(Some("127.0.0.1")))
+            .await
+            .unwrap();
+        let wire: WebServiceConfig = serde_json::from_value(serde_json::json!({
+            "token": null,
+            "port": 3080,
+        }))
+        .unwrap();
+        let saved = update_web_service_config_core(&db.conn, wire)
+            .await
+            .unwrap();
+        assert_eq!(saved.host.as_deref(), Some("127.0.0.1"));
+    }
+
+    /// Whether direct access comes back at launch follows the last start or
+    /// stop, never a settings update (whatever `autoStart` it carries).
+    #[tokio::test]
+    async fn only_a_start_or_stop_records_whether_direct_access_comes_back() {
+        let db = fresh_in_memory_db().await;
+        assert!(!load_web_service_config(&db.conn).await.unwrap().auto_start);
+
+        remember_web_service_running(&db.conn, true).await;
+        assert!(load_web_service_config(&db.conn).await.unwrap().auto_start);
+
+        let wire: WebServiceConfig = serde_json::from_value(serde_json::json!({
+            "token": "tok",
+            "port": 3080,
+            "autoStart": false,
+        }))
+        .unwrap();
+        let saved = update_web_service_config_core(&db.conn, wire)
+            .await
+            .unwrap();
+        assert!(saved.auto_start, "an update leaves the record alone");
+
+        remember_web_service_running(&db.conn, false).await;
+        assert!(!load_web_service_config(&db.conn).await.unwrap().auto_start);
+        let mut on = config(None);
+        on.auto_start = true;
+        let saved = update_web_service_config_core(&db.conn, on).await.unwrap();
+        assert!(!saved.auto_start, "an update leaves the record alone");
+    }
+
+    #[tokio::test]
+    async fn hosts_outside_the_candidates_are_rejected() {
+        let db = fresh_in_memory_db().await;
+        for bad in ["192.168.1.5", "localhost", "::", ""] {
+            let Err(err) = update_web_service_config_core(&db.conn, config(Some(bad))).await else {
+                panic!("{bad:?} must be rejected by the config update");
+            };
+            assert_eq!(err.message, ERR_INVALID_ADDRESS);
+            let Err(err) = resolve_web_service_host(&db.conn, Some(bad.into())).await else {
+                panic!("{bad:?} must be rejected as a start override");
+            };
+            assert_eq!(err.message, ERR_INVALID_ADDRESS);
+        }
+        // The rejected updates wrote nothing.
+        assert_eq!(load_web_service_config(&db.conn).await.unwrap().host, None);
+    }
+
+    /// A hand-edited value must not fail every start (auto-start included):
+    /// it reads as "never chosen".
+    #[tokio::test]
+    async fn an_unrecognised_saved_host_falls_back_to_the_default() {
+        let db = fresh_in_memory_db().await;
+        app_metadata_service::upsert_value(&db.conn, WEB_SERVICE_HOST_KEY, "10.0.0.1")
+            .await
+            .unwrap();
+        assert_eq!(
+            resolve_web_service_host(&db.conn, None).await.unwrap(),
+            DEFAULT_WEB_SERVICE_HOST
+        );
+        assert_eq!(load_web_service_config(&db.conn).await.unwrap().host, None);
+    }
+
+    /// A start records the host it bound, so the next start without one (the
+    /// status-bar toggle, auto-start) binds the same.
+    #[tokio::test]
+    async fn persisting_a_start_records_its_host_only_when_given() {
+        let db = fresh_in_memory_db().await;
+        persist_web_service_config(&db.conn, "tok", 3080, Some("127.0.0.1"))
+            .await
+            .unwrap();
+        persist_web_service_config(&db.conn, "tok", 3081, None)
+            .await
+            .unwrap();
+        let saved = load_web_service_config(&db.conn).await.unwrap();
+        assert_eq!(saved.host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(saved.port, Some(3081));
     }
 }

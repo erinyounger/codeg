@@ -32,6 +32,7 @@ import {
   resolvePickerSelectedFolderId,
 } from "@/lib/folder-display"
 import { FolderAliasLabel } from "@/components/conversations/folder-alias-label"
+import { FolderOptionItem } from "@/components/shared/folder-select"
 import { BranchDropdown } from "@/components/layout/branch-dropdown"
 
 interface ConversationContextBarProps {
@@ -190,10 +191,14 @@ export const ConversationHeaderFolderPicker = memo(
             // default agent is applied; the existing-draft branch reuses ownTab
             // via the singleton invariant. `inheritFromActive: true` keeps the
             // user's current agent when the target folder has no pinned default.
+            // `retargetTabId` names ownTab outright: while tabs follow the
+            // folder, the target folder may hold a draft of its own.
             openNewConversationTab(target.id, target.path, {
               inheritFromActive: true,
+              ...(ownTab.conversationId == null
+                ? { retargetTabId: ownTab.id }
+                : {}),
             })
-            toast.success(t("toasts.folderChanged", { name: target.name }))
           } catch (err) {
             console.error(
               "[ConversationHeaderFolderPicker] switch folder failed:",
@@ -208,8 +213,11 @@ export const ConversationHeaderFolderPicker = memo(
         isChatMode={isChatMode}
         onSelectChatMode={() => {
           try {
-            openChatModeTab()
-            toast.success(t("toasts.switchedToChatMode"))
+            openChatModeTab(
+              ownTab.conversationId == null
+                ? { retargetTabId: ownTab.id }
+                : undefined
+            )
           } catch (err) {
             console.error(
               "[ConversationHeaderFolderPicker] switch to chat mode failed:",
@@ -234,11 +242,32 @@ ConversationHeaderFolderPicker.displayName = "ConversationHeaderFolderPicker"
 
 interface ConversationFolderBranchPickerProps {
   tabId?: string | null
+  /**
+   * Identity and switching for a surface that ISN'T a tab. Supplied, it
+   * replaces the tab lookup entirely.
+   *
+   * Without it this picker resolves itself from `tabId ?? activeTabId`, which
+   * for a surface with no tab of its own means "whatever tab the workspace last
+   * had open" — every canvas card showed that tab's folder and switching moved
+   * that tab, not the card. A non-tab surface has to say who it is.
+   */
+  override?: ConversationFolderPickerOverride
+}
+
+export interface ConversationFolderPickerOverride {
+  /** The conversation's folder; `null` means chat mode (no folder yet). */
+  folderId: number | null
+  /** Whether the folder can still be changed — false once the conversation is
+   *  bound, matching a tab's "only a new conversation may move". */
+  editable: boolean
+  onSelectFolder: (folderId: number, path: string) => void
+  onSelectChatMode: () => void
 }
 
 export const ConversationFolderBranchPicker = memo(
   function ConversationFolderBranchPicker({
     tabId,
+    override,
   }: ConversationFolderBranchPickerProps) {
     const t = useTranslations("Folder.conversationContextBar")
     const tabs = useTabStore((s) => s.tabs)
@@ -248,17 +277,21 @@ export const ConversationFolderBranchPicker = memo(
     const allFolders = useAppWorkspaceStore((s) => s.allFolders)
 
     const ownTab = useMemo(() => {
+      if (override) return null
       const lookupId = tabId ?? activeTabId
       return tabs.find((x) => x.id === lookupId) ?? null
-    }, [tabs, tabId, activeTabId])
+    }, [override, tabs, tabId, activeTabId])
 
-    const ownFolder = useMemo(
-      () =>
-        ownTab
-          ? (allFolders.find((f) => f.id === ownTab.folderId) ?? null)
-          : null,
-      [ownTab, allFolders]
-    )
+    const ownFolder = useMemo(() => {
+      if (override) {
+        return override.folderId != null
+          ? (allFolders.find((f) => f.id === override.folderId) ?? null)
+          : null
+      }
+      return ownTab
+        ? (allFolders.find((f) => f.id === ownTab.folderId) ?? null)
+        : null
+    }, [override, ownTab, allFolders])
 
     // The folder picker lists only top-level repos — worktree folders
     // (`parent_id != null`) are reached through the branch picker, not here, so
@@ -270,15 +303,19 @@ export const ConversationFolderBranchPicker = memo(
       [folders]
     )
 
-    if (!ownTab) return null
+    if (!override && !ownTab) return null
     // Chat mode: either a draft flagged `isChat` (no folder yet) or a bound
     // conversation whose folder is a hidden chat folder. Show the folder
     // chip (so the user can switch back to a real folder while drafting) but
     // suppress the branch picker — a folderless chat has no git branch.
-    const isChatMode = ownTab.isChat === true || ownFolder?.kind === "chat"
+    const isChatMode = override
+      ? override.folderId == null || ownFolder?.kind === "chat"
+      : ownTab!.isChat === true || ownFolder?.kind === "chat"
     if (!ownFolder && !isChatMode) return null
 
-    const isNewConversation = ownTab.conversationId == null
+    const isNewConversation = override
+      ? override.editable
+      : ownTab!.conversationId == null
     // Worktree folders surface their parent (root repo) name here; the picker's
     // own list below keeps real folder names/paths for selection, and every
     // git/path operation still uses `ownFolder` (the worktree) unchanged.
@@ -303,6 +340,12 @@ export const ConversationFolderBranchPicker = memo(
           onSelect={async (folderId) => {
             const target = folders.find((f) => f.id === folderId)
             if (!target) return
+            if (override) {
+              // The surface owns what "switch folder" means for it — a canvas
+              // card retargets its own draft rather than opening a tab.
+              override.onSelectFolder(target.id, target.path)
+              return
+            }
             try {
               // Route through openNewConversationTab so the target folder's
               // saved default agent is applied. The function's existing-
@@ -310,11 +353,15 @@ export const ConversationFolderBranchPicker = memo(
               // runs the disconnect-then-patch dance for folder+agent
               // changes. `inheritFromActive: true` preserves the user's
               // current agent when the target folder has no pinned default
-              // — "I'm switching folders, keep my workflow".
+              // — "I'm switching folders, keep my workflow". `retargetTabId`
+              // names ownTab outright: while tabs follow the folder, the
+              // target folder may hold a draft of its own.
               openNewConversationTab(target.id, target.path, {
                 inheritFromActive: true,
+                ...(ownTab!.conversationId == null
+                  ? { retargetTabId: ownTab!.id }
+                  : {}),
               })
-              toast.success(t("toasts.folderChanged", { name: target.name }))
             } catch (err) {
               console.error(
                 "[ConversationFolderBranchPicker] switch folder failed:",
@@ -328,9 +375,18 @@ export const ConversationFolderBranchPicker = memo(
           labelChatMode={t("chatModeLabel")}
           isChatMode={isChatMode}
           onSelectChatMode={() => {
+            if (override) {
+              override.onSelectChatMode()
+              return
+            }
             try {
-              openChatModeTab()
-              toast.success(t("toasts.switchedToChatMode"))
+              // Like the folder switch: this draft itself moves (see
+              // `retargetTabId`), whatever the global scope already holds.
+              openChatModeTab(
+                ownTab!.conversationId == null
+                  ? { retargetTabId: ownTab!.id }
+                  : undefined
+              )
             } catch (err) {
               console.error(
                 "[ConversationFolderBranchPicker] switch to chat mode failed:",
@@ -362,11 +418,20 @@ ConversationFolderBranchPicker.displayName = "ConversationFolderBranchPicker"
  * otherwise-empty wrapper in that interval.
  */
 export function useConversationFolderBranchPickerVisible(
-  tabId?: string | null
+  tabId?: string | null,
+  override?: ConversationFolderPickerOverride
 ): boolean {
   const tabs = useTabStore((s) => s.tabs)
   const activeTabId = useTabStore((s) => s.activeTabId)
   const allFolders = useAppWorkspaceStore((s) => s.allFolders)
+  // An overriding surface is always its own answer: it has an identity whether
+  // or not any tab exists, and a chat-mode card has no folder to find.
+  if (override) {
+    return (
+      override.folderId == null ||
+      allFolders.some((f) => f.id === override.folderId)
+    )
+  }
   const lookupId = tabId ?? activeTabId
   const ownTab = tabs.find((x) => x.id === lookupId) ?? null
   const ownFolder = ownTab
@@ -461,16 +526,20 @@ const FolderPicker = memo(function FolderPicker({
         variant="ghost"
         size="xs"
         title={title}
-        // `px-1.5` (rem scale, so it tracks UI zoom) matches the composer "+"
-        // button's icon breathing room; paired with the row's `pl-2` it lands the
-        // folder icon on the same column as the centered "+" icon.
+        // `px-1.5` is on the spacing scale like the composer's "+" button, so
+        // the two stay aligned wherever `--spacing` comes from (root zoom, or
+        // the canvas board's pinned units); the composer's status row adds the
+        // leading inset that lands the folder icon on the "+" icon's column
+        // (see message-input). `shrink` overrides the Button's
+        // `shrink-0` so a narrow row ellipsizes the folder name instead of
+        // pushing the chip into the trailing status icons.
         className={cn(
-          "min-w-0 gap-0.5 px-1.5",
+          "min-w-0 shrink gap-0.5 px-1.5",
           !editable && "cursor-default opacity-60 hover:bg-transparent"
         )}
       >
-        <Folder className="size-3 shrink-0 text-muted-foreground" />
-        <span className="max-w-[140px] truncate">{currentFolderName}</span>
+        <Folder className="me-0.5 size-3 shrink-0 text-muted-foreground" />
+        <span className="max-w-[8.75rem] truncate">{currentFolderName}</span>
         <ChevronDown className="size-3 shrink-0 text-muted-foreground/60" />
       </Button>
     )
@@ -488,34 +557,19 @@ const FolderPicker = memo(function FolderPicker({
           <CommandList>
             <CommandEmpty>{labelEmpty}</CommandEmpty>
             <CommandGroup>
+              {/* Shared row (alias [ name ] over the path, alias included in the
+                  search token) — the Tasks / Automations / Token-usage folder
+                  controls render the very same one. */}
               {folders.map((f) => (
-                <CommandItem
+                <FolderOptionItem
                   key={f.id}
-                  // Include the alias in the search token so typing the alias
-                  // matches the row (the visible label leads with the alias too).
-                  value={`${f.alias ?? ""} ${f.name} ${f.path}`}
+                  folder={f}
+                  selected={f.id === currentFolderId}
                   onSelect={() => {
                     setOpen(false)
                     void onSelect(f.id)
                   }}
-                >
-                  <Folder className="h-4 w-4" />
-                  <div className="flex flex-col min-w-0 flex-1">
-                    <span className="truncate font-medium">
-                      <FolderAliasLabel
-                        name={f.name}
-                        alias={f.alias ?? null}
-                        bracketClassName="text-muted-foreground"
-                      />
-                    </span>
-                    <span className="truncate text-xs text-muted-foreground">
-                      {f.path}
-                    </span>
-                  </div>
-                  {f.id === currentFolderId && (
-                    <Check className="h-4 w-4 shrink-0" />
-                  )}
-                </CommandItem>
+                />
               ))}
             </CommandGroup>
             {/* Pinned to the bottom as a sticky footer so the folderless

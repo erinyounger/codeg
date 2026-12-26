@@ -18,16 +18,28 @@ type TipKey =
   | "pasteDropFiles"
   | "queueMessage"
   | "draftAutoSave"
-  | "forkSend"
+  | "forkFromTurn"
   | "exportConversation"
   | "chatChannels"
   | "shortcutsAuxPanel"
   | "shortcutsTerminalSidebar"
   | "customShortcuts"
-  | "webService"
+  | "remoteAccess"
   | "fusionMode"
   | "quickMessages"
   | "experts"
+  | "taskBoard"
+  | "automations"
+  | "tokenUsage"
+  | "mentionTargets"
+  | "splitGroups"
+  | "worktrees"
+  | "importSessions"
+  | "subSessions"
+  | "liveFeedback"
+  | "skillPacks"
+  | "modelProviders"
+  | "workspaceBackground"
 
 interface TipDef {
   key: TipKey
@@ -53,7 +65,7 @@ const TIPS: TipDef[] = [
   { key: "pasteDropFiles" },
   { key: "queueMessage" },
   { key: "draftAutoSave" },
-  { key: "forkSend" },
+  { key: "forkFromTurn" },
   { key: "exportConversation" },
   { key: "chatChannels" },
   {
@@ -72,10 +84,22 @@ const TIPS: TipDef[] = [
     }),
   },
   { key: "customShortcuts" },
-  { key: "webService" },
+  { key: "remoteAccess" },
   { key: "fusionMode" },
   { key: "quickMessages" },
   { key: "experts" },
+  { key: "taskBoard" },
+  { key: "automations" },
+  { key: "tokenUsage" },
+  { key: "mentionTargets" },
+  { key: "splitGroups" },
+  { key: "worktrees" },
+  { key: "importSessions" },
+  { key: "subSessions" },
+  { key: "liveFeedback" },
+  { key: "skillPacks" },
+  { key: "modelProviders" },
+  { key: "workspaceBackground" },
 ]
 
 const highlightTitle = (chunks: ReactNode) => (
@@ -107,7 +131,7 @@ export function WelcomeTip() {
   const tip = TIPS[tipIndex]
 
   const kbd = (chunks: ReactNode) => (
-    <kbd className="mx-0.5 inline-flex items-center rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-foreground/80">
+    <kbd className="mx-0.5 inline-flex items-center rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[0.65625rem] font-medium text-foreground/80">
       {chunks}
     </kbd>
   )
@@ -123,7 +147,7 @@ export function WelcomeTip() {
 
   return (
     <div className="flex max-w-full justify-center">
-      <div className="flex max-w-full items-start gap-2 rounded-full border border-border/40 bg-muted/40 px-4 py-1.5 text-center text-xs text-muted-foreground/90">
+      <div className="flex max-w-full items-start gap-2 rounded-4xl border border-border/40 bg-muted/40 px-4 py-1.5 text-center text-xs text-muted-foreground/90">
         <span className="flex h-[1.375em] shrink-0 items-center">
           <Lightbulb aria-hidden className="h-3.5 w-3.5 text-primary" />
         </span>

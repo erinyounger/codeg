@@ -22,7 +22,12 @@ import {
   resetTabStore,
   selectIsSplit,
   useTabStore,
+  type OpenedDraftTarget,
 } from "@/stores/tab-store"
+import {
+  resetFolderTabsStore,
+  useFolderTabsStore,
+} from "@/stores/folder-tabs-store"
 import { leafIds } from "@/lib/tab-group-layout"
 import {
   buildNewConversationDraftStorageKey,
@@ -83,7 +88,7 @@ vi.mock("@/contexts/acp-connections-context", () => ({
 
 vi.mock("@/hooks/use-sorted-available-agents", () => ({
   useSortedAvailableAgents: () => ({
-    sortedTypes: ["codex" satisfies AgentType],
+    sortedTypes: ["codex", "claude_code"] satisfies AgentType[],
     fresh: true,
   }),
 }))
@@ -108,6 +113,7 @@ const defaultFoldersMock: FolderDetail[] = [
     parent_id: null,
     kind: "regular",
     alias: null,
+    group_id: null,
   },
   {
     id: 2,
@@ -121,6 +127,7 @@ const defaultFoldersMock: FolderDetail[] = [
     parent_id: null,
     kind: "regular",
     alias: null,
+    group_id: null,
   },
 ]
 
@@ -186,6 +193,7 @@ const defaultConversationsMock: DbConversationSummary[] = [
 // slices via `useAppWorkspaceStore.setState` (e.g. an empty root list for the
 // loaded-but-empty case).
 function seedWorkspaceStore() {
+  resetFolderTabsStore()
   resetAppWorkspaceStore()
   useAppWorkspaceStore.setState({
     conversations: defaultConversationsMock,
@@ -432,6 +440,7 @@ describe("TabProvider tab state transitions", () => {
       parent_id: null,
       kind: "chat",
       alias: null,
+      group_id: null,
     }
     act(() => {
       useAppWorkspaceStore.setState({
@@ -466,6 +475,7 @@ describe("TabProvider tab state transitions", () => {
       parent_id: null,
       kind: "chat",
       alias: null,
+      group_id: null,
     }
     act(() => {
       useAppWorkspaceStore.setState({
@@ -538,6 +548,100 @@ describe("TabProvider tab state transitions", () => {
     const draft = latestContext?.tabs.find((tab) => tab.id === activeId)
     expect(draft?.folderId).toBe(999)
     expect(draft?.agentType).toBe("claude_code")
+  })
+
+  it("pins the draft to a forced agent, outranking the folder default", () => {
+    // "Ask about this selection" opens the question on the agent that WROTE the
+    // text, so the force has to beat folder 1's pinned "codex" default — which
+    // otherwise wins over everything.
+    renderTabs()
+    expect(latestContext).not.toBeNull()
+
+    let opened: OpenedDraftTarget | null = null
+    act(() => {
+      opened = latestContext!.openNewConversationTab(1, "/repo", {
+        forceAgent: "claude_code",
+      })
+    })
+
+    const target = opened as OpenedDraftTarget | null
+    expect(target?.tabId).toBe(latestContext?.activeTabId)
+    expect(target).toMatchObject({ agentType: "claude_code", folderId: 1 })
+    const draft = latestContext?.tabs.find((tab) => tab.id === target?.tabId)
+    expect(draft?.agentType).toBe("claude_code")
+    // Explicit caller intent, so the provisional-agent correction pass must not
+    // "fix" it back to the resolved default once the agent list goes fresh.
+    expect(
+      useTabStore.getState().rawTabs.find((t) => t.id === target?.tabId)
+        ?.agentTypeProvisional
+    ).toBe(false)
+  })
+
+  it("promises the retargeted identity when it reuses the group's draft", () => {
+    // Each group keeps a single draft, so the second open retargets the first
+    // tab rather than adding one — ASYNCHRONOUSLY. Callers that hand work to the
+    // returned tab (the "ask about this selection" hand-off) must be told the
+    // identity it is heading for, not the stale one it still has, or they would
+    // act on the tab while it is still the previous folder's agent.
+    renderTabs()
+    expect(latestContext).not.toBeNull()
+
+    let first: OpenedDraftTarget | null = null
+    act(() => {
+      first = latestContext!.openNewConversationTab(1, "/repo")
+    })
+    expect((first as OpenedDraftTarget | null)?.tabId).toMatch(/^new-/)
+
+    let second: OpenedDraftTarget | null = null
+    act(() => {
+      // A different agent — the retarget path, not the plain focus path.
+      second = latestContext!.openNewConversationTab(1, "/repo", {
+        forceAgent: "claude_code",
+      })
+    })
+
+    const reused = second as OpenedDraftTarget | null
+    expect(reused?.tabId).toBe((first as OpenedDraftTarget | null)?.tabId)
+    // The promise is the POST-retarget identity, even though the tab has not
+    // been patched yet at this point.
+    expect(reused).toMatchObject({ agentType: "claude_code", folderId: 1 })
+    expect(
+      latestContext?.tabs.filter((t) => t.conversationId == null)
+    ).toHaveLength(1)
+  })
+
+  it("re-points an existing chat draft at a forced agent", () => {
+    // A chat-mode draft is normally left alone when it is reopened — it keeps
+    // whatever agent it was on, because `inherit` is only a suggestion. A FORCED
+    // agent is not: asking about a selection in a codex chat must not have the
+    // question answered by whichever agent the group's chat draft happened to be
+    // sitting on.
+    renderTabs()
+    expect(latestContext).not.toBeNull()
+
+    act(() => {
+      latestContext?.openChatModeTab({ forceAgent: "claude_code" })
+    })
+    const chatDraftId = latestContext?.activeTabId ?? ""
+    expect(
+      latestContext?.tabs.find((t) => t.id === chatDraftId)?.agentType
+    ).toBe("claude_code")
+
+    let reopened: OpenedDraftTarget | null = null
+    act(() => {
+      reopened = latestContext!.openChatModeTab({ forceAgent: "codex" })
+    })
+
+    const target = reopened as OpenedDraftTarget | null
+    expect(target?.tabId).toBe(chatDraftId)
+    expect(target).toMatchObject({ agentType: "codex", folderId: 0 })
+    const draft = latestContext?.tabs.find((t) => t.id === chatDraftId)
+    expect(draft?.agentType).toBe("codex")
+    expect(draft?.isChat).toBe(true)
+    expect(
+      useTabStore.getState().rawTabs.find((t) => t.id === chatDraftId)
+        ?.agentTypeProvisional
+    ).toBe(false)
   })
 
   it("activates an opened tab when another tab update is already queued", () => {
@@ -1095,23 +1199,27 @@ describe("TabProvider cross-client sync", () => {
     })
     expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-3")
 
-    // The save is REJECTED carrying the server's older v2 snapshot.
+    // The save is REJECTED carrying the server's older v2 snapshot, which holds
+    // a tab (c8) that the applied v5 truth no longer has.
     await act(async () => {
       resolveSave({
         accepted: false,
         version: 2,
-        tabs: [tabItem(1, 1), tabItem(1, 2)],
+        tabs: [tabItem(1, 1), tabItem(1, 8)],
       })
       await Promise.resolve()
     })
 
     // The stale v2 reconciliation must NOT clobber the applied v5 state nor
-    // regress the version: c3 stays, c2 never appears, and a later remote at v3
+    // regress the version: c3 stays, c8 never appears, and a later remote at v3
     // is still dropped (version stayed at 5).
     expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-3")
     expect(screen.getByTestId("tabs").textContent).not.toContain(
-      "conv-1-codex-2"
+      "conv-1-codex-8"
     )
+    // c2 was opened here and never acknowledged by any snapshot, so the v5 apply
+    // merged it rather than dropping it (see the bound-draft regression below).
+    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-2")
     act(() => {
       tabsChangedHandler?.({ version: 3, origin: "x", tabs: [tabItem(1, 9)] })
     })
@@ -1120,12 +1228,13 @@ describe("TabProvider cross-client sync", () => {
     )
   })
 
-  it("adopts the server snapshot when a save is rejected with no newer remote already applied", async () => {
+  it("merges the server snapshot when a save is rejected with no newer remote already applied", async () => {
     // Regression: the reject path must reconcile even at the SAME version it
     // just advanced to. A save based on v1 is rejected with the server's
-    // authoritative v2 set, and NO intervening remote has landed — so the local
-    // set must be replaced by the server's, not left stale (which would let the
-    // next local edit overwrite server truth).
+    // authoritative v2 set, and NO intervening remote has landed — so the
+    // server's side of the divergence must land (c9 opened elsewhere appears,
+    // c1 closed elsewhere disappears) rather than being left stale, while the
+    // tab this client opened since v1 survives the merge.
     listOpenedTabsMock.mockResolvedValue({
       items: [tabItem(1, 1, true)],
       version: 1,
@@ -1159,10 +1268,62 @@ describe("TabProvider cross-client sync", () => {
       await Promise.resolve()
     })
 
-    // The server truth is adopted: c9 present, the locally-added c2 gone.
+    // The server's side of the divergence is adopted — c9 lands, c1 (which the
+    // server had at v1 and has since dropped) goes — and the local addition c2
+    // rides through, since no snapshot has ever contained it.
     const tabsText = screen.getByTestId("tabs").textContent ?? ""
     expect(tabsText).toContain("conv-1-codex-9")
-    expect(tabsText).not.toContain("conv-1-codex-2")
+    expect(tabsText).toContain("conv-1-codex-2")
+    expect(tabsText).not.toContain("conv-1-codex-1")
+  })
+
+  it("keeps a locally-closed tab closed when the rejected snapshot still has it", async () => {
+    // Mirror image of the merge: the server's set is not newer truth about the
+    // tabs THIS client has already acted on. A close that hasn't been persisted
+    // yet must not be undone by the snapshot that races it, or the tab
+    // resurrects and the user has to close it twice.
+    listOpenedTabsMock.mockResolvedValue({
+      items: [tabItem(1, 1, true), tabItem(1, 2)],
+      version: 1,
+    })
+    let resolveSave: (r: SaveTabsOutcome) => void = () => {}
+    saveOpenedTabsMock.mockImplementation(
+      () =>
+        new Promise<SaveTabsOutcome>((res) => {
+          resolveSave = res
+        })
+    )
+    await renderHydrated()
+    expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-2")
+
+    act(() => {
+      latestContext?.closeTab("conv-1-codex-2")
+    })
+    await waitFor(() => expect(saveOpenedTabsMock).toHaveBeenCalledTimes(1), {
+      timeout: 2000,
+    })
+
+    // Rejected: the server (bumped by an unrelated change) still lists c2.
+    await act(async () => {
+      resolveSave({
+        accepted: false,
+        version: 2,
+        tabs: [tabItem(1, 1, true), tabItem(1, 2)],
+      })
+      await Promise.resolve()
+    })
+
+    expect(screen.getByTestId("tabs").textContent).not.toContain(
+      "conv-1-codex-2"
+    )
+    // …and the close is re-pushed at the version we just learned.
+    await waitFor(() => expect(saveOpenedTabsMock).toHaveBeenCalledTimes(2), {
+      timeout: 2000,
+    })
+    expect(saveOpenedTabsMock.mock.calls[1][1]).toBe(2)
+    expect(saveOpenedTabsMock.mock.calls[1][0]).toEqual([
+      expect.objectContaining({ conversation_id: 1 }),
+    ])
   })
 
   it("preserves a bound draft's local id and runtime session across a remote apply", async () => {
@@ -1191,6 +1352,60 @@ describe("TabProvider cross-client sync", () => {
     expect(tabsText).not.toContain("conv-1-codex-1")
     const bound = latestContext?.tabs.find((tb) => tb.id === draftId)
     expect(bound?.runtimeConversationId).toBe(-7)
+  })
+
+  it("keeps a draft just bound to a live conversation when its save is rejected", async () => {
+    // Regression (reported): the ONLY tab is a draft; the user sends its first
+    // prompt, which creates the row and binds the tab. Meanwhile the server's
+    // tab version had silently advanced (a background invalidation bumps the
+    // barrier without broadcasting when it removes no row), so this client's
+    // save is rejected and handed a server set that has never seen the new
+    // conversation. Adopting that set wholesale dropped the running
+    // conversation's tab and — with nothing left — synthesized a blank draft:
+    // the user watched the workspace jump back to "new conversation" while
+    // their prompt kept streaming, visible only in the sidebar.
+    listOpenedTabsMock.mockResolvedValue({ items: [], version: 3 })
+    saveOpenedTabsMock.mockResolvedValue({
+      accepted: false,
+      version: 4,
+      tabs: [],
+    })
+    await renderHydrated()
+
+    act(() => {
+      latestContext?.openNewConversationTab(1, "/repo")
+    })
+    const draftId = latestContext?.activeTabId ?? ""
+    expect(draftId).toMatch(/^new-/)
+
+    act(() => {
+      latestContext?.bindConversationTab(draftId, 7, "codex", "Sent", -1)
+    })
+
+    // Let the debounced save fire and be rejected.
+    await waitFor(() => expect(saveOpenedTabsMock).toHaveBeenCalledTimes(1), {
+      timeout: 2000,
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    // The bound tab is a local addition the server has never acknowledged, so
+    // the rejection must merge (keep it), not clobber.
+    expect(screen.getByTestId("tabs")).toHaveTextContent(draftId)
+    expect(latestContext?.tabs).toHaveLength(1)
+    expect(screen.getByTestId("active")).toHaveTextContent(draftId)
+    expect(latestContext?.tabs[0]?.conversationId).toBe(7)
+
+    // …and it must be re-saved against the version we just learned, so the row
+    // actually lands on the server instead of living on only in this client.
+    await waitFor(() => expect(saveOpenedTabsMock).toHaveBeenCalledTimes(2), {
+      timeout: 2000,
+    })
+    expect(saveOpenedTabsMock.mock.calls[1][1]).toBe(4)
+    expect(saveOpenedTabsMock.mock.calls[1][0]).toEqual([
+      expect.objectContaining({ conversation_id: 7, folder_id: 1 }),
+    ])
   })
 
   it("reconciles a change missed before the subscription went live", async () => {
@@ -1588,7 +1803,9 @@ describe("TabProvider sub-session tabs", () => {
       latestContext?.openTab(1, 99, "codex", true)
     })
     await act(async () => {})
-    expect(getFolderConversationMock).toHaveBeenCalledWith(99)
+    // Only the summary is consumed, so the seed asks for the smallest window
+    // rather than transferring the child's full transcript.
+    expect(getFolderConversationMock).toHaveBeenCalledWith(99, { tailTurns: 1 })
     expect(
       latestContext?.tabs.find((tab) => tab.conversationId === 99)?.title
     ).toBe("Review the auth module")
@@ -2005,6 +2222,87 @@ describe("TabProvider tab groups", () => {
     expect(store().rawTabs).toBe(before)
   })
 
+  /**
+   * The unsplit strip's reorder, which has to take the same care its
+   * split-group sibling above already takes.
+   *
+   * `Reorder.Group` emits the order of the items it has measured since its own
+   * last render, filtered by REFERENCE against its current `values`. The filter
+   * can only remove, and the tab objects it holds are the ones the strip
+   * rendered with — so the list it hands back is a request to MOVE tabs, not a
+   * new tab set. Adopting it wholesale closed whichever tab was missing from it
+   * and rolled the rest back to whatever the strip last rendered.
+   */
+  describe("reorderTabs", () => {
+    it("keeps a tab the reorder callback left out", async () => {
+      await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2), tabItem(1, 3)])
+      const rendered = store().tabs
+
+      act(() => {
+        store().reorderTabs([rendered[2], rendered[1]])
+      })
+
+      // The omitted tab is still open — and still the one being looked at.
+      expect(store().rawTabs.map((t) => t.id)).toContain("conv-1-codex-1")
+      expect(store().activeTabId).toBe("conv-1-codex-1")
+      expect(store().rawTabs).toHaveLength(3)
+    })
+
+    it("does not roll a tab back to what the strip rendered with", async () => {
+      await renderWithTabs([tabItem(1, 1, true)])
+      act(() => {
+        store().openNewConversationTab(1, "/repo")
+      })
+      const draftId = store().rawTabs.find((t) => t.conversationId == null)!.id
+      // What the strip was holding when the drag began.
+      const rendered = store().tabs
+
+      // The draft's first message lands mid-drag: it binds to a real
+      // conversation, and its transcript now lives under a virtual runtime id.
+      act(() => {
+        store().bindConversationTab(draftId, 7, "codex", "sent", -42)
+      })
+      act(() => {
+        store().reorderTabs([rendered[1], rendered[0]])
+      })
+
+      expect(store().rawTabs.map((t) => t.id)).toEqual([
+        draftId,
+        "conv-1-codex-1",
+      ])
+      const moved = store().rawTabs.find((t) => t.id === draftId)!
+      expect(moved.conversationId).toBe(7)
+      expect(moved.runtimeConversationId).toBe(-42)
+    })
+
+    it("still moves the tab on a complete permutation", async () => {
+      await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2), tabItem(1, 3)])
+      const rendered = store().tabs
+
+      act(() => {
+        store().reorderTabs([rendered[1], rendered[2], rendered[0]])
+      })
+
+      expect(store().rawTabs.map((t) => t.id)).toEqual([
+        "conv-1-codex-2",
+        "conv-1-codex-3",
+        "conv-1-codex-1",
+      ])
+    })
+
+    it("refuses a list that names one tab twice", async () => {
+      await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2)])
+      const rendered = store().tabs
+      const before = store().rawTabs
+
+      act(() => {
+        store().reorderTabs([rendered[1], rendered[1]])
+      })
+
+      expect(store().rawTabs).toBe(before)
+    })
+  })
+
   it("per-group draft singleton: each group reuses its own draft", async () => {
     await renderWithTabs([tabItem(1, 1, true)])
     const home = leaves()[0]
@@ -2097,6 +2395,33 @@ describe("TabProvider tab groups", () => {
     // Draft focus is device-local state; it comes back with the draft.
     expect(store().activeTabId).toBe(draft.id)
     expect(store().groupSelection[g1]).toBe(draft.id)
+  })
+
+  it("restores a hand-picked agent as picked, so 'new conversation' keeps it", async () => {
+    // Folder 1 pins "codex": a restored pick has to outrank it, not just match.
+    const first = await renderWithTabs([tabItem(1, 1, true)])
+    act(() => {
+      store().openNewConversationTab(1, "/repo")
+    })
+    const draftId = store().activeTabId!
+    act(() => {
+      store().confirmDraftAgent(draftId, "claude_code")
+    })
+
+    first.unmount()
+    act(() => {
+      resetTabStore()
+    })
+    await renderWithTabs([tabItem(1, 1, true)])
+    act(() => {
+      store().openTab(1, 1, "codex", true)
+    })
+
+    let opened: OpenedDraftTarget | null = null
+    act(() => {
+      opened = store().openNewConversationTab(1, "/repo")
+    })
+    expect(opened).toMatchObject({ tabId: draftId, agentType: "claude_code" })
   })
 
   // A transient backend failure must not be mistaken for "the user closed
@@ -2368,6 +2693,14 @@ describe("TabProvider tab groups", () => {
   describe("moveTabToGroup with index (drag drops)", () => {
     /** 4 tabs, then split-move conv-3 right → home [1,2,4], g1 [3]. */
     async function splitFour() {
+      // Conversation 3's row lives in folder 2 in the shared fixture; put it in
+      // folder 1 like the tabs here, or the tab-follows-its-row invariant
+      // re-points (and saves) it before the assertions run.
+      useAppWorkspaceStore.setState({
+        conversations: defaultConversationsMock.map((c) =>
+          c.id === 3 ? { ...c, folder_id: 1 } : c
+        ),
+      })
       await renderWithTabs([
         tabItem(1, 1, true),
         tabItem(1, 2),
@@ -2575,5 +2908,443 @@ describe("TabProvider tab groups", () => {
       // The tab that stayed in the surviving group is untouched.
       expect(isReparentUnmount(store(), "conv-1-codex-1", home)).toBe(false)
     })
+  })
+})
+
+describe("Folder-tabs preference hydration", () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    saveOpenedTabsMock.mockResolvedValue({
+      accepted: true,
+      version: 1,
+      tabs: [],
+    })
+    getFolderConversationMock.mockReset()
+    getFolderConversationMock.mockReturnValue(new Promise(() => {}))
+    subscribeMock.mockImplementation(() => Promise.resolve(() => {}))
+    onTransportReconnectMock.mockReturnValue(() => {})
+  })
+
+  it("waits for the restored active conversation before choosing the initial scope", async () => {
+    seedWorkspaceStore()
+    useAppWorkspaceStore.setState({ foldersHydrated: false })
+    setActiveFolderIdMock.mockImplementation((id: number | null) => {
+      useAppWorkspaceStore.setState({ activeFolderId: id })
+    })
+    localStorage.setItem("workspace:tabs-follow-folder:local", "true")
+    let resolveSnapshot!: (value: unknown) => void
+    listOpenedTabsMock.mockReturnValue(
+      new Promise((resolve) => {
+        resolveSnapshot = resolve
+      })
+    )
+    renderTabs()
+    expect(useFolderTabsStore.getState().enabled).toBe(false)
+    await act(async () => {
+      resolveSnapshot({
+        version: 1,
+        items: [
+          {
+            folder_id: 2,
+            conversation_id: 21,
+            agent_type: "codex",
+            is_pinned: true,
+            is_active: true,
+            position: 0,
+          },
+        ],
+      })
+    })
+    expect(useFolderTabsStore.getState().enabled).toBe(false)
+    act(() => useAppWorkspaceStore.setState({ foldersHydrated: true }))
+    await waitFor(() =>
+      expect(useFolderTabsStore.getState().enabled).toBe(true)
+    )
+    expect(useFolderTabsStore.getState().scope).toBe(2)
+    expect(useTabStore.getState().activeTabId).toBe("conv-2-codex-21")
+    expect(useAppWorkspaceStore.getState().activeFolderId).toBe(2)
+    resetFolderTabsStore()
+    setActiveFolderIdMock.mockReset()
+  })
+
+  it("follows a switch made in another window, by what is stored when the event arrives", async () => {
+    seedWorkspaceStore()
+    setActiveFolderIdMock.mockImplementation((id: number | null) => {
+      useAppWorkspaceStore.setState({ activeFolderId: id })
+    })
+    listOpenedTabsMock.mockResolvedValue({
+      version: 1,
+      items: [
+        {
+          folder_id: 2,
+          conversation_id: 21,
+          agent_type: "codex",
+          is_pinned: true,
+          is_active: true,
+          position: 0,
+        },
+      ],
+    })
+    renderTabs()
+    await waitFor(() => expect(useTabStore.getState().tabsHydrated).toBe(true))
+    await act(async () => {})
+    expect(useAppWorkspaceStore.getState().activeFolderId).toBe(2)
+    const key = "workspace:tabs-follow-folder:local"
+    const otherWindowWrote = (newValue: string | null, eventKey = key) =>
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent("storage", { key: eventKey, newValue })
+        )
+      })
+    expect(useFolderTabsStore.getState().enabled).toBe(false)
+
+    localStorage.setItem(key, "true")
+    otherWindowWrote("true")
+    expect(useFolderTabsStore.getState().enabled).toBe(true)
+    // This window keeps its own folder.
+    expect(useFolderTabsStore.getState().scope).toBe(2)
+
+    // A queued event carrying an older value: what is stored now wins.
+    otherWindowWrote("false")
+    expect(useFolderTabsStore.getState().enabled).toBe(true)
+
+    // Someone else's key, and an unreadable store, change nothing.
+    localStorage.setItem(key, "false")
+    otherWindowWrote("x", "workspace:something-else")
+    expect(useFolderTabsStore.getState().enabled).toBe(true)
+    const unreadable = vi
+      .spyOn(Storage.prototype, "getItem")
+      .mockImplementation(() => {
+        throw new DOMException("denied", "SecurityError")
+      })
+    otherWindowWrote("false")
+    unreadable.mockRestore()
+    expect(useFolderTabsStore.getState().enabled).toBe(true)
+
+    otherWindowWrote("false")
+    expect(useFolderTabsStore.getState().enabled).toBe(false)
+    resetFolderTabsStore()
+    setActiveFolderIdMock.mockReset()
+  })
+})
+
+it("leaves an empty folder scope empty after the final tab closes", async () => {
+  seedWorkspaceStore()
+  listOpenedTabsMock.mockReturnValue(new Promise(() => {}))
+  renderTabs()
+  act(() => {
+    useTabStore.getState().openTab(1, 11, "codex", true)
+    useTabStore.setState({ tabsHydrated: true })
+    useFolderTabsStore.getState().setEnabled(true)
+    useFolderTabsStore.getState().activateScope(1)
+  })
+  await act(async () => {
+    useTabStore.getState().closeAllTabs()
+  })
+  expect(useTabStore.getState().rawTabs).toEqual([])
+  act(() => useFolderTabsStore.getState().activateScope(2))
+  expect(useTabStore.getState().rawTabs).toEqual([])
+  expect(useTabStore.getState().activeTabId).toBeNull()
+})
+
+describe("TabProvider: a conversation moved to another project", () => {
+  const chatFolder: FolderDetail = {
+    id: 42,
+    name: "Chat",
+    path: "/data/chat-sessions/2026-11-12/abc",
+    git_branch: null,
+    default_agent_type: null,
+    last_opened_at: "2026-11-12T00:00:00Z",
+    sort_order: 99,
+    color: "inherit",
+    parent_id: null,
+    kind: "chat",
+    alias: null,
+    group_id: null,
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    seedWorkspaceStore()
+    listOpenedTabsMock.mockResolvedValue({ items: [], version: 0 })
+    saveOpenedTabsMock.mockImplementation(
+      (items: OpenedTab[], expected: number) =>
+        Promise.resolve({ accepted: true, version: expected + 1, tabs: items })
+    )
+    getFolderConversationMock.mockReset()
+    getFolderConversationMock.mockReturnValue(new Promise(() => {}))
+    tabsChangedHandler = null
+    subscribeMock.mockImplementation((event: string, handler: unknown) => {
+      if (event === TABS_CHANGED_EVENT)
+        tabsChangedHandler = handler as (change: TabsChanged) => void
+      return Promise.resolve(() => {})
+    })
+    onTransportReconnectMock.mockReturnValue(() => {})
+  })
+
+  async function renderWithTabs(items: OpenedTab[], version = 1) {
+    listOpenedTabsMock.mockResolvedValue({ items, version })
+    renderTabs()
+    await act(async () => {})
+  }
+
+  const store = () => useTabStore.getState()
+  const lastSaveCall = () => {
+    const calls = saveOpenedTabsMock.mock.calls
+    return calls[calls.length - 1]
+  }
+  const row = (id: number) =>
+    useAppWorkspaceStore.getState().conversations.find((c) => c.id === id)!
+  const moveRow = (id: number, patch: Partial<DbConversationSummary>) =>
+    act(() => {
+      useAppWorkspaceStore
+        .getState()
+        .applyConversationUpsert({ ...row(id), ...patch })
+    })
+
+  it("re-points the open tab in place and saves it under the new folder", async () => {
+    await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2)])
+    const before = store().rawTabs.map((t) => t.id)
+
+    moveRow(1, { folder_id: 2, origin_cwd: "/repo" })
+
+    // Same id, slot and focus — only the folder moved, and the working dir is
+    // dropped so the connection re-derives it from the new folder.
+    expect(store().rawTabs.map((t) => t.id)).toEqual(before)
+    const tab = store().rawTabs.find((t) => t.conversationId === 1)!
+    expect(tab.folderId).toBe(2)
+    expect(tab.workingDir).toBeUndefined()
+    expect(store().activeTabId).toBe(tab.id)
+    expect(screen.getByTestId("active-folder")).toHaveTextContent("2")
+
+    await waitFor(() => expect(saveOpenedTabsMock).toHaveBeenCalled(), {
+      timeout: 2000,
+    })
+    const saved = lastSaveCall()[0] as OpenedTab[]
+    expect(saved).toEqual([
+      expect.objectContaining({ conversation_id: 1, folder_id: 2 }),
+      expect.objectContaining({ conversation_id: 2, folder_id: 1 }),
+    ])
+
+    // The server's own re-pointed set then lands without a second tab.
+    act(() => {
+      tabsChangedHandler?.({
+        version: 5,
+        origin: "server",
+        tabs: [tabItem(2, 1, true), tabItem(1, 2)],
+      })
+    })
+    expect(store().rawTabs.filter((t) => t.conversationId === 1)).toHaveLength(
+      1
+    )
+    expect(store().rawTabs.map((t) => t.id)).toEqual(before)
+  })
+
+  it("corrects a remote snapshot that still has the old folder, and pushes the fix", async () => {
+    await renderWithTabs([tabItem(1, 2, true)])
+    moveRow(1, { folder_id: 2 })
+    saveOpenedTabsMock.mockClear()
+
+    // Another (stale) client saved the conversation's tab under folder 1.
+    act(() => {
+      tabsChangedHandler?.({
+        version: 9,
+        origin: "stale-client",
+        tabs: [tabItem(1, 2, true), tabItem(1, 1)],
+      })
+    })
+
+    const tab = store().rawTabs.find((t) => t.conversationId === 1)!
+    expect(tab.folderId).toBe(2)
+    await waitFor(() => expect(saveOpenedTabsMock).toHaveBeenCalled(), {
+      timeout: 2000,
+    })
+    expect(lastSaveCall()[1]).toBe(9)
+    expect(lastSaveCall()[0]).toContainEqual(
+      expect.objectContaining({ conversation_id: 1, folder_id: 2 })
+    )
+  })
+
+  it("keeps a close this client has not pushed yet when another client moves the conversation", async () => {
+    let resolveSave: (r: SaveTabsOutcome) => void = () => {}
+    saveOpenedTabsMock.mockImplementation(
+      () =>
+        new Promise<SaveTabsOutcome>((res) => {
+          resolveSave = res
+        })
+    )
+    await renderWithTabs([tabItem(1, 2, true), tabItem(1, 1)])
+    // Close conversation 1 here; the save is debounced, so the server still
+    // has it…
+    act(() => {
+      latestContext?.closeTab("conv-1-codex-1")
+    })
+    // …when another client moves it: the server re-points its tab and
+    // broadcasts the new set (the row upsert comes first).
+    moveRow(1, { folder_id: 2 })
+    act(() => {
+      tabsChangedHandler?.({
+        version: 2,
+        origin: "server",
+        tabs: [tabItem(1, 2, true), tabItem(2, 1)],
+      })
+    })
+
+    expect(store().rawTabs.some((t) => t.conversationId === 1)).toBe(false)
+    // …and the close is pushed against the version just learned.
+    await waitFor(() => expect(saveOpenedTabsMock).toHaveBeenCalled(), {
+      timeout: 2000,
+    })
+    const [items, expected] = lastSaveCall()
+    expect(expected).toBe(2)
+    expect(items).toEqual([expect.objectContaining({ conversation_id: 2 })])
+    resolveSave({ accepted: true, version: 3, tabs: items as OpenedTab[] })
+  })
+
+  it("follows a moved tab from the snapshot even before the row upsert lands", async () => {
+    await renderWithTabs([tabItem(1, 1, true)])
+    const id = store().rawTabs[0].id
+    // This client has not seen the row move yet, but its list is mid-refetch,
+    // so the snapshot's folder is not second-guessed.
+    act(() => {
+      useAppWorkspaceStore.setState({ conversationsLoading: true })
+    })
+    act(() => {
+      tabsChangedHandler?.({
+        version: 2,
+        origin: "server",
+        tabs: [tabItem(2, 1, true)],
+      })
+    })
+    // Same tab (id, focus) — not a close plus a fresh open.
+    expect(store().rawTabs).toHaveLength(1)
+    expect(store().rawTabs[0].id).toBe(id)
+    expect(store().rawTabs[0].folderId).toBe(2)
+    expect(store().activeTabId).toBe(id)
+  })
+
+  it("collapses a snapshot that lists one conversation under two folders", async () => {
+    await renderWithTabs([tabItem(1, 2, true)])
+    moveRow(1, { folder_id: 2 })
+    saveOpenedTabsMock.mockClear()
+    act(() => {
+      tabsChangedHandler?.({
+        version: 4,
+        origin: "stale-client",
+        tabs: [tabItem(1, 2, true), tabItem(1, 1), tabItem(2, 1)],
+      })
+    })
+    const forOne = store().rawTabs.filter((t) => t.conversationId === 1)
+    expect(forOne).toHaveLength(1)
+    expect(forOne[0].folderId).toBe(2)
+    const ids = store().rawTabs.map((t) => t.id)
+    expect(new Set(ids).size).toBe(ids.length)
+    await waitFor(() => expect(saveOpenedTabsMock).toHaveBeenCalled(), {
+      timeout: 2000,
+    })
+    expect(
+      (lastSaveCall()[0] as OpenedTab[]).filter((t) => t.conversation_id === 1)
+    ).toEqual([expect.objectContaining({ folder_id: 2 })])
+  })
+
+  it("keeps one tab when the move makes it a duplicate of an open one", async () => {
+    await renderWithTabs([tabItem(2, 1, true), tabItem(1, 1)])
+    // The row was already in folder 2 per the server, but this client still
+    // listed it under folder 1 too (e.g. two clients raced the move).
+    moveRow(1, { folder_id: 2 })
+    expect(store().rawTabs.filter((t) => t.conversationId === 1)).toHaveLength(
+      1
+    )
+    expect(store().rawTabs[0].folderId).toBe(2)
+  })
+
+  it("waits for a refetch to settle before trusting the rows", async () => {
+    await renderWithTabs([tabItem(1, 1, true)])
+    act(() => {
+      useAppWorkspaceStore.setState({ conversationsLoading: true })
+    })
+    // Mid-refetch the list may be older than the tabs; nothing moves…
+    act(() => {
+      useAppWorkspaceStore.setState({
+        conversations: defaultConversationsMock.map((c) =>
+          c.id === 1 ? { ...c, folder_id: 2 } : c
+        ),
+      })
+    })
+    expect(store().rawTabs[0].folderId).toBe(1)
+    // …until it settles.
+    act(() => {
+      useAppWorkspaceStore.setState({ conversationsLoading: false })
+    })
+    expect(store().rawTabs[0].folderId).toBe(2)
+  })
+
+  it("takes a sent chat tab out of chat mode when the chat moves into a project", async () => {
+    act(() => {
+      useAppWorkspaceStore.setState({
+        allFolders: [...defaultFoldersMock, chatFolder],
+      })
+    })
+    await renderWithTabs([])
+    act(() => {
+      latestContext?.openChatModeTab()
+    })
+    const draftId = store().activeTabId!
+    act(() => {
+      latestContext?.setChatDraftWorkingDir(draftId, chatFolder.path)
+    })
+    // First send: the chat row is created and the draft binds to it, keeping
+    // its in-memory chat flag.
+    const chatRow: DbConversationSummary = {
+      ...defaultConversationsMock[0],
+      id: 7,
+      folder_id: chatFolder.id,
+      kind: "chat",
+      title: "Chat",
+    }
+    act(() => {
+      useAppWorkspaceStore.getState().applyConversationUpsert(chatRow)
+      latestContext?.bindConversationTab(
+        draftId,
+        7,
+        "codex",
+        "Chat",
+        -3,
+        chatFolder.id,
+        chatFolder.path
+      )
+    })
+    expect(store().rawTabs.find((t) => t.id === draftId)?.isChat).toBe(true)
+
+    // Moved into project 2 without closing or reopening the tab.
+    moveRow(7, { folder_id: 2, kind: "regular", origin_cwd: chatFolder.path })
+
+    const tab = store().rawTabs.find((t) => t.id === draftId)!
+    expect(tab.folderId).toBe(2)
+    expect(tab.isChat).toBe(false)
+    expect(tab.workingDir).toBeUndefined()
+    expect(tab.runtimeConversationId).toBe(-3)
+  })
+
+  it("leaves an unsent chat draft in chat mode", async () => {
+    await renderWithTabs([tabItem(1, 1)])
+    act(() => {
+      latestContext?.openChatModeTab()
+    })
+    const draftId = store().activeTabId!
+    moveRow(1, { folder_id: 2 })
+    expect(store().rawTabs.find((t) => t.id === draftId)?.isChat).toBe(true)
+  })
+
+  it("opens a conversation in its current folder whatever the caller remembered", async () => {
+    await renderWithTabs([])
+    moveRow(1, { folder_id: 2 })
+    // An automation run, or the closed-tab stack, still names folder 1.
+    act(() => {
+      latestContext?.openTab(1, 1, "codex", true, "First")
+    })
+    const tab = store().rawTabs.find((t) => t.conversationId === 1)!
+    expect(tab.folderId).toBe(2)
+    expect(tab.id).toBe("conv-2-codex-1")
   })
 })

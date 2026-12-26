@@ -1,12 +1,12 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import {
   ChevronDown,
-  FolderOpen,
   GitBranch,
   GitCommitHorizontal,
   GitFork,
+  X,
 } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
@@ -38,8 +38,6 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import {
   gitInit,
-  gitPull,
-  gitFetch,
   gitNewBranch,
   gitWorktreeAdd,
   gitListAllBranches,
@@ -47,22 +45,16 @@ import {
   gitRebase,
   gitDeleteBranch,
   gitDeleteRemoteBranch,
-  openCommitWindow,
-  openPushWindow,
-  openStashWindow,
+  gitRemoveWorktree,
 } from "@/lib/api"
-import { isDesktop, openFileDialog, subscribe } from "@/lib/platform"
-import { getActiveRemoteConnectionId } from "@/lib/transport"
-import { RemoteManageDialog } from "@/components/layout/remote-manage-dialog"
-import { ConflictDialog } from "@/components/layout/conflict-dialog"
-import { StashDialog } from "@/components/layout/stash-dialog"
-import { DirectoryBrowserDialog } from "@/components/shared/directory-browser-dialog"
-import { toErrorMessage } from "@/lib/app-error"
+import { subscribe } from "@/lib/platform"
+import { DirectoryPathInput } from "@/components/shared/directory-path-input"
 import { useSwitchToBranch } from "@/hooks/use-switch-to-branch"
 import {
   buildBranchTree,
   buildRemoteBranchSections,
   localBranchItems,
+  worktreeBranchNodes,
 } from "@/lib/branch-tree"
 import { BranchSelectorList } from "@/components/layout/branch-selector-list"
 import type {
@@ -70,27 +62,61 @@ import type {
   BranchOperationMeta,
 } from "@/lib/branch-selector-rows"
 import { useScrollbarSafeDismiss } from "@/hooks/use-scrollbar-safe-dismiss"
-import type { FolderDetail, GitBranchList, GitConflictInfo } from "@/lib/types"
+import { useGitQuickActions } from "@/hooks/use-git-quick-actions"
+import { useImeGuard } from "@/hooks/use-ime-guard"
+import type { FolderDetail, GitBranchList } from "@/lib/types"
+import { fsBaseName, siblingFsPath } from "@/lib/path-utils"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useTabActions } from "@/contexts/tab-context"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
-import { useTaskContext } from "@/contexts/task-context"
-import { useAlertContext } from "@/contexts/alert-context"
 import { useGitCredential } from "@/contexts/git-credential-context"
-
-const emitEvent = async (event: string, payload?: unknown) => {
-  try {
-    const { emit } = await import("@tauri-apps/api/event")
-    await emit(event, payload)
-  } catch {
-    /* not in Tauri */
-  }
-}
+import { ExtensionNewWorkspaceItems } from "@/components/extensions/mounts/new-workspace-items"
+import { useExtensionUiEnabled } from "@/components/extensions/use-extension-ui"
+import type {
+  NewWorkspaceDraft,
+  NewWorkspacePatch,
+} from "@/lib/extensions/types.gen"
 
 type ConfirmAction = {
-  type: "merge" | "rebase" | "delete" | "forceDelete" | "deleteRemote"
+  type:
+    | "merge"
+    | "rebase"
+    | "delete"
+    | "forceDelete"
+    | "deleteRemote"
+    | "deleteWorktree"
+    | "forceDeleteWorktree"
+    | "deleteWorktreeAndBranch"
+    | "forceDeleteWorktreeAndBranch"
   branchName: string
 }
+
+// Confirmations whose action can't be undone — their confirm button goes red.
+const DESTRUCTIVE_CONFIRMS: ReadonlySet<ConfirmAction["type"]> = new Set([
+  "delete",
+  "forceDelete",
+  "deleteRemote",
+  "deleteWorktree",
+  "forceDeleteWorktree",
+  "deleteWorktreeAndBranch",
+  "forceDeleteWorktreeAndBranch",
+])
+
+// Git's way of saying "this would throw work away — ask again with --force":
+// a worktree with uncommitted or untracked files, or a branch whose commits
+// aren't merged anywhere. Both escalate to the matching force confirm rather
+// than surfacing a raw git error the user can do nothing about.
+const FORCE_REQUIRED_RE = /--force|not fully merged/i
+
+// The four worktree-removal confirmations, decoded into the two flags the one
+// backend call takes: whether the branch (and the worktree's workspace folder)
+// goes with the directory, and whether to discard work standing in the way.
+const WORKTREE_REMOVALS = {
+  deleteWorktree: { withBranch: false, force: false },
+  deleteWorktreeAndBranch: { withBranch: true, force: false },
+  forceDeleteWorktree: { withBranch: false, force: true },
+  forceDeleteWorktreeAndBranch: { withBranch: true, force: true },
+} as const
 
 interface GitCommitSucceededEventPayload {
   folder_id: number
@@ -116,14 +142,13 @@ interface BranchDropdownProps {
 // machinery (git event subscriptions + dialogs).
 export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
   const t = useTranslations("Folder.branchDropdown")
+  const ime = useImeGuard()
   const tCommon = useTranslations("Folder.common")
   const activeFolder = folder
   const refreshFolder = useAppWorkspaceStore((s) => s.refreshFolder)
   const openWorktreeFolder = useAppWorkspaceStore((s) => s.openWorktreeFolder)
   const { openNewConversationTab } = useTabActions()
   const { openConversations } = useWorkbenchRoute()
-  const { addTask, updateTask, removeTask } = useTaskContext()
-  const { pushAlert } = useAlertContext()
   const { withCredentialRetry } = useGitCredential()
   const switchToBranch = useSwitchToBranch()
   // Grabbing the popover's inner scrollbar blurs focus, which WebKit bounces to
@@ -150,29 +175,92 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
   const isRepo = head ? head.is_repo : branch !== null
   const isDetached = !branch && !!head?.detached
 
+  // Resolve this folder's HEAD ourselves when nothing else has. The workspace
+  // polls exactly ONE folder (the active tab's), and the folder row's
+  // `git_branch` column is always null — so every chip mounted for some other
+  // folder used to read `isRepo === false` and render "no branch" forever. That
+  // is what a canvas board is: many folders on screen at once, none of them the
+  // active tab. Idempotent + in-flight-deduped in the store, so N chips over M
+  // folders make M requests; the active folder's poll keeps owning freshness.
+  const ensureGitHead = useAppWorkspaceStore((s) => s.ensureGitHead)
+  useEffect(() => {
+    if (isChatMode || head || !folderId || !folderPath) return
+    ensureGitHead(folderId, folderPath)
+  }, [isChatMode, head, folderId, folderPath, ensureGitHead])
+
   const [branchList, setBranchList] = useState<GitBranchList>({
     local: [],
     remote: [],
     worktree_branches: [],
+    main_worktree_branch: null,
   })
   const [newBranchOpen, setNewBranchOpen] = useState(false)
   const [newBranchName, setNewBranchName] = useState("")
-  const [loading, setLoading] = useState(false)
   const [dropdownOpen, setDropdownOpen] = useState(false)
   const [branchLoading, setBranchLoading] = useState(false)
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null)
   const [worktreeOpen, setWorktreeOpen] = useState(false)
-  const [worktreeBrowserOpen, setWorktreeBrowserOpen] = useState(false)
   const [worktreeBranchName, setWorktreeBranchName] = useState("")
   const [worktreePath, setWorktreePath] = useState("")
-  const [manageRemotesOpen, setManageRemotesOpen] = useState(false)
-  const [stashDialogOpen, setStashDialogOpen] = useState(false)
-  const [conflictInfo, setConflictInfo] = useState<GitConflictInfo | null>(null)
-  const taskSeq = useRef(0)
+  // What the new worktree's branch starts from: only ever a starting point an
+  // extension's field proposed and `checkNewWorkspacePatch` let through
+  // (extensions plan §8.5 `newWorkspaceItems`). `null` = git's default, HEAD
+  // when the worktree is created — exactly as without extensions (also once
+  // the switch is turned off with the dialog open); it is never pieced
+  // together from the cached branch name or a short sha.
+  const [worktreeBaseRef, setWorktreeBaseRef] = useState<string | null>(null)
+  const extensionsUi = useExtensionUiEnabled()
+  const effectiveBase: string | null = extensionsUi ? worktreeBaseRef : null
+  const tExtensionItems = useTranslations("extensions.B6")
+  // The form as extension fields see it. `baseRef: null` tells them "Codeg's
+  // default: HEAD at creation".
+  const worktreeDraft = useMemo<NewWorkspaceDraft>(
+    () => ({
+      target: "worktree",
+      path: worktreePath.trim() || null,
+      branch: worktreeBranchName.trim() || null,
+      baseRef: effectiveBase,
+      repositoryPath: folderPath || null,
+    }),
+    [worktreePath, worktreeBranchName, effectiveBase, folderPath]
+  )
+  // A checked patch fills the form; the person still presses "Create".
+  const applyWorktreePatch = useCallback((patch: NewWorkspacePatch) => {
+    if (patch.path) setWorktreePath(patch.path)
+    if (patch.branch) setWorktreeBranchName(patch.branch)
+    if (patch.baseRef) setWorktreeBaseRef(patch.baseRef)
+  }, [])
+
+  // Task running, credential retry, pull/fetch/window openers and the
+  // conflict/stash dialogs all live in the shared hook, so the aux-panel git
+  // tabs drive the exact same machinery from their own toolbars.
+  const {
+    running: loading,
+    runGitTask,
+    pull: handlePull,
+    fetchAll,
+    updateBranch,
+    openCommitWindow: openCommit,
+    openPushWindow: openPush,
+    reportConflict,
+    dialogs: gitDialogs,
+  } = useGitQuickActions({ folderId, folderPath })
 
   const worktreeBranchSet = useMemo(
     () => new Set(branchList.worktree_branches),
     [branchList.worktree_branches]
+  )
+  // The worktree shortcut section: the branches this repo has checked out
+  // elsewhere, listed above Local so switching to a worktree is one place to
+  // look instead of a hunt through every local branch. They stay in the local
+  // tree too — `local` is still the full `git branch` list.
+  const worktreeNodes = useMemo(
+    () =>
+      worktreeBranchNodes(
+        branchList.worktree_branches,
+        branchList.main_worktree_branch
+      ),
+    [branchList.worktree_branches, branchList.main_worktree_branch]
   )
   const localNodes = useMemo(
     () => buildBranchTree(localBranchItems(branchList.local), "local"),
@@ -185,7 +273,12 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
   // Operations shown as a searchable block at the top of the popup; the list
   // resolves each id to an icon and dispatches back through `runOperation`.
   // `groupEnd` inserts a separator after that op (non-search) to restore the old
-  // menu's pull/fetch | commit/push | new | stash | remotes blocking.
+  // menu's pull/fetch | commit/push | new blocking. Deliberately short: this chip
+  // sits under the composer and is first of all a BRANCH picker, so the
+  // long-tail operations (stash, unstash, manage remotes) live in the aux
+  // panel's git tabs — the changes tab owns the working-tree ones, the commits
+  // tab owns the remotes. The last entry carries no `groupEnd`: the row builder
+  // already separates the operation block from the branch tree.
   const operations = useMemo<BranchOperationMeta[]>(
     () => [
       { id: "pull", label: t("pullCode") },
@@ -193,10 +286,7 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
       { id: "commit", label: t("openCommitWindow") },
       { id: "push", label: t("pushCode"), groupEnd: true },
       { id: "newBranch", label: t("newBranch") },
-      { id: "newWorktree", label: t("newWorktree"), groupEnd: true },
-      { id: "stash", label: t("stashChanges") },
-      { id: "stashPop", label: t("stashPop"), groupEnd: true },
-      { id: "manageRemotes", label: t("manageRemotes") },
+      { id: "newWorktree", label: t("newWorktree") },
     ],
     [t]
   )
@@ -207,12 +297,18 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
 
   useEffect(() => {
     if (!folderId) return
+    let disposed = false
     let unlisten: (() => void) | null = null
     subscribe<GitCommitSucceededEventPayload>(
       "folder://git-commit-succeeded",
       (payload) => {
         if (payload.folder_id !== folderId) return
+        // Folder-scoped toast id: this component is mounted once per
+        // conversation tile, and the changes tab raises the same toast locally
+        // after a quick commit. Sharing one id makes sonner update a single
+        // toast instead of stacking one per listener.
         toast.success(t("toasts.commitCodeCompleted"), {
+          id: `git-commit-succeeded:${folderId}`,
           description: t("toasts.committedFiles", {
             count: payload.committed_files,
           }),
@@ -221,18 +317,22 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
       }
     )
       .then((fn) => {
-        unlisten = fn
+        // Gone before the listener was in: let go of it now.
+        if (disposed) fn()
+        else unlisten = fn
       })
       .catch((err) => {
         console.error("[BranchDropdown] failed to listen commit event:", err)
       })
     return () => {
+      disposed = true
       unlisten?.()
     }
   }, [folderId, refresh, t])
 
   useEffect(() => {
     if (!folderId) return
+    let disposed = false
     let unlisten: (() => void) | null = null
     subscribe<GitPushSucceededEventPayload>(
       "folder://git-push-succeeded",
@@ -255,51 +355,18 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
       }
     )
       .then((fn) => {
-        unlisten = fn
+        // Gone before the listener was in: let go of it now.
+        if (disposed) fn()
+        else unlisten = fn
       })
       .catch((err) => {
         console.error("[BranchDropdown] failed to listen push event:", err)
       })
     return () => {
+      disposed = true
       unlisten?.()
     }
   }, [folderId, refresh, t])
-
-  async function runGitTask<T>(
-    label: string,
-    action: () => Promise<T>,
-    getSuccessDescription?: (result: T) => string | false | undefined,
-    onError?: (errorMsg: string) => boolean
-  ) {
-    const taskId = `git-${++taskSeq.current}-${Date.now()}`
-    setLoading(true)
-    addTask(taskId, label)
-    updateTask(taskId, { status: "running" })
-    try {
-      const result = await action()
-      const successDescription = getSuccessDescription?.(result)
-      updateTask(taskId, { status: "completed" })
-      refresh()
-      void emitEvent("folder://git-branch-changed", { folder_id: folderId })
-      if (successDescription !== false) {
-        toast.success(
-          t("toasts.taskCompleted", { label }),
-          successDescription ? { description: successDescription } : undefined
-        )
-      }
-    } catch (err) {
-      removeTask(taskId)
-      const errorMsg = toErrorMessage(err)
-      if (onError?.(errorMsg)) {
-        return
-      }
-      const errorTitle = t("toasts.taskFailed", { label })
-      pushAlert("error", errorTitle, errorMsg)
-      toast.error(errorTitle, { description: errorMsg })
-    } finally {
-      setLoading(false)
-    }
-  }
 
   const loadAllBranches = useCallback(async () => {
     if (!folderPath) return
@@ -308,7 +375,12 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
       const list = await gitListAllBranches(folderPath)
       setBranchList(list)
     } catch {
-      setBranchList({ local: [], remote: [], worktree_branches: [] })
+      setBranchList({
+        local: [],
+        remote: [],
+        worktree_branches: [],
+        main_worktree_branch: null,
+      })
     } finally {
       setBranchLoading(false)
     }
@@ -339,28 +411,6 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
     })
   }
 
-  // Pull, invoked by the dropdown's "Pull Code" menu item.
-  function handlePull() {
-    setDropdownOpen(false)
-    void runGitTask(
-      t("tasks.pullCode"),
-      () =>
-        withCredentialRetry((creds) => gitPull(folderPath, creds), {
-          folderPath,
-        }),
-      (result) => {
-        if (result.conflict?.has_conflicts) {
-          setConflictInfo(result.conflict)
-          return false
-        }
-        if (result.updated_files === 0) {
-          return t("toasts.allFilesUpToDate")
-        }
-        return t("toasts.updatedFiles", { count: result.updated_files })
-      }
-    )
-  }
-
   async function handleNewBranch() {
     const name = newBranchName.trim()
     if (!name) return
@@ -377,31 +427,19 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
     for (let i = 0; i < 6; i++) {
       random += chars[Math.floor(Math.random() * chars.length)]
     }
-    const folderName = folderPath.split("/").filter(Boolean).pop() ?? "project"
+    // `folderPath` is a native OS path. Splitting it on "/" alone left every
+    // Windows repo with no name and no parent — `lastIndexOf("/")` returns -1
+    // there, so the prefilled worktree path came out as the bare relative
+    // "/C:\work\repo-main-abc123" instead of a sibling directory.
+    const folderName = fsBaseName(folderPath) || "project"
     const currentBranch = branch ?? "main"
     const defaultBranch = `cv-${currentBranch}-${random}`
-    const parentDir = folderPath.substring(0, folderPath.lastIndexOf("/"))
     setWorktreeBranchName(defaultBranch)
-    setWorktreePath(`${parentDir}/${folderName}-${currentBranch}-${random}`)
+    setWorktreePath(
+      siblingFsPath(folderPath, `${folderName}-${currentBranch}-${random}`)
+    )
+    setWorktreeBaseRef(null)
     setWorktreeOpen(true)
-  }
-
-  async function handleBrowseWorktreePath() {
-    // The worktree is created on whatever host runs the git binary — local
-    // for the desktop, remote for a remote workspace. The picker must
-    // therefore browse the matching filesystem, otherwise the user
-    // ends up with a path the wrong side can't resolve.
-    if (isDesktop() && getActiveRemoteConnectionId() === null) {
-      const selected = await openFileDialog({
-        directory: true,
-        multiple: false,
-      })
-      if (selected) {
-        setWorktreePath(Array.isArray(selected) ? selected[0] : selected)
-      }
-    } else {
-      setWorktreeBrowserOpen(true)
-    }
   }
 
   async function handleNewWorktree() {
@@ -410,13 +448,20 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
     if (!name || !wtPath) return
     setWorktreeOpen(false)
     await runGitTask(t("tasks.newWorktree", { name }), async () => {
-      await gitWorktreeAdd(folderPath, name, wtPath)
+      // The path the worktree was created at: an extension's
+      // `worktree.create.before` may have chosen another (extensions plan
+      // §7.6); `wtPath` itself while extensions are off, or from a server
+      // that predates it (no answer).
+      const createdPath =
+        (await (effectiveBase
+          ? gitWorktreeAdd(folderPath, name, wtPath, effectiveBase)
+          : gitWorktreeAdd(folderPath, name, wtPath))) ?? wtPath
       // Register the worktree as a folder parented to this repo (flattened to
       // the root), then open a draft conversation in it. Once child folders are
       // merged under their parent in the sidebar, a worktree with no
       // conversations would otherwise be unreachable; this also lands the new
       // session with its cwd set to the worktree directory (detail.path).
-      const detail = await openWorktreeFolder(wtPath, folderId)
+      const detail = await openWorktreeFolder(createdPath, folderId)
       // Return to the conversation workspace if a route (e.g. Automations)
       // was covering the content region, else the new tab opens unseen.
       openConversations()
@@ -436,7 +481,7 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
           () => gitMerge(folderPath, branchName),
           (result) => {
             if (result.conflict?.has_conflicts) {
-              setConflictInfo(result.conflict)
+              reportConflict(result.conflict)
               return false
             }
             if (result.merged_commits === 0) {
@@ -452,7 +497,7 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
           () => gitRebase(folderPath, branchName),
           (result) => {
             if (result.conflict?.has_conflicts) {
-              setConflictInfo(result.conflict)
+              reportConflict(result.conflict)
               return false
             }
             return undefined
@@ -478,6 +523,40 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
           gitDeleteBranch(folderPath, branchName, true)
         )
         break
+      // All four worktree removals are the same backend call under different
+      // flags. Without --force it re-asks rather than failing, the same way
+      // `delete` escalates to `forceDelete`.
+      case "deleteWorktree":
+      case "deleteWorktreeAndBranch":
+      case "forceDeleteWorktree":
+      case "forceDeleteWorktreeAndBranch": {
+        const { withBranch, force } = WORKTREE_REMOVALS[type]
+        await runGitTask(
+          withBranch
+            ? t("tasks.removeWorktreeAndBranch", { branchName })
+            : t("tasks.removeWorktree", { branchName }),
+          () =>
+            gitRemoveWorktree(
+              folderPath,
+              branchName,
+              folderId,
+              withBranch,
+              force
+            ),
+          undefined,
+          (errorMsg) => {
+            if (force || !FORCE_REQUIRED_RE.test(errorMsg)) return false
+            setConfirmAction({
+              type: withBranch
+                ? "forceDeleteWorktreeAndBranch"
+                : "forceDeleteWorktree",
+              branchName,
+            })
+            return true
+          }
+        )
+        break
+      }
       case "deleteRemote": {
         const idx = branchName.indexOf("/")
         const remote = branchName.substring(0, idx)
@@ -506,6 +585,14 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
         return t("confirm.forceDeleteTitle")
       case "deleteRemote":
         return t("confirm.deleteRemoteTitle")
+      case "deleteWorktree":
+        return t("confirm.deleteWorktreeTitle")
+      case "forceDeleteWorktree":
+        return t("confirm.forceDeleteWorktreeTitle")
+      case "deleteWorktreeAndBranch":
+        return t("confirm.deleteWorktreeAndBranchTitle")
+      case "forceDeleteWorktreeAndBranch":
+        return t("confirm.forceDeleteWorktreeAndBranchTitle")
     }
   }
 
@@ -534,11 +621,27 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
         return t("confirm.deleteRemoteDescription", {
           branchName: confirmAction.branchName,
         })
+      case "deleteWorktree":
+        return t("confirm.deleteWorktreeDescription", {
+          branchName: confirmAction.branchName,
+        })
+      case "forceDeleteWorktree":
+        return t("confirm.forceDeleteWorktreeDescription", {
+          branchName: confirmAction.branchName,
+        })
+      case "deleteWorktreeAndBranch":
+        return t("confirm.deleteWorktreeAndBranchDescription", {
+          branchName: confirmAction.branchName,
+        })
+      case "forceDeleteWorktreeAndBranch":
+        return t("confirm.forceDeleteWorktreeAndBranchDescription", {
+          branchName: confirmAction.branchName,
+        })
     }
   }
 
   // Dispatch a top-of-list operation back to its handler. Every op closes the
-  // popover (some then open a dialog/window); `handlePull` closes it too.
+  // popover (some then open a dialog/window).
   function runOperation(opId: string) {
     setDropdownOpen(false)
     switch (opId) {
@@ -546,29 +649,13 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
         handlePull()
         break
       case "fetch":
-        void runGitTask(t("tasks.fetchInfo"), () =>
-          withCredentialRetry((creds) => gitFetch(folderPath, creds), {
-            folderPath,
-          })
-        )
+        fetchAll()
         break
       case "commit":
-        if (!folderId) return
-        openCommitWindow(folderId).catch((err) => {
-          const title = t("toasts.openCommitWindowFailed")
-          const msg = toErrorMessage(err)
-          pushAlert("error", title, msg)
-          toast.error(title, { description: msg })
-        })
+        openCommit()
         break
       case "push":
-        if (!folderId) return
-        openPushWindow(folderId).catch((err) => {
-          const title = t("toasts.openPushWindowFailed")
-          const msg = toErrorMessage(err)
-          pushAlert("error", title, msg)
-          toast.error(title, { description: msg })
-        })
+        openPush()
         break
       case "newBranch":
         setNewBranchName("")
@@ -577,24 +664,12 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
       case "newWorktree":
         handleOpenWorktreeDialog()
         break
-      case "stash":
-        setStashDialogOpen(true)
-        break
-      case "stashPop":
-        if (!folderId) return
-        openStashWindow(folderId).catch((err) => {
-          const msg = toErrorMessage(err)
-          pushAlert("error", t("stashPop"), msg)
-        })
-        break
-      case "manageRemotes":
-        setManageRemotesOpen(true)
-        break
     }
   }
 
   // Dispatch an inline branch action: switch checks out directly (that handler
-  // closes the popover itself), the rest open the shared confirm dialog.
+  // closes the popover itself), update runs straight away (it never touches the
+  // working tree), the rest open the shared confirm dialog.
   function runLeafAction(
     action: BranchLeafAction,
     fullName: string,
@@ -606,6 +681,16 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
       return
     }
     setDropdownOpen(false)
+    if (action === "pull") {
+      updateBranch(fullName, isRemote)
+      return
+    }
+    // Push opens the push window preselected for this branch, so the commits
+    // about to be published are reviewable before anything leaves the machine.
+    if (action === "push") {
+      openPush(fullName)
+      return
+    }
     setConfirmAction({ type: action, branchName: fullName })
   }
 
@@ -622,10 +707,10 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
           <button
             type="button"
             title={t("noBranch")}
-            className="flex h-6 min-w-0 items-center gap-1.5 rounded-full px-2 text-xs text-muted-foreground outline-none transition-colors hover:bg-foreground/10 hover:text-foreground"
+            className="flex h-6 min-w-0 items-center gap-1.5 rounded-4xl px-2 text-xs text-muted-foreground outline-none transition-colors hover:bg-foreground/10 hover:text-foreground"
           >
             <GitFork className="size-3 shrink-0" />
-            <span className="max-w-[160px] truncate">{t("noBranch")}</span>
+            <span className="max-w-[10rem] truncate">{t("noBranch")}</span>
           </button>
         </PopoverTrigger>
         <PopoverContent side="top" align="start" className="w-64 p-1">
@@ -660,37 +745,49 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
                 ? t("detachedHead", { sha: head?.short_sha ?? "" })
                 : (branch ?? undefined)
             }
-            className="min-w-0 gap-0.5 px-1.5"
+            // `shrink` overrides the Button's `shrink-0` so a narrow composer
+            // row ellipsizes the branch name instead of pushing the chip into
+            // the trailing status icons.
+            className="min-w-0 shrink gap-0.5 px-1.5"
           >
             {isDetached ? (
-              <GitCommitHorizontal className="size-3 shrink-0 text-muted-foreground" />
+              <GitCommitHorizontal className="me-0.5 size-3 shrink-0 text-muted-foreground" />
             ) : (
-              <GitBranch className="size-3 shrink-0 text-muted-foreground" />
+              <GitBranch className="me-0.5 size-3 shrink-0 text-muted-foreground" />
             )}
-            <span className="max-w-[160px] truncate">
+            <span className="max-w-[10rem] truncate">
               {branch ?? head?.branch ?? head?.short_sha ?? t("noBranch")}
             </span>
             <ChevronDown className="size-3 shrink-0 text-muted-foreground/60" />
           </Button>
         </PopoverTrigger>
         {/* No `overflow-hidden`: the list's inner shell clips to the rounding so
-            the right-side action bubble can overflow past this edge. */}
+            the right-side action bubble can overflow past this edge.
+            `max-h-(--radix-popover-content-available-height)` is the vertical twin
+            of the `max-w` guard: the trigger sits in the status bar, so the popup
+            opens upward and its own cap (`MAX_LIST_HEIGHT_REM`, 30rem) is a rem —
+            at 250% zoom that is 1200px, taller than the space above the trigger,
+            and the top of the list ran off the window. Radix publishes the room it
+            actually has on that side; the list below is flex-shrinkable so it
+            gives way to this cap instead of overflowing it. */}
         <PopoverContent
           ref={contentRef}
           side="top"
           align="start"
           onPointerDownOutside={onPointerDownOutside}
           onFocusOutside={onFocusOutside}
-          className="w-[22rem] max-w-[calc(100vw-1rem)] p-0"
+          className="max-h-(--radix-popover-content-available-height) w-[22rem] max-w-[calc(100vw-1rem)] p-0"
         >
           <BranchSelectorList
             operations={operations}
+            worktreeNodes={worktreeNodes}
             localNodes={localNodes}
             remoteSections={remoteSections}
             localCount={branchList.local.length}
             remoteCount={branchList.remote.length}
             branch={branch}
             worktreeBranchSet={worktreeBranchSet}
+            mainWorktreeBranch={branchList.main_worktree_branch}
             branchLoading={branchLoading}
             loading={loading}
             onRunOperation={runOperation}
@@ -716,9 +813,7 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
             <AlertDialogCancel>{tCommon("cancel")}</AlertDialogCancel>
             <AlertDialogAction
               variant={
-                confirmAction?.type === "delete" ||
-                confirmAction?.type === "forceDelete" ||
-                confirmAction?.type === "deleteRemote"
+                confirmAction && DESTRUCTIVE_CONFIRMS.has(confirmAction.type)
                   ? "destructive"
                   : "default"
               }
@@ -742,8 +837,9 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
             placeholder={t("dialogs.branchNamePlaceholder")}
             value={newBranchName}
             onChange={(e) => setNewBranchName(e.target.value)}
+            {...ime.props}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.key === "Process") return
+              if (ime.isComposing(e)) return
               if (e.key === "Enter") handleNewBranch()
             }}
             autoFocus
@@ -778,8 +874,9 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
                 placeholder={t("dialogs.branchNamePlaceholder")}
                 value={worktreeBranchName}
                 onChange={(e) => setWorktreeBranchName(e.target.value)}
+                {...ime.props}
                 onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.key === "Process") return
+                  if (ime.isComposing(e)) return
                   if (e.key === "Enter") handleNewWorktree()
                 }}
                 autoFocus
@@ -787,23 +884,36 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
             </div>
             <div className="space-y-2">
               <Label htmlFor="wt-path">{t("dialogs.worktreePathLabel")}</Label>
-              <div className="flex gap-2">
-                <Input
-                  id="wt-path"
-                  placeholder={t("dialogs.worktreePathPlaceholder")}
-                  value={worktreePath}
-                  onChange={(e) => setWorktreePath(e.target.value)}
-                  className="flex-1"
-                />
+              <DirectoryPathInput
+                id="wt-path"
+                placeholder={t("dialogs.worktreePathPlaceholder")}
+                value={worktreePath}
+                onValueChange={setWorktreePath}
+              />
+            </div>
+            {effectiveBase ? (
+              <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                <GitCommitHorizontal className="size-3.5 shrink-0" />
+                <span className="min-w-0 truncate">
+                  {tExtensionItems("startsFrom", { ref: effectiveBase })}
+                </span>
                 <Button
-                  variant="outline"
-                  size="icon"
-                  onClick={handleBrowseWorktreePath}
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={tExtensionItems("startFromHead")}
+                  title={tExtensionItems("startFromHead")}
+                  onClick={() => setWorktreeBaseRef(null)}
                 >
-                  <FolderOpen className="h-4 w-4" />
+                  <X />
                 </Button>
               </div>
-            </div>
+            ) : null}
+            <ExtensionNewWorkspaceItems
+              target="worktree"
+              draft={worktreeDraft}
+              onApplyPatch={applyWorktreePatch}
+            />
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setWorktreeOpen(false)}>
@@ -821,33 +931,7 @@ export function BranchDropdown({ folder, isChatMode }: BranchDropdownProps) {
         </DialogContent>
       </Dialog>
 
-      <DirectoryBrowserDialog
-        open={worktreeBrowserOpen}
-        onOpenChange={setWorktreeBrowserOpen}
-        onSelect={(path) => setWorktreePath(path)}
-      />
-
-      <RemoteManageDialog
-        open={manageRemotesOpen}
-        onOpenChange={setManageRemotesOpen}
-        folderPath={folderPath}
-        onSaved={() => loadAllBranches()}
-      />
-
-      <ConflictDialog
-        conflictInfo={conflictInfo}
-        folderId={folderId}
-        folderPath={folderPath}
-        onClose={() => setConflictInfo(null)}
-        onResolved={refresh}
-      />
-
-      <StashDialog
-        open={stashDialogOpen}
-        folderPath={folderPath}
-        onClose={() => setStashDialogOpen(false)}
-        onStashed={refresh}
-      />
+      {gitDialogs}
     </>
   )
 }

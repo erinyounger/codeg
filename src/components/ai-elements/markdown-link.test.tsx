@@ -9,6 +9,14 @@ const mocks = vi.hoisted(() => ({
   ),
 }))
 
+vi.mock("next-intl", () => {
+  const t = (key: string) => key
+  return { useTranslations: () => t }
+})
+vi.mock("@/hooks/use-open-url-target", () => ({
+  useOpenUrlTarget: () => () => ({ kind: "system", url: "" }),
+  isPrimaryModifier: () => false,
+}))
 vi.mock("./link-safety", async (importOriginal) => {
   // Only the streamdown hook is stubbed — `parseLocalFileTarget` stays real, so
   // the file badge's hover-actions anchor wraps it exactly as it would in the app.
@@ -24,6 +32,7 @@ vi.mock("./link-safety", async (importOriginal) => {
 })
 
 import { MarkdownLink } from "./markdown-link"
+import { SessionLinkOpenerContext } from "./session-link-opener"
 
 describe("MarkdownLink", () => {
   beforeEach(() => {
@@ -62,48 +71,76 @@ describe("MarkdownLink", () => {
     }
   )
 
-  it("opens external links directly when link-safety approves", async () => {
+  it("opens an approved external link inside the click's own call stack", () => {
     mocks.onLinkCheck.mockReturnValue(true)
 
     render(<MarkdownLink href="https://example.com/docs">docs</MarkdownLink>)
     fireEvent.click(screen.getByRole("button"))
 
-    await waitFor(() => {
-      expect(window.open).toHaveBeenCalledWith(
-        "https://example.com/docs",
-        "_blank",
-        "noreferrer"
-      )
-    })
+    // Asserted with NO await/waitFor, deliberately — this is the regression
+    // test for #410. jsdom can't model browser user activation, but it can
+    // model "same task as the click", which is the invariant WebKit's popup
+    // blocker actually keys off. Awaiting the (synchronous) safety verdict put
+    // window.open one microtask late, and Safari / WKWebView-backed webviews
+    // silently swallowed the popup. Don't "fix" this by adding waitFor.
+    expect(window.open).toHaveBeenCalledWith(
+      "https://example.com/docs",
+      "_blank",
+      "noreferrer"
+    )
     expect(screen.queryByTestId("link-modal")).not.toBeInTheDocument()
   })
 
-  it("routes declined links through the link-safety modal hook", async () => {
+  it("routes declined links through the link-safety modal hook, in the same task", () => {
     mocks.onLinkCheck.mockReturnValue(false)
 
     render(<MarkdownLink href="file:///repo/src/app.ts">app.ts</MarkdownLink>)
     fireEvent.click(screen.getByRole("button"))
 
+    expect(screen.getByTestId("link-modal")).toBeInTheDocument()
+    expect(window.open).not.toHaveBeenCalled()
+  })
+
+  // Streamdown's contract also allows an async check. codeg's own config never
+  // returns a promise, but the fallback has to keep working — it just can't
+  // preserve the user gesture (openLinkWithSafety documents why).
+  it("still opens on a promise verdict, one microtask late", async () => {
+    mocks.onLinkCheck.mockReturnValue(Promise.resolve(true))
+
+    render(<MarkdownLink href="https://example.com/async">docs</MarkdownLink>)
+    fireEvent.click(screen.getByRole("button"))
+
+    expect(window.open).not.toHaveBeenCalled()
     await waitFor(() => {
-      expect(screen.getByTestId("link-modal")).toBeInTheDocument()
+      expect(window.open).toHaveBeenCalledWith(
+        "https://example.com/async",
+        "_blank",
+        "noreferrer"
+      )
     })
-    expect(window.open).not.toHaveBeenCalled()
   })
 
-  it("does nothing when clicking an incomplete (streaming) link", async () => {
-    render(
-      <MarkdownLink href="streamdown:incomplete-link">partial</MarkdownLink>
-    )
+  // The promises are built lazily: an eagerly-rejected one in the table would
+  // go unhandled during collection, long before the test attaches a handler.
+  it.each([
+    ["declining", () => Promise.resolve(false)],
+    // A rejected check must still land somewhere — declining beats leaving the
+    // click with no outcome and an unhandled rejection.
+    ["rejected", () => Promise.reject(new Error("check failed"))],
+  ])(
+    "falls back to the modal hook on a %s promise verdict",
+    async (_, make) => {
+      mocks.onLinkCheck.mockReturnValue(make())
 
-    const button = screen.getByRole("button")
-    expect(button).not.toHaveAttribute("data-resource-kind")
-    expect(button.querySelector("svg")).toBeNull()
+      render(<MarkdownLink href="file:///repo/src/app.ts">app.ts</MarkdownLink>)
+      fireEvent.click(screen.getByRole("button"))
 
-    fireEvent.click(button)
-    expect(window.open).not.toHaveBeenCalled()
-    expect(mocks.onLinkCheck).not.toHaveBeenCalled()
-    expect(screen.queryByTestId("link-modal")).not.toBeInTheDocument()
-  })
+      await waitFor(() => {
+        expect(screen.getByTestId("link-modal")).toBeInTheDocument()
+      })
+      expect(window.open).not.toHaveBeenCalled()
+    }
+  )
 
   describe("codeg:// reference badges", () => {
     it("renders a session link as a session badge (conversation glyph, no agent icon or status dot)", () => {
@@ -145,6 +182,28 @@ describe("MarkdownLink", () => {
       const badge = screen.getByRole("img", { name: "agent: Codex" })
       expect(badge).toHaveAttribute("data-ref-type", "agent")
       expect(badge.querySelector("svg")).not.toBeNull()
+    })
+
+    it("opens a numeric session link where the page provides an opener, and nowhere else", () => {
+      const open = vi.fn()
+      const { unmount } = render(
+        <SessionLinkOpenerContext.Provider value={open}>
+          <MarkdownLink href="codeg://session/88">Refactor parser</MarkdownLink>
+        </SessionLinkOpenerContext.Provider>
+      )
+      const button = screen.getByRole("button")
+      expect(button).toHaveAttribute("data-session-link", "88")
+      expect(button.querySelector("[data-ref-type='session']")).not.toBeNull()
+      fireEvent.click(button)
+      expect(open).toHaveBeenCalledWith(88)
+      unmount()
+      // A legacy id names no conversation of codeg's: the badge stays inert.
+      render(
+        <SessionLinkOpenerContext.Provider value={open}>
+          <MarkdownLink href="codeg://session/codex_abc">Old</MarkdownLink>
+        </SessionLinkOpenerContext.Provider>
+      )
+      expect(screen.queryByRole("button")).toBeNull()
     })
 
     it("leaves a non-reference codeg uri as a normal link", () => {
@@ -191,15 +250,13 @@ describe("MarkdownLink", () => {
       expect(container.querySelector("[data-file-actions]")).toBeNull()
     })
 
-    it("routes a file badge click through the link-safety modal hook", async () => {
+    it("routes a file badge click through the link-safety modal hook", () => {
       mocks.onLinkCheck.mockReturnValue(false)
 
       render(<MarkdownLink href="/repo/src/app.ts">app.ts</MarkdownLink>)
       fireEvent.click(screen.getByRole("button"))
 
-      await waitFor(() => {
-        expect(screen.getByTestId("link-modal")).toBeInTheDocument()
-      })
+      expect(screen.getByTestId("link-modal")).toBeInTheDocument()
       expect(window.open).not.toHaveBeenCalled()
     })
   })

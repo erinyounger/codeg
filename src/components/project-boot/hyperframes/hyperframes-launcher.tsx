@@ -4,7 +4,6 @@ import { useState, useEffect, useCallback } from "react"
 import { useTranslations } from "next-intl"
 import {
   Loader2,
-  FolderOpen,
   CircleCheck,
   CircleX,
   Circle,
@@ -35,8 +34,7 @@ import {
   FieldTitle,
   FieldDescription,
 } from "@/components/ui/field"
-import { isDesktop, openFileDialog, closeCurrentWindow } from "@/lib/platform"
-import { getActiveRemoteConnectionId } from "@/lib/transport"
+import { closeCurrentWindow } from "@/lib/platform"
 import {
   createHyperframesProject,
   openFolderInWorkspace,
@@ -46,7 +44,8 @@ import {
 } from "@/lib/api"
 import type { HyperframesSkillAgent } from "@/lib/types"
 import { extractAppCommandError, toErrorMessage } from "@/lib/app-error"
-import { DirectoryBrowserDialog } from "@/components/shared/directory-browser-dialog"
+import { joinFsPath } from "@/lib/path-utils"
+import { DirectoryPathInput } from "@/components/shared/directory-path-input"
 import { PACKAGE_MANAGER_OPTIONS } from "../shadcn/constants"
 import {
   HYPERFRAMES_RESOLUTION_OPTIONS,
@@ -55,7 +54,7 @@ import {
 
 function SectionHeader({ children }: { children: React.ReactNode }) {
   return (
-    <h4 className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground/70">
+    <h4 className="text-2xs font-medium uppercase tracking-wider text-muted-foreground/70">
       {children}
     </h4>
   )
@@ -69,7 +68,6 @@ export function HyperframesLauncher() {
   const [packageManager, setPackageManager] = useState("pnpm")
   const [resolution, setResolution] = useState("default")
   const [creating, setCreating] = useState(false)
-  const [browserOpen, setBrowserOpen] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   const [pmVersion, setPmVersion] = useState<string | null>(null)
@@ -104,6 +102,7 @@ export function HyperframesLauncher() {
   }, [])
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- probes the local toolchain; flips the checking flag before awaiting
     checkPackageManager(packageManager)
   }, [packageManager, checkPackageManager])
 
@@ -127,6 +126,7 @@ export function HyperframesLauncher() {
   }, [])
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- probes installed skills; flips the detecting flag before awaiting
     detectSkills()
   }, [detectSkills])
 
@@ -158,20 +158,6 @@ export function HyperframesLauncher() {
       // DID install should still flip to "Installed" (the backend now verifies
       // each agent actually received a skill, so a silent miss surfaces above).
       await detectSkills()
-    }
-  }
-
-  const handleBrowse = async () => {
-    // Mirror the shadcn dialog: only use the native Tauri picker when truly on
-    // a local desktop workspace; otherwise the scaffold host is remote and we
-    // must browse its filesystem instead.
-    if (isDesktop() && getActiveRemoteConnectionId() === null) {
-      const result = await openFileDialog({ directory: true, multiple: false })
-      if (!result) return
-      const selected = Array.isArray(result) ? result[0] : result
-      setSaveDirectory(selected)
-    } else {
-      setBrowserOpen(true)
     }
   }
 
@@ -262,28 +248,17 @@ export function HyperframesLauncher() {
 
             <div className="space-y-1.5">
               <Label>{t("createDialog.saveDirectory")}</Label>
-              <div className="flex gap-2">
-                <Input
-                  value={saveDirectory}
-                  onChange={(e) => setSaveDirectory(e.target.value)}
-                  placeholder={t("createDialog.saveDirectoryPlaceholder")}
-                  disabled={creating}
-                  className="flex-1"
-                />
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={handleBrowse}
-                  disabled={creating}
-                  type="button"
-                >
-                  <FolderOpen className="h-4 w-4" />
-                </Button>
-              </div>
+              <DirectoryPathInput
+                value={saveDirectory}
+                onValueChange={setSaveDirectory}
+                placeholder={t("createDialog.saveDirectoryPlaceholder")}
+                disabled={creating}
+                browseLabel={t("createDialog.browseDirectory")}
+              />
               {saveDirectory && projectName.trim() && (
                 <p className="text-xs text-muted-foreground">
                   {t("createDialog.projectPath", {
-                    path: `${saveDirectory}/${projectName.trim()}`,
+                    path: joinFsPath(saveDirectory, projectName.trim()),
                   })}
                 </p>
               )}
@@ -425,7 +400,7 @@ export function HyperframesLauncher() {
                           </span>
                         </span>
                         {installedMap[a.id] && (
-                          <span className="shrink-0 text-[10px] text-emerald-600 dark:text-emerald-500">
+                          <span className="shrink-0 text-3xs text-emerald-600 dark:text-emerald-500">
                             {t("hyperframes.installedBadge")}
                           </span>
                         )}
@@ -469,12 +444,6 @@ export function HyperframesLauncher() {
           </Button>
         </div>
       </div>
-
-      <DirectoryBrowserDialog
-        open={browserOpen}
-        onOpenChange={setBrowserOpen}
-        onSelect={(path) => setSaveDirectory(path)}
-      />
     </div>
   )
 }

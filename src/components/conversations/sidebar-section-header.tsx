@@ -1,22 +1,40 @@
 "use client"
 
-import { memo } from "react"
+import { memo, type ReactNode } from "react"
 import {
+  CalendarDays,
   ChevronRight,
   Download,
+  Ellipsis,
   FolderGit2,
   FolderOpenDot,
+  LayersPlus,
+  List,
   SquarePen,
 } from "lucide-react"
 import { useTranslations } from "next-intl"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import {
+  SIDEBAR_RECENT_FILTERS,
+  type SidebarRecentFilter,
+  type SidebarRecentGroupingMode,
+  type SidebarSectionKey,
+} from "@/lib/sidebar-view-mode-storage"
 import { cn } from "@/lib/utils"
 
 /**
- * Collapsible heading for one of the two top-level sidebar sections: "pinned"
- * (shown only when there are pinned conversations) and "folders" (wraps the
- * whole folder list). One flat row in the virtualized list, height-matched to
- * every other row (`h-[2rem]`) so `virtua`'s fixed item-size estimate stays
- * accurate.
+ * Collapsible heading for one of the top-level sidebar sections: "pinned"
+ * (shown only when there are pinned conversations), "folders" (wraps the whole
+ * folder list), "chats", and "recent". One flat row in the virtualized list,
+ * height-matched to every other row (`h-[2rem]`) so `virtua`'s fixed item-size
+ * estimate stays accurate.
  *
  * The label sits first and the disclosure chevron trails it, revealed only on
  * hover/focus (and always on touch, which has no hover). The chevron rotates via
@@ -33,17 +51,25 @@ export const SidebarSectionHeader = memo(function SidebarSectionHeader({
   onOpenFolder,
   onCloneRepository,
   onImportSessions,
+  onNewFolderGroup,
+  recentFilter,
+  onRecentFilterChange,
+  recentGroupingMode,
+  onRecentGroupingModeChange,
   topGap = false,
+  trailing,
+  labelBadge,
 }: {
-  section: "pinned" | "folders" | "chats"
+  section: SidebarSectionKey
   expanded: boolean
-  onToggle: (section: "pinned" | "folders" | "chats") => void
+  onToggle: (section: SidebarSectionKey) => void
   /**
-   * When provided on the "chats" section, renders a New-chat action button at
-   * the row's right edge, revealed only while the row is hovered/focused (and
-   * always on touch, which has no hover). A sibling of — not nested in — the
-   * toggle button (nesting buttons is invalid HTML), so clicking it never
-   * toggles the section. Must be referentially stable to preserve the memo.
+   * When provided on the "chats" or "recent" section, renders a New-chat /
+   * New-conversation action button at the row's right edge, revealed only while
+   * the row is hovered/focused (and always on touch, which has no hover). A
+   * sibling of — not nested in — the toggle button (nesting buttons is invalid
+   * HTML), so clicking it never toggles the section. Must be referentially
+   * stable to preserve the memo.
    */
   onNewChat?: () => void
   /**
@@ -63,6 +89,27 @@ export const SidebarSectionHeader = memo(function SidebarSectionHeader({
    */
   onImportSessions?: () => void
   /**
+   * When provided on the "folders" section, renders "New group" as the FIRST
+   * (leftmost) action of the cluster — it organises the list rather than adding
+   * to it, so it reads as the odd one out and the three "add a folder" actions
+   * keep their existing left-to-right positions. Must be referentially stable to
+   * preserve the memo.
+   */
+  onNewFolderGroup?: () => void
+  /**
+   * When both are provided on the "recent" section, renders a "⋯" menu LEFT
+   * of the New-conversation action that opens a labelled radio list — All /
+   * Chat / Folders — so the narrowing is spelled out rather than guessed from
+   * an icon. Unlike the other actions the trigger stays visible (not
+   * hover-revealed) whenever a filter other than "all" is active, so a
+   * narrowed list never looks like a mysteriously short one.
+   * `onRecentFilterChange` must be referentially stable to preserve the memo.
+   */
+  recentFilter?: SidebarRecentFilter
+  onRecentFilterChange?: (filter: SidebarRecentFilter) => void
+  recentGroupingMode?: SidebarRecentGroupingMode
+  onRecentGroupingModeChange?: (mode: SidebarRecentGroupingMode) => void
+  /**
    * Adds breathing room above the header so the "Folders" section reads as
    * visually separated from the "Pinned" section above it. Implemented as
    * padding (not margin) on a wrapper so the row's measured border-box grows —
@@ -70,6 +117,12 @@ export const SidebarSectionHeader = memo(function SidebarSectionHeader({
    * accounted for instead of overlapping the previous row.
    */
   topGap?: boolean
+  /** The assistants section's own right-edge actions (its filter, [+]),
+   *  drawn by the assistants' own code in the head's button look. */
+  trailing?: (buttonClassName: string) => ReactNode
+  /** Beside the title: the assistants' "waiting on you" badge while the
+   *  section is folded. */
+  labelBadge?: ReactNode
 }) {
   const t = useTranslations("Folder.sidebar")
   // Tooltips/aria-labels for the folders-section actions reuse the existing
@@ -80,10 +133,38 @@ export const SidebarSectionHeader = memo(function SidebarSectionHeader({
   const label =
     section === "pinned"
       ? t("sectionPinned")
-      : section === "chats"
-        ? t("sectionChats")
-        : t("sectionFolders")
-  const showNewChat = section === "chats" && onNewChat != null
+      : section === "assistants"
+        ? t("sectionAssistants")
+        : section === "chats"
+          ? t("sectionChats")
+          : section === "recent"
+            ? t("sectionRecent")
+            : t("sectionFolders")
+  // "Recent" gets the same right-edge affordance as "Chats": it is a section
+  // people scan to resume work, so "start a new one" belongs at its head too.
+  // The label differs — Chats starts a folderless chat, Recent starts a
+  // conversation in the active folder — but the geometry is shared.
+  const showNewChat =
+    (section === "chats" || section === "recent") && onNewChat != null
+  const newChatLabel =
+    section === "recent" ? t("newConversation") : t("newChatAction")
+  const showRecentGrouping =
+    section === "recent" &&
+    recentGroupingMode != null &&
+    onRecentGroupingModeChange != null
+  const showRecentFilter =
+    section === "recent" && recentFilter != null && onRecentFilterChange != null
+  const recentFilterOptionLabel = (filter: SidebarRecentFilter) =>
+    filter === "chats"
+      ? t("sectionChats")
+      : filter === "folders"
+        ? t("sectionFolders")
+        : filter === "cli"
+          ? t("recentFilterCli")
+          : t("recentFilterAll")
+  const recentFilterLabel = t("recentFilterTitle", {
+    filter: recentFilterOptionLabel(recentFilter ?? "all"),
+  })
   // The folders section mirrors the chats section's right-edge affordance, but
   // with two buttons (Open Folder / Clone Repository) — the same "add a folder"
   // actions the top-of-page NewFolderDropdown offers.
@@ -91,7 +172,8 @@ export const SidebarSectionHeader = memo(function SidebarSectionHeader({
     section === "folders" &&
     (onOpenFolder != null ||
       onCloneRepository != null ||
-      onImportSessions != null)
+      onImportSessions != null ||
+      onNewFolderGroup != null)
   // Shared styling for the right-edge hover-revealed action buttons (New chat on
   // the chats section; Open Folder / Clone Repository on the folders section).
   // Revealed only while the row is hovered (group/header lives on the row
@@ -105,7 +187,7 @@ export const SidebarSectionHeader = memo(function SidebarSectionHeader({
   // conversation time / shortcut badges (which fill to their own right edge),
   // breaking the shared 0.75rem right alignment.
   const actionButtonClassName = cn(
-    "flex h-6 w-6 items-center justify-end rounded-[0.375rem]",
+    "flex h-6 w-6 items-center justify-end rounded-sm",
     "cursor-pointer text-muted-foreground/90 outline-none",
     "opacity-0 group-hover/header:opacity-100 focus-visible:opacity-100",
     "[@media(hover:none)]:opacity-100",
@@ -142,6 +224,7 @@ export const SidebarSectionHeader = memo(function SidebarSectionHeader({
           )}
         >
           <span className="text-[0.875rem] font-normal">{label}</span>
+          {labelBadge}
           <ChevronRight
             aria-hidden
             className={cn(
@@ -154,30 +237,126 @@ export const SidebarSectionHeader = memo(function SidebarSectionHeader({
             )}
           />
         </button>
-        {showNewChat && (
-          <button
-            type="button"
-            // Stop the click from reaching the row (defensive — the button is a
-            // sibling, not nested, so it never triggers the toggle anyway).
-            onClick={(e) => {
-              e.stopPropagation()
-              onNewChat?.()
-            }}
-            title={t("newChatAction")}
-            aria-label={t("newChatAction")}
-            // Sized to match the folder rows' right-edge ⋯ action icon
-            // (`h-[0.875rem]`, 14px) so the two affordances read as one family —
-            // a hair smaller than the default `h-4` glyph.
-            className={cn(
-              "absolute top-1/2 right-[0.375rem] -translate-y-1/2",
-              actionButtonClassName
+        {(showNewChat || showRecentFilter || showRecentGrouping) && (
+          <div className="absolute top-1/2 right-[0.375rem] flex -translate-y-1/2 items-center gap-px">
+            {showRecentGrouping && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onRecentGroupingModeChange(
+                    recentGroupingMode === "time" ? "flat" : "time"
+                  )
+                }}
+                title={
+                  recentGroupingMode === "time"
+                    ? t("recentGroupingModeFlat")
+                    : t("recentGroupingModeTime")
+                }
+                aria-label={
+                  recentGroupingMode === "time"
+                    ? t("recentGroupingModeFlat")
+                    : t("recentGroupingModeTime")
+                }
+                className={actionButtonClassName}
+              >
+                {recentGroupingMode === "time" ? (
+                  <CalendarDays className="h-[0.875rem] w-[0.875rem]" />
+                ) : (
+                  <List className="h-[0.875rem] w-[0.875rem]" />
+                )}
+              </button>
             )}
-          >
-            <SquarePen className="h-[0.875rem] w-[0.875rem]" />
-          </button>
+            {showRecentFilter && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    // Sibling of the toggle button, so it never toggles the
+                    // section; stop propagation defensively anyway.
+                    onClick={(e) => e.stopPropagation()}
+                    title={recentFilterLabel}
+                    aria-label={recentFilterLabel}
+                    data-recent-filter={recentFilter}
+                    className={cn(
+                      actionButtonClassName,
+                      // The modal menu sets `pointer-events: none` on <body>
+                      // while open, which drops the row's hover — without this
+                      // the hover-revealed trigger fades out from under its
+                      // own open menu.
+                      "data-[state=open]:opacity-100",
+                      // An active filter is state the user must be able to see
+                      // without hovering; only the neutral "all" hides with the
+                      // rest.
+                      recentFilter !== "all" &&
+                        "opacity-100 text-sidebar-foreground/80"
+                    )}
+                  >
+                    <Ellipsis className="h-[0.875rem] w-[0.875rem]" />
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="min-w-40">
+                  <DropdownMenuLabel>
+                    {t("recentFilterMenuLabel")}
+                  </DropdownMenuLabel>
+                  <DropdownMenuRadioGroup
+                    value={recentFilter}
+                    onValueChange={(value) =>
+                      onRecentFilterChange(value as SidebarRecentFilter)
+                    }
+                  >
+                    {SIDEBAR_RECENT_FILTERS.map((filter) => (
+                      <DropdownMenuRadioItem key={filter} value={filter}>
+                        {recentFilterOptionLabel(filter)}
+                      </DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuRadioGroup>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+            {showNewChat && (
+              <button
+                type="button"
+                // Stop the click from reaching the row (defensive — the button
+                // is a sibling, not nested, so it never triggers the toggle
+                // anyway).
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onNewChat?.()
+                }}
+                title={newChatLabel}
+                aria-label={newChatLabel}
+                // Sized to match the folder rows' right-edge ⋯ action icon
+                // (`h-[0.875rem]`, 14px) so the two affordances read as one
+                // family — a hair smaller than the default `h-4` glyph.
+                className={actionButtonClassName}
+              >
+                <SquarePen className="h-[0.875rem] w-[0.875rem]" />
+              </button>
+            )}
+          </div>
+        )}
+        {trailing != null && (
+          <div className="absolute top-1/2 right-[0.375rem] flex -translate-y-1/2 items-center gap-px">
+            {trailing(actionButtonClassName)}
+          </div>
         )}
         {showFolderActions && (
           <div className="absolute top-1/2 right-[0.375rem] flex -translate-y-1/2 items-center gap-px">
+            {onNewFolderGroup != null && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onNewFolderGroup()
+                }}
+                title={t("folderGroup.newGroup")}
+                aria-label={t("folderGroup.newGroup")}
+                className={actionButtonClassName}
+              >
+                <LayersPlus className="h-[0.875rem] w-[0.875rem]" />
+              </button>
+            )}
             {onImportSessions != null && (
               <button
                 type="button"

@@ -121,7 +121,8 @@ impl SessionInfoAccess for DbSessionInfoLookup {
             created_at: Some(summary.created_at),
             updated_at: Some(summary.updated_at),
             parent_id: summary.parent_id,
-            is_delegation_child: summary.parent_id.is_some(),
+            is_delegation_child: summary.kind
+                == crate::db::entities::conversation::ConversationKind::Delegate,
             stats: None,
             messages: None,
             note: None,
@@ -274,7 +275,8 @@ fn compact_turns(turns: &[MessageTurn], max: u32) -> SessionMessages {
     }
 }
 
-/// One turn → role + truncated text (Text/Thinking blocks) + tool names.
+/// One turn → role + truncated text (Text/Thinking blocks, and a failed
+/// turn's account of the failure) + tool names.
 fn compact_turn(turn: &MessageTurn) -> SessionMessageItem {
     let role = match turn.role {
         TurnRole::User => "user",
@@ -287,7 +289,9 @@ fn compact_turn(turn: &MessageTurn) -> SessionMessageItem {
     let mut tools: Vec<String> = Vec::new();
     for block in &turn.blocks {
         match block {
-            ContentBlock::Text { text } | ContentBlock::Thinking { text } => {
+            ContentBlock::Text { text }
+            | ContentBlock::Thinking { text }
+            | ContentBlock::TurnError { message: text } => {
                 let t = text.trim();
                 if !t.is_empty() {
                     parts.push(t);
@@ -421,7 +425,7 @@ pub async fn set_session_info_settings(
 ) -> Result<SessionInfoSettings, AppCommandError> {
     #[cfg(feature = "tauri-runtime")]
     {
-        let emitter = EventEmitter::Tauri(app);
+        let emitter = EventEmitter::from_app(&app);
         set_session_info_settings_core(&db.conn, &config, &emitter, settings).await
     }
     #[cfg(not(feature = "tauri-runtime"))]
@@ -439,6 +443,8 @@ mod tests {
 
     fn turn(role: TurnRole, blocks: Vec<ContentBlock>) -> MessageTurn {
         MessageTurn {
+            send_id: None,
+            extension_appended: Vec::new(),
             id: "t".into(),
             role,
             blocks,
@@ -447,6 +453,7 @@ mod tests {
             duration_ms: None,
             model: None,
             completed_at: None,
+        agent_message_id: None,
         }
     }
 
@@ -460,12 +467,14 @@ mod tests {
                     tool_use_id: None,
                     tool_name: "Read".into(),
                     input_preview: None,
+                    status: None,
                     meta: None,
                 },
                 ContentBlock::ToolUse {
                     tool_use_id: None,
                     tool_name: "Read".into(),
                     input_preview: None,
+                    status: None,
                     meta: None,
                 },
                 ContentBlock::Thinking { text: "hmm".into() },
@@ -474,6 +483,20 @@ mod tests {
         assert_eq!(item.role, "assistant");
         assert_eq!(item.text, "hello\nhmm");
         assert_eq!(item.tools, vec!["Read".to_string()]); // deduped
+    }
+
+    /// A failed turn reads as its system line, so an agent looking at the
+    /// session sees that the turn failed, and why.
+    #[test]
+    fn compact_turn_keeps_a_failed_turn_s_account() {
+        let item = compact_turn(&turn(
+            TurnRole::System,
+            vec![ContentBlock::TurnError {
+                message: "API Error: 503".into(),
+            }],
+        ));
+        assert_eq!(item.role, "system");
+        assert_eq!(item.text, "API Error: 503");
     }
 
     #[test]
@@ -506,6 +529,7 @@ mod tests {
                 tool_use_id: None,
                 tool_name: format!("{}_{i}", "x".repeat(500)),
                 input_preview: None,
+                status: None,
                 meta: None,
             })
             .collect();
@@ -527,6 +551,7 @@ mod tests {
                     tool_use_id: None,
                     tool_name: format!("{}_{i}", "t".repeat(MAX_TOOL_NAME_CHARS)),
                     input_preview: None,
+                    status: None,
                     meta: None,
                 })
                 .collect();

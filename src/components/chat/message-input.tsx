@@ -1,52 +1,38 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { getAgentLabel } from "@/lib/custom-agents"
-import { isDesktop } from "@/lib/platform"
-import Image from "next/image"
-import { useLocale, useTranslations } from "next-intl"
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
+import { useTranslations } from "next-intl"
+import { isImeCompositionKey } from "@/lib/ime-composition"
 import { Button } from "@/components/ui/button"
 import {
   BookOpenText,
   Check,
   ChevronUp,
   ClipboardPaste,
-  Cog,
+  Clock,
   Copy,
-  FileStack,
-  FlaskConical,
-  FolderSearch,
-  GitFork,
-  Loader2,
-  Lock,
-  MessageSquarePlus,
   MessageSquareText,
-  Paperclip,
-  Plus,
   Scissors,
-  Search,
   Send,
-  Command,
-  Sparkles,
   Square,
   TextSelect,
-  Upload,
   X,
+  Zap,
 } from "lucide-react"
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "@/components/ui/popover"
 import {
   ContextMenu,
   ContextMenuContent,
@@ -57,102 +43,69 @@ import {
   ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu"
-import { ImagePreviewDialog } from "@/components/ui/image-preview-dialog"
-import { AgentIcon } from "@/components/agent-icon"
-import { cn, copyTextFromMenu, randomUUID } from "@/lib/utils"
-import {
-  buildFileUri,
-  buildFileUriWithRange,
-  formatFileRangeLabel,
-} from "@/lib/reference-link"
-import {
-  hasFileTreeDragType,
-  readFileTreeDragPayload,
-} from "@/lib/file-tree-dnd"
-import {
-  filesFromClipboard,
-  clipboardHasText,
-  imageFilesFromClipboardApi,
-} from "@/lib/clipboard-images"
+import { cn, copyTextFromMenu } from "@/lib/utils"
+import { useWebLinkDown } from "@/hooks/use-web-link"
 import { useShortcutSettings } from "@/hooks/use-shortcut-settings"
+import { imageFilesFromClipboardApi } from "@/lib/clipboard-images"
+import { toErrorMessage } from "@/lib/app-error"
+import { isNoActiveTurnRejection } from "@/lib/turn-busy"
 import {
-  readFileBase64,
-  quickMessagesList,
-  uploadAttachment,
-  uploadLocalPathToRemote,
-  isEmptyAttachmentError,
-  openSettingsWindow,
-  type SettingsSection,
-  UPLOAD_MAX_BYTES,
-  UPLOAD_I18N_KEY_TOO_LARGE,
-  UPLOAD_I18N_KEY_NOT_A_FILE,
-  UPLOAD_I18N_KEY_QUOTA_EXCEEDED,
-} from "@/lib/api"
-// Local-IPC file read (never proxied to a remote workspace). Used for the
-// thumbnail preview of a locally-dropped image whose BYTES were uploaded to
-// the remote server — `api.readFileBase64` would route through the remote
-// transport and try to read the local path on the wrong machine.
-import { readFileBase64 as readLocalFileBase64 } from "@/lib/tauri"
-import { extractAppCommandError } from "@/lib/app-error"
-import { openFileDialog } from "@/lib/platform"
-import { getActiveRemoteConnectionId } from "@/lib/transport"
+  draftFromDisplayCopy,
+  heldPromptOf,
+  PromptDeniedError,
+  type HeldPrompt,
+} from "@/lib/extensions/acp-compat"
+import { subscribeComposerDraft } from "@/lib/extensions/composer-draft"
+import { buildSteerPayload } from "@/lib/prompt-draft"
+import {
+  stepComposerHistory,
+  type HistoryDirection,
+} from "@/lib/composer-history"
 import { ServerFileBrowserDialog } from "@/components/shared/server-file-browser-dialog"
 import { toast } from "sonner"
-import { disposeTauriListener } from "@/lib/tauri-listener"
 import type {
   AgentSkillItem,
   AgentType,
   AvailableCommandInfo,
-  ExpertListItem,
-  ScienceListItem,
   PromptCapabilitiesInfo,
   PromptDraft,
+  PromptHandle,
   PromptInputBlock,
-  QuickMessage,
   SessionConfigOptionInfo,
   SessionModeInfo,
 } from "@/lib/types"
 import {
   ATTACH_FILE_TO_SESSION_EVENT,
+  ATTACH_PAGE_TO_SESSION_EVENT,
+  ATTACH_SESSION_TO_SESSION_EVENT,
   APPEND_TEXT_TO_SESSION_EVENT,
   type AttachFileToSessionDetail,
+  type AttachPageToSessionDetail,
+  type AttachSessionToSessionDetail,
   type AppendTextToSessionDetail,
 } from "@/lib/session-attachment-events"
 import {
   ConversationContextBar,
   ConversationFolderBranchPicker,
   useConversationFolderBranchPickerVisible,
+  type ConversationFolderPickerOverride,
 } from "@/components/chat/conversation-context-bar"
 import { ComposerContextUsage } from "@/components/chat/composer-context-usage"
 import { ComposerConnectionStatus } from "@/components/chat/composer-connection-status"
-import { InlineModeSelector } from "@/components/chat/mode-selector"
-import { InlineSessionConfigSelector } from "@/components/chat/session-config-selector"
-import { ModelOptionPicker } from "@/components/chat/model-option-picker"
+import { SessionSettingsPicker } from "@/components/chat/session-settings-picker"
+import type { ComposerAgentPicker } from "@/components/chat/settings-agent-rail"
 import {
-  SessionSelectorsPanel,
-  type SessionSelectorGroup,
-  type SessionSelectorSetting,
-} from "@/components/chat/session-selectors-panel"
-import {
-  deriveModelGroups,
-  isModelConfigOption,
-  modelListGroups,
-  MODEL_LIST_VIRTUALIZE_THRESHOLD,
-  type ModelOptionGroup,
-} from "@/lib/model-config-groups"
-import { DropdownRadioItemContent } from "@/components/chat/dropdown-radio-item-content"
+  buildSessionSettings,
+  type SessionSettingTarget,
+} from "@/lib/session-settings"
 import { useAgentSkills } from "@/hooks/use-agent-skills"
-import { useBuiltInExperts } from "@/hooks/use-built-in-experts"
-import { useBuiltInScience } from "@/hooks/use-built-in-science"
-import { useEnabledSkillIds } from "@/hooks/use-enabled-skill-ids"
-import { useScrollbarSafeDismiss } from "@/hooks/use-scrollbar-safe-dismiss"
-import { getExpertIcon, pickLocalized } from "@/lib/expert-presentation"
-import { getScienceIcon } from "@/lib/science-presentation"
-import { OFFICE_ACTIONS, type OfficeAction } from "@/lib/office-actions"
+import { isPrimaryPointerCoarse } from "@/hooks/use-is-coarse-pointer"
+import { useAgentVocabulary } from "@/hooks/use-agent-vocabulary"
 import {
   clearMessageInputDraftV2,
   loadMessageInputDraftV2,
   saveMessageInputDraftV2,
+  setLiveComposerContent,
 } from "@/lib/message-input-draft"
 import { rankByTextMatch } from "@/lib/fuzzy-text-match"
 import {
@@ -163,48 +116,109 @@ import {
   composerLeafText,
   docToPromptBlocks,
   serializeDocToDisplayText,
+  serializeDocToText,
 } from "@/components/chat/composer/to-prompt-blocks"
+import { textToInlineContent } from "@/components/chat/composer/plain-text-content"
 import {
-  buildEmbeddedReferenceUri,
   isEmbeddedReferenceUri,
+  stripEmbeddedReferences,
 } from "@/components/chat/composer/reference-uri"
 import {
-  applyExpertReference,
-  isComposerChromeClick,
+  blankLineAfter,
   isComposerEmpty,
+  restampExpertNames,
   restampSkillPrefixes,
-  restoreBlocksIntoEditor,
 } from "@/components/chat/composer/composer-commands"
+import { useComposerChromeFocus } from "@/components/chat/composer/use-composer-chrome-focus"
+import { COMPOSER_EDITOR_MAX_HEIGHT } from "@/components/chat/composer/composer-sizing"
 import {
-  commandInvocationToken,
+  COMPOSER_BLOCK_INSET,
+  COMPOSER_CELL_GAP,
+  COMPOSER_FRAME_PAD,
+  COMPOSER_PILL_ROUND,
+  COMPOSER_HOVER_PILL,
+  COMPOSER_TEXT_INSET,
+  COMPOSER_TEXT_LINE,
+  COMPOSER_TEXT_OPEN,
+  ComposerFrame,
+  composerOpenShape,
+  useTextWrapped,
+} from "@/components/chat/composer/composer-frame"
+import {
+  buildKnownInvocations,
   commandToReference,
+  diskSkillTrigger,
+  skillMarkedCommands,
+  skillsForMenu,
   skillToReference,
 } from "@/components/chat/composer/invocation-reference"
+import { CommandOptionLabel } from "@/components/chat/composer/command-option-label"
 import { cutSelectionToClipboard } from "@/components/chat/composer/clipboard-actions"
+import {
+  ComposerTokenAction,
+  composerTokenOpenTarget,
+} from "@/components/chat/composer/composer-token-action"
+import { selectTokenForContextMenu } from "@/components/chat/composer/token-selection"
+import type { TextToken } from "@/lib/text-token-at"
+import { sessionToSuggestion } from "@/components/chat/composer/suggestion/adapters"
+import { editorHasReference } from "@/components/chat/composer/attachment-files"
 import type { ReferenceAttrs } from "@/components/chat/composer/types"
 import type { Editor, JSONContent } from "@tiptap/core"
+import { useReferenceSearch } from "@/components/chat/composer/use-reference-search"
+import { useComposerMentionLabels } from "@/components/chat/composer/use-composer-mention-labels"
+import { ComposerAddMenu } from "@/components/chat/composer/composer-add-menu"
+import { ExtensionAttachmentSourceItems } from "@/components/extensions/mounts/attachment-sources"
+import { ExtensionComposerActions } from "@/components/extensions/mounts/composer-actions"
 import {
-  useReferenceSearch,
-  type ReferenceGroupLabels,
-} from "@/components/chat/composer/use-reference-search"
-import type { MentionUiLabels } from "@/components/chat/composer/suggestion/types"
-import {
-  imageAttachmentToPromptBlock,
-  type ImageInputAttachment,
-  type InputAttachment,
-  type ResourceInputAttachment,
-} from "./message-input-attachments"
+  ExtensionSlashCommandRows,
+  slashMenuEntryAt,
+  useExtensionSlashCommandRows,
+  type ExtensionSlashCommandRow,
+} from "@/components/extensions/mounts/slash-commands"
+import type {
+  AttachmentResolveResult,
+  SlashCommandResult,
+} from "@/lib/extensions/types.gen"
+import { ComposerImageThumbnails } from "@/components/chat/composer/composer-image-thumbnails"
+import { useComposerAttachments } from "@/components/chat/composer/use-composer-attachments"
+import { useComposerShortcuts } from "@/components/chat/composer/use-composer-shortcuts"
+import { addToDraft } from "@/components/chat/composer/add-to-draft"
+import { VoiceBar, VoiceButton } from "@/components/chat/composer/voice"
+import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
+import { isUnderWay } from "@/lib/voice/session"
+import { useVoiceShortcut } from "@/lib/voice/shortcut"
+import { useComposerVoice } from "@/lib/voice/use-composer-voice"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { useTabStore } from "@/stores/tab-store"
 
 /**
- * Payload pushed into the composer from outside (e.g. a welcome-page quick
- * action). `text` replaces the document; `skill`, when present, is prepended as
- * the leading invocation badge (serializes to `${prefix}${id}` as the first
- * token).
+ * Payload pushed into the composer from outside (e.g. a quoted transcript
+ * selection, or the selection bubble's "ask about this" text).
  */
-export interface ComposerInjectContent {
-  text: string
-  skill?: { id: string; label: string }
-}
+export type ComposerInjectContent =
+  | {
+      text: string
+      /**
+       * How `text` lands in the composer.
+       *
+       * - `"replace"` (default) swaps the whole document.
+       * - `"append"` keeps whatever the user has already drafted and adds
+       *   `text` as a trailing block, caret after it. Used for quoting a
+       *   message selection, which is only ever the *start* of what the user
+       *   is about to write.
+       */
+      mode?: "replace" | "append"
+    }
+  | {
+      /**
+       * A message this composer already let go of — a send the backend turned
+       * away after the composer had cleared itself for it — as the blocks it
+       * was sent as. It comes back whole, badges and images included, and
+       * AFTER whatever the composer holds by then: usually nothing, but what
+       * the user has started writing since is never replaced.
+       */
+      handBack: PromptInputBlock[]
+    }
 
 interface MessageInputProps {
   onSend: (draft: PromptDraft, modeId?: string | null) => void
@@ -215,6 +229,10 @@ interface MessageInputProps {
   onFocus?: () => void
   className?: string
   isPrompting?: boolean
+  /** A prompt sent from here is still being admitted (extension hooks run
+   *  before the turn starts): the stop button stands in for send, and stops
+   *  it before it goes out. */
+  isAdmitting?: boolean
   onCancel?: () => void
   modes?: SessionModeInfo[]
   configOptions?: SessionConfigOptionInfo[]
@@ -224,9 +242,31 @@ interface MessageInputProps {
   onModeChange?: (modeId: string) => void
   onConfigOptionChange?: (configId: string, valueId: string) => void
   agentType?: AgentType | null
+  /** The agents to switch between, in the settings chip's popover (see
+   *  `SessionSettingsPicker`). Keep it stable between renders. Without it the
+   *  chip only edits the settings of the agent there is. */
+  agentPicker?: ComposerAgentPicker | null
   availableCommands?: AvailableCommandInfo[] | null
+  /**
+   * The prompt the agent predicts the user will send next (claude-agent-acp
+   * 0.92.0). Between turns the empty composer shows it as its placeholder and
+   * a bare Tab fills it in, sending nothing. Not offered while a turn runs,
+   * while the composer is disabled, or while a queued message is being edited.
+   */
+  promptSuggestion?: string | null
+  /**
+   * The agent's command list is still on its way (the connection is being
+   * established). The editor stays typable throughout, so `/` opens its panel
+   * on a loading row instead of silently doing nothing, and fills in the moment
+   * `availableCommands` lands.
+   */
+  commandsLoading?: boolean
   promptCapabilities: PromptCapabilitiesInfo
   attachmentTabId?: string | null
+  /** Identity + switching for a composer that isn't in a tab (a canvas card).
+   *  Passed straight to the folder picker below the composer; without it that
+   *  picker falls back to the workspace's active tab. */
+  folderPickerOverride?: ConversationFolderPickerOverride
   draftStorageKey?: string | null
   isActive?: boolean
   /** Paint the flowing active-session gradient on the composer border. Set only
@@ -234,7 +274,14 @@ interface MessageInputProps {
    *  non-tiled session keeps the plain default border. Independent of
    *  `isActive` (which still drives auto-focus/connect). */
   showActiveFlow?: boolean
-  onEnqueue?: (draft: PromptDraft, modeId: string | null) => void
+  /** Queue the draft. `opts.promptHandle`: the draft is the approved display
+   *  copy of a prompt the backend holds (a steer an extension admitted and
+   *  the turn's end rerouted; plan §7.3), and the row sends that handle. */
+  onEnqueue?: (
+    draft: PromptDraft,
+    modeId: string | null,
+    opts?: { promptHandle?: PromptHandle | null }
+  ) => void
   /** Id of the queue item being edited — the stable key for (re)hydration, so
    *  switching between two items with identical display text still reloads. */
   editingItemId?: string | null
@@ -248,163 +295,49 @@ interface MessageInputProps {
   isEditingQueueItem?: boolean
   onSaveQueueEdit?: (draft: PromptDraft) => void
   onCancelQueueEdit?: () => void
-  /** Fork the session and send `draft`. Fire-and-forget: the input consumes the
-   *  draft synchronously (clears on click); the parent re-queues it if the fork
-   *  can't run, so it is never lost. */
-  onForkSend?: (draft: PromptDraft, modeId?: string | null) => void
+  /** Send the draft into the RUNNING turn over the session's live-feedback
+   *  channel (see {@link steerChannel}). Present only on sessions with a
+   *  working delivery channel — when absent, the prompting branch renders its
+   *  historical Stop-only form. `text` is the recorded/display form; `blocks`
+   *  carries the full draft whenever it holds more than plain text (image
+   *  attachments, file badges), encoded exactly like a normal send. Awaited:
+   *  resolve = recorded (clear the draft); reject = failure, where a turn-end
+   *  `NoActiveTurn` race falls back to the queue and anything else keeps the
+   *  draft. */
+  onSteer?: (text: string, blocks?: PromptInputBlock[]) => Promise<void>
+  /** Which channel {@link onSteer} rides (`useSessionFeedback().channel`).
+   *  Picks the honest copy for the mid-turn action: `native` = inserted into
+   *  the turn immediately, `pull` = recorded as a note the agent reads on its
+   *  next `check_user_feedback` call. Defaults to `pull` — the weaker promise
+   *  — so a caller that wires `onSteer` and forgets this understates delivery
+   *  rather than claiming an insert that never happened (same reason
+   *  `FeedbackDialog.channel` defaults to `pull`). */
+  steerChannel?: "native" | "pull"
   /** Open the live-feedback dialog (from the "+" menu). When omitted the entry
    *  is hidden (feature off). */
   onAddFeedback?: () => void
   /** Grey out the live-feedback "+" entry when a note can't be sent right now
    *  (no active turn / agent lacks the tool). */
   feedbackAddDisabled?: boolean
+  /**
+   * The current session's user prompts, oldest first — the ArrowUp/ArrowDown
+   * recall history. A GETTER rather than an array on purpose: prompts are
+   * append-only and the runtime store updates on every streaming token, so a
+   * reactive prop would recompute (and re-render the composer) per token for a
+   * list that is only read when the user presses Up/Down. Absent for a surface
+   * with no session, or a brand-new one — which then simply has no history.
+   */
+  getSentHistory?: () => string[]
   injectContent?: ComposerInjectContent | null
   onInjectConsumed?: () => void
-}
-
-const MIME_BY_EXT: Record<string, string> = {
-  txt: "text/plain",
-  md: "text/markdown",
-  json: "application/json",
-  yaml: "application/yaml",
-  yml: "application/yaml",
-  csv: "text/csv",
-  html: "text/html",
-  css: "text/css",
-  js: "text/javascript",
-  mjs: "text/javascript",
-  cjs: "text/javascript",
-  ts: "text/typescript",
-  tsx: "text/tsx",
-  jsx: "text/jsx",
-  py: "text/x-python",
-  rs: "text/rust",
-  go: "text/x-go",
-  java: "text/x-java-source",
-  xml: "application/xml",
-  toml: "application/toml",
-  pdf: "application/pdf",
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  gif: "image/gif",
-  webp: "image/webp",
-  svg: "image/svg+xml",
-}
-
-function fileNameFromPath(path: string): string {
-  return path.split(/[/\\]/).pop() || path
-}
-
-function mimeTypeFromPath(path: string): string | null {
-  const ext = path.split(".").pop()?.toLowerCase() ?? ""
-  return MIME_BY_EXT[ext] ?? null
-}
-
-function hasDragFiles(dataTransfer: DataTransfer | null): boolean {
-  if (!dataTransfer?.types) return false
-  return Array.from(dataTransfer.types).includes("Files")
-}
-
-function pointWithinElement(
-  position: { x: number; y: number },
-  element: HTMLElement
-): boolean {
-  // Inactive conversation tabs are kept mounted at `absolute inset-0` with
-  // `visibility: hidden` (see ConversationDetailPanel), so their bounding rect
-  // overlaps the active tab's. Without this guard every tab's Tauri drag
-  // listener would treat the same OS drop as falling inside its own input,
-  // and dropped files would silently fan out across every open conversation.
-  const style = element.ownerDocument?.defaultView?.getComputedStyle(element)
-  if (style) {
-    if (
-      style.visibility === "hidden" ||
-      style.display === "none" ||
-      style.pointerEvents === "none"
-    ) {
-      return false
-    }
-  }
-  const rect = element.getBoundingClientRect()
-  if (rect.width === 0 || rect.height === 0) return false
-  const dpr = window.devicePixelRatio || 1
-  const candidates = [
-    { x: position.x, y: position.y },
-    { x: position.x / dpr, y: position.y / dpr },
-  ]
-  return candidates.some(
-    (point) =>
-      point.x >= rect.left &&
-      point.x <= rect.right &&
-      point.y >= rect.top &&
-      point.y <= rect.bottom
-  )
-}
-
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onerror = () => {
-      reject(reader.error ?? new Error("Failed to read blob"))
-    }
-    reader.onload = () => {
-      if (typeof reader.result !== "string") {
-        reject(new Error("Unexpected non-string blob reader result"))
-        return
-      }
-      const markerIndex = reader.result.indexOf(",")
-      resolve(
-        markerIndex >= 0 ? reader.result.slice(markerIndex + 1) : reader.result
-      )
-    }
-    reader.readAsDataURL(blob)
-  })
-}
-
-function getFilePath(file: File): string | null {
-  const withPath = file as File & { path?: string; webkitRelativePath?: string }
-  if (typeof withPath.path === "string" && withPath.path.trim().length > 0) {
-    return withPath.path
-  }
-  if (
-    typeof withPath.webkitRelativePath === "string" &&
-    withPath.webkitRelativePath.trim().length > 0
-  ) {
-    return withPath.webkitRelativePath
-  }
-  return null
-}
-
-const TEXT_LIKE_MIME_PREFIXES = [
-  "text/",
-  "application/json",
-  "application/xml",
-  "application/yaml",
-  "application/x-yaml",
-  "application/toml",
-  "application/javascript",
-  "application/typescript",
-]
-const DRAG_DROP_IMAGE_MAX_BYTES = 20_000_000
-
-function isTextLikeFile(file: File): boolean {
-  const mime = file.type.toLowerCase()
-  if (mime) {
-    if (TEXT_LIKE_MIME_PREFIXES.some((prefix) => mime.startsWith(prefix))) {
-      return true
-    }
-  }
-  const ext = file.name.split(".").pop()?.toLowerCase()
-  if (!ext) return false
-  return Boolean(
-    MIME_BY_EXT[ext]?.startsWith("text/") ||
-    ["json", "yaml", "yml", "xml", "toml", "md", "csv"].includes(ext)
-  )
-}
-
-function buildClipboardResourceUri(name: string): string {
-  const normalizedName = name.trim() || "clipboard-resource"
-  return `clipboard://${encodeURIComponent(normalizedName)}-${randomUUID()}`
+  /**
+   * The conversation this composer writes to (its database id; `null` for a
+   * conversation without a row yet). Set only by the conversation view: it
+   * makes the composer take the drafts extensions ask for
+   * (`requestComposerDraft`, plan deltas D51) — those for this conversation,
+   * and those for the active one while `isActive`. Left unset, it takes none.
+   */
+  conversationId?: number | null
 }
 
 // Non-image files attach as inline file badges in the editor (like `@`-file
@@ -412,7 +345,7 @@ function buildClipboardResourceUri(name: string): string {
 // that uri directly (it serializes to a ResourceLink and round-trips through the
 // draft doc untouched). A path-less file (a local-desktop paste/drop carrying
 // inline bytes — an embedded resource or a `data:` link) can't live in the doc,
-// so its badge carries an inert `codeg://embedded/<uuid>` display uri
+// so its badge carries an inert `codeg://embedded/…` display uri
 // (`buildEmbeddedReferenceUri`) while the real bytes-bearing block is held in the
 // `embeddedPayloadsRef` map keyed by that uri. `docToPromptBlocks` drops the
 // embedded badge from the prose; `buildDraft` appends the mapped block for every
@@ -421,52 +354,156 @@ function buildClipboardResourceUri(name: string): string {
 // sanitize/harden pipeline, so it renders as an inert file badge, not a blocked
 // link — see {@link buildEmbeddedReferenceUri} / {@link isEmbeddedReferenceUri}.
 
-/** Whether the document already holds a file reference badge for `uri` (used to
- *  dedupe repeated drops/picks of the same path, mirroring the old seen-set). */
-function editorHasFileReference(editor: Editor, uri: string): boolean {
-  let found = false
-  editor.state.doc.descendants((node) => {
-    if (found) return false
-    if (
-      node.type.name === "reference" &&
-      node.attrs?.refType === "file" &&
-      node.attrs?.uri === uri
-    ) {
-      found = true
-      return false
-    }
-    return true
-  })
-  return found
-}
+/** The notice for a send held while the agent is still responding (see
+ *  `handleSend`), under one id: pressing Enter into the hold again updates the
+ *  toast on screen instead of stacking another copy of it. */
+const HELD_WHILE_RESPONDING_TOAST = "composer-held-while-responding"
 
-/** Drop embedded-attachment reference badges from a draft document before it is
- *  persisted: their bytes live only in the in-memory `embeddedPayloadsRef` map
- *  (never serialized into the draft), so a restored badge would send nothing.
- *  Identified purely by the unambiguous `codeg://embedded/…` display uri (no map
- *  needed) — a real `file://` attachment is never matched. Stripping at save
- *  keeps the live badge visible this session but matches the pre-existing
- *  behavior where out-of-band pasted bytes don't survive a draft round-trip. */
-function stripEmbeddedReferences(doc: JSONContent): JSONContent {
-  if (!doc.content) return doc
-  const content: JSONContent[] = []
-  for (const child of doc.content) {
-    if (
-      child.type === "reference" &&
-      typeof child.attrs?.uri === "string" &&
-      isEmbeddedReferenceUri(child.attrs.uri)
-    ) {
-      continue
-    }
-    content.push(stripEmbeddedReferences(child))
+/** The box's two shapes (see `ComposerFrame`). One line: "+", the
+ *  extensions' buttons, the editor, the settings chip — as wide as the
+ *  values it shows, which leave the editor its room (`textRef`) — the
+ *  microphone and send. Open: the image strip (when there is one), the
+ *  editor, then "+", the extensions' buttons, the chip (taking what room is
+ *  left), the microphone and send. The extensions' buttons are in the same place in both, so they are on hand in
+ *  either. Dictating, always open: the recording's bar in the place of the
+ *  buttons, all but send. */
+const SHAPE_LINE = {
+  areas: '"plus ext editor capsule mic send"',
+  columns: "auto auto minmax(0,1fr) auto auto auto",
+}
+/** The same while the chip has no values to fit to the room (they are still
+ *  loading, or it reads the agent's name): its column is capped instead, at
+ *  what the "+", the microphone, send, their gaps (8rem) and the editor's
+ *  4.75rem leave. */
+const SHAPE_LINE_NO_VALUES = {
+  ...SHAPE_LINE,
+  columns:
+    "auto auto minmax(0,1fr) fit-content(calc(100% - 12.75rem)) auto auto",
+}
+const OPEN_COLUMNS = "auto auto minmax(0,1fr) auto auto"
+const OPEN_BUTTONS = "plus ext capsule mic send"
+const VOICE_BUTTONS = "voice voice voice voice send"
+
+/** Whether a new conversation's tab, or a conversation, is still there to be
+ *  opened with its draft. */
+function draftHasHome(
+  conversationId: number | null,
+  tabId: string | null
+): boolean {
+  const { rawTabs } = useTabStore.getState()
+  if (conversationId === null) {
+    return rawTabs.some((tab) => tab.id === tabId && tab.conversationId == null)
   }
-  return { ...doc, content }
+  return (
+    rawTabs.some((tab) => tab.conversationId === conversationId) ||
+    useAppWorkspaceStore
+      .getState()
+      .conversations.some((row) => row.id === conversationId)
+  )
 }
 
-function buildDataUri(base64Data: string, mimeType: string | null): string {
-  const safeMime =
-    mimeType && mimeType.trim() ? mimeType : "application/octet-stream"
-  return `data:${safeMime};base64,${base64Data}`
+/** The "Space to use" pill after a suggested reply. */
+const SUGGESTION_PILL =
+  "rounded-4xl border border-muted-foreground/40 px-2 text-xs leading-[1.125rem] whitespace-nowrap"
+
+/**
+ * The predicted follow-up prompt over the empty editor, in the placeholder's
+ * place and colour, with what takes it — a Space (or a Tab) — in a pill right
+ * after it. In the editor's cell, over the editor (never in the way of a
+ * click: the editor under it takes the focus), on its lines: on the one line
+ * (`COMPOSER_TEXT_LINE`'s 2rem) in one line, and if it does not fit there —
+ * too wide, or more than one line of its own — it says so (`onOverflow`, read
+ * on the one line and as its width changes), for the box to open; open
+ * (`COMPOSER_TEXT_OPEN`), wrapped over as many 1.375rem lines as it takes, the
+ * pill at its end, the cell as tall as they are. Open, a change of its width
+ * (the box resized) asks for it to be measured on the one line again
+ * (`onRefit`): it may fit there now.
+ */
+function SuggestionHint({
+  suggestion,
+  hint,
+  open,
+  onOverflow,
+  onRefit,
+}: {
+  suggestion: string
+  hint: string
+  open: boolean
+  onOverflow: () => void
+  onRefit: () => void
+}) {
+  const textRef = useRef<HTMLSpanElement>(null)
+  const boxRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (open) return
+    const text = textRef.current
+    if (!text) return
+    // A line break of its own: never one line (the one line would run its
+    // lines together).
+    if (suggestion.includes("\n")) {
+      onOverflow()
+      return
+    }
+    // Layout px on both sides, so a zoomed canvas reads the same.
+    const read = () => {
+      if (text.scrollWidth > text.clientWidth + 1) onOverflow()
+    }
+    read()
+    if (typeof ResizeObserver === "undefined") return
+    const ro = new ResizeObserver(read)
+    ro.observe(text)
+    return () => ro.disconnect()
+  }, [open, suggestion, onOverflow])
+  useLayoutEffect(() => {
+    if (!open) return
+    const box = boxRef.current
+    if (!box || typeof ResizeObserver === "undefined") return
+    let width: number | null = null
+    const ro = new ResizeObserver(() => {
+      const now = box.offsetWidth
+      if (width !== null && now !== width) onRefit()
+      width = now
+    })
+    ro.observe(box)
+    return () => ro.disconnect()
+  }, [open, onRefit])
+
+  const tone =
+    "pointer-events-none z-10 text-base text-muted-foreground md:text-sm"
+  if (!open) {
+    return (
+      <div
+        aria-hidden
+        data-prompt-suggestion=""
+        className={cn(tone, "flex h-8 min-w-0 items-center gap-2")}
+      >
+        <span ref={textRef} className="min-w-0 truncate">
+          {suggestion}
+        </span>
+        <span className={cn(SUGGESTION_PILL, "shrink-0")}>{hint}</span>
+      </div>
+    )
+  }
+  return (
+    <div
+      ref={boxRef}
+      aria-hidden
+      data-prompt-suggestion=""
+      // Inset as the open text is (`COMPOSER_TEXT_OPEN`).
+      className={cn(
+        tone,
+        COMPOSER_TEXT_INSET,
+        "min-w-0 pe-1 leading-[1.375rem] break-words whitespace-pre-wrap"
+      )}
+    >
+      {suggestion}
+      <span
+        className={cn(SUGGESTION_PILL, "ms-2 inline-block align-[0.0625rem]")}
+      >
+        {hint}
+      </span>
+    </div>
+  )
 }
 
 function SelectorLoadingChip({ label }: { label: string }) {
@@ -478,21 +515,6 @@ function SelectorLoadingChip({ label }: { label: string }) {
   )
 }
 
-// Groups for the searchable + virtualized model picker, or `null` when the
-// option should keep the lightweight selectors. Only the MODEL option, and only
-// when its list is long enough to jank, qualifies. Falls back to a single
-// headerless group for a long flat (un-prefixed) list.
-function modelPickerGroups(
-  option: SessionConfigOptionInfo
-): ModelOptionGroup[] | null {
-  if (!isModelConfigOption(option)) return null
-  if (option.kind.type !== "select") return null
-  if (option.kind.options.length <= MODEL_LIST_VIRTUALIZE_THRESHOLD) return null
-  // Preserve derived `provider/` groups, server-provided groups, or a flat list
-  // (never silently flatten server groups — keeps wide/collapsed consistent).
-  return modelListGroups(option)
-}
-
 export function MessageInput({
   onSend,
   placeholder,
@@ -502,6 +524,7 @@ export function MessageInput({
   onFocus,
   className,
   isPrompting = false,
+  isAdmitting = false,
   onCancel,
   modes,
   configOptions,
@@ -511,9 +534,13 @@ export function MessageInput({
   onModeChange,
   onConfigOptionChange,
   agentType,
+  agentPicker = null,
   availableCommands,
+  promptSuggestion,
+  commandsLoading = false,
   promptCapabilities,
   attachmentTabId,
+  folderPickerOverride,
   draftStorageKey,
   isActive = false,
   showActiveFlow = false,
@@ -524,81 +551,303 @@ export function MessageInput({
   isEditingQueueItem = false,
   onSaveQueueEdit,
   onCancelQueueEdit,
-  onForkSend,
+  onSteer,
+  steerChannel = "pull",
   onAddFeedback,
   feedbackAddDisabled,
   injectContent,
   onInjectConsumed,
+  conversationId,
+  getSentHistory,
 }: MessageInputProps) {
   const t = useTranslations("Folder.chat.messageInput")
+  const tExt = useTranslations("extensions.X3")
   const tQueue = useTranslations("Folder.chat.messageQueue")
   // Kept as a separate binding from `t` so its call sites — exclusively
   // upload / attachment toasts — read as a single coherent group when
   // scanning the file. Same namespace, no extra runtime cost.
   const tAttach = useTranslations("Folder.chat.messageInput")
-  const desktopMode = isDesktop()
-  // Cached for the window's lifetime: `getActiveRemoteConnectionId()` is
-  // configured once when a remote-workspace window is created and never
-  // mutates afterwards. A desktop window bound to a remote codeg-server
-  // has to behave like the web client for attachments — local OS paths
-  // would be ENOENT on the remote agent. Only the truly local desktop
-  // shows the native Paperclip picker.
-  const showNativePaperclip = useMemo(
-    () => desktopMode && getActiveRemoteConnectionId() === null,
-    [desktopMode]
-  )
-  // The `$` prefix autocomplete is Codex-only: Codex advertises very few
-  // native slash commands, so we augment the dropdown with the agent's
-  // skills read from disk. Other agents already surface their full command
-  // set through ACP `availableCommands`, so injecting skills there would
-  // be duplicate/extra UI noise — skip the skills fetch for them entirely.
-  const skillAgentType = agentType === "codex" ? "codex" : null
+  const tVoice = useTranslations("Voice")
+  // Skills read from disk feed the menu only for an agent that does not
+  // advertise them itself: Codex under `$` (its native command set is very
+  // small), Antigravity and OpenCode under `/` beside their commands (their
+  // ACP servers list only commands, never a skill), and custom agents under `/`
+  // from the skill directories their user declared (codeg cannot know what an
+  // arbitrary ACP server advertises). Every other built-in agent surfaces its
+  // skills through ACP `availableCommands`, so a disk scan would only repeat
+  // them — skip it.
+  const skillTrigger = diskSkillTrigger(agentType)
   // Pass the working dir so we see both global skills and folder-scoped
   // project skills (e.g. `{folder}/.codex/skills`). Without this, users
   // only ever saw global skills in the `$` autocomplete.
-  const availableSkills = useAgentSkills(skillAgentType, defaultPath ?? null)
+  const availableSkills = useAgentSkills(
+    skillTrigger ? (agentType ?? null) : null,
+    defaultPath ?? null
+  )
   const skillPrefix = agentType === "codex" ? "$" : "/"
+  // Exactly what the `/`·`$` menu below can offer. Seeding or pasting text turns
+  // a bare `/cmd`·`$skill` token into a badge only when it is on this list, so
+  // prose the agent has no command for stays prose.
+  const knownInvocations = useMemo(
+    () =>
+      buildKnownInvocations(availableCommands, availableSkills, skillPrefix),
+    [availableCommands, availableSkills, skillPrefix]
+  )
+  // The hydration effects below read the list through this ref inside their
+  // deferred frame, never from their dependency array. `buildKnownInvocations`
+  // mints a fresh Set whenever the agent re-advertises (and on every render for
+  // a host that passes `availableCommands={conn.availableCommands ?? []}`), and
+  // those effects claim a one-shot guard synchronously but do the restore in a
+  // rAF whose cleanup cancels it: a new identity landing in that gap would
+  // cancel the frame and then bail on the already-claimed guard, dropping the
+  // draft entirely. Reading it late is also the more accurate answer — it is
+  // whatever the agent advertises at the moment the content is actually seeded.
+  const knownInvocationsRef = useRef(knownInvocations)
+  useEffect(() => {
+    knownInvocationsRef.current = knownInvocations
+  }, [knownInvocations])
   const { shortcuts } = useShortcutSettings()
   const effectiveDraftStorageKey = draftStorageKey ?? null
-  const resolvedPlaceholder = placeholder ?? t("askAnything")
-  // The "+" menu's expert / daily-office / research skill shortcuts mirror the
-  // welcome-page quick actions: localized labels, the bundled experts and
-  // science skills, and per-agent skill-enabled gating. Experts and science load
-  // their full lists from the backend (so every skill shows, not a curated
-  // subset); office is a fixed static set. `tQa` supplies office labels/prompts.
-  const locale = useLocale()
-  const tQa = useTranslations("Folder.chat.welcomePanel.quickActions")
-  const experts = useBuiltInExperts()
-  const science = useBuiltInScience()
-  const {
-    enabledIds,
-    ready: skillStatusReady,
-    supported: skillManagementSupported,
-  } = useEnabledSkillIds(agentType ?? null)
+  // The link to the server is down: a draft can still be written, nothing
+  // can be sent (nor queued: a queued message would go out by itself later).
+  const linkDown = useWebLinkDown()
+  const resolvedPlaceholder = linkDown
+    ? t("writeWhileOffline")
+    : (placeholder ?? t("askAnything"))
+  // The predicted follow-up prompt, only where sending it could follow: never
+  // mid-turn (Enter then queues or steers), never into a queued message being
+  // edited, never into a composer that cannot send.
+  const offeredSuggestion =
+    !isPrompting && !disabled && !linkDown && !isEditingQueueItem
+      ? promptSuggestion?.trim() || null
+      : null
+  // A suggestion takes the placeholder's place, drawn with its "Space to
+  // use" hint over the empty editor (`SuggestionHint`).
+  const shownPlaceholder = offeredSuggestion ? "" : resolvedPlaceholder
   const editorRef = useRef<RichComposerHandle>(null)
+  // Prompt-history navigation. `historyRef` is seeded from `getSentHistory`
+  // lazily, the first time the user steps into history, so a session that never
+  // uses it pays nothing.
+  const historyRef = useRef<string[]>([])
+  const historyIndexRef = useRef<number | null>(null)
+  const historyDraftRef = useRef<{
+    json: JSONContent | null
+    text: string
+  } | null>(null)
+  // True while the history itself writes the document, so the resulting
+  // onChange is not mistaken for a user edit that ends navigation.
+  const applyingHistoryRef = useRef(false)
+  // A conversation switch ends navigation: the recalled entries and the stashed
+  // draft belong to the session that was on screen. The next Up re-seeds from
+  // the new session's own prompts.
+  useEffect(() => {
+    historyIndexRef.current = null
+    historyDraftRef.current = null
+    historyRef.current = []
+  }, [effectiveDraftStorageKey])
+  const containerRef = useRef<HTMLDivElement>(null)
   // The editor owns the content now; this mirror of its empty state drives the
   // send button and `hasSendableContent`.
   const [composerEmpty, setComposerEmpty] = useState(true)
   // Flips true once the RichComposer's async (immediatelyRender:false) editor has
   // mounted, so the hydration effect can use the imperative handle.
   const [composerReady, setComposerReady] = useState(false)
-  // `attachments` now holds only images; non-image files live inline as editor
-  // reference badges. This map carries the real bytes-bearing block for each
-  // embedded/data-uri badge, keyed by its synthetic `file://` sentinel uri, and
-  // is reconciled into the outgoing blocks by `buildDraft`.
-  const [attachments, setAttachments] = useState<InputAttachment[]>([])
-  const embeddedPayloadsRef = useRef<Map<string, PromptInputBlock>>(new Map())
-  const [isDragActive, setIsDragActive] = useState(false)
-  // Collapsed (narrow) selectors live in a controlled Popover holding a
-  // master–detail panel (`SessionSelectorsPanel`). It's controlled so a value
-  // pick closes it explicitly — matching the prior cog menu, which also closed
-  // on every selection.
-  const [collapsedSelectorsOpen, setCollapsedSelectorsOpen] = useState(false)
-  // Keep the collapsed settings popover open while dragging the (virtualized)
-  // model list's native scrollbar — see `useScrollbarSafeDismiss`.
-  const collapsedSelectorsGuard = useScrollbarSafeDismiss()
-  const [quickMessages, setQuickMessages] = useState<QuickMessage[]>([])
-  const [quickMessagesLoading, setQuickMessagesLoading] = useState(false)
+
+  const syncComposerEmpty = useCallback(() => {
+    const ed = editorRef.current?.getEditor()
+    setComposerEmpty(ed ? isComposerEmpty(ed) : true)
+  }, [])
+
+  // What this composer holds that its saved draft may not show yet — typing
+  // inside the save debounce, image attachments (never saved), a file still
+  // being read or uploaded — reported per draft key for the tab store, which
+  // reads it before tidying a "blank" draft tab away. An intake is reported
+  // the moment it starts; the rest once React has committed it (below).
+  const composerId = useId()
+  const reportIntakeStart = useCallback(() => {
+    if (!effectiveDraftStorageKey) return
+    setLiveComposerContent(
+      effectiveDraftStorageKey,
+      `${composerId}:intake`,
+      true
+    )
+  }, [composerId, effectiveDraftStorageKey])
+
+  // ── Voice input ──
+  // The draft a dictation belongs to. Not `effectiveDraftStorageKey` itself:
+  // a new conversation's first message gives it another key with this box, and
+  // what is in it, still the same — a change of owner would end the recording.
+  // So it follows once nothing is being dictated.
+  const [voiceDraftKey, setVoiceDraftKey] = useState(effectiveDraftStorageKey)
+  const voiceOwner = voiceDraftKey ?? composerId
+  // Where the draft is by the time a text comes with this box gone.
+  const draftHomeRef = useRef({
+    draftKey: effectiveDraftStorageKey,
+    conversationId,
+    tabId: attachmentTabId ?? null,
+    isEditingQueueItem,
+  })
+  useLayoutEffect(() => {
+    draftHomeRef.current = {
+      draftKey: effectiveDraftStorageKey,
+      conversationId,
+      tabId: attachmentTabId ?? null,
+      isEditingQueueItem,
+    }
+  })
+  const saveVoiceToDraft = useCallback((text: string): boolean => {
+    const home = draftHomeRef.current
+    // Only the conversation view's draft is sure to be opened again.
+    if (!home.draftKey || home.conversationId === undefined) return false
+    // The box went on to a queued message: it does not read its draft again
+    // after that, and writes over it with the next thing typed.
+    if (home.isEditingQueueItem) return false
+    if (!draftHasHome(home.conversationId, home.tabId)) return false
+    addToDraft(home.draftKey, text)
+    return true
+  }, [])
+  const projectName = useAppWorkspaceStore((state) => {
+    const folder = state.allFolders.find((entry) => entry.path === defaultPath)
+    if (!folder || folder.kind === "chat") return null
+    // A worktree's own name is its branch's.
+    const root = state.allFolders.find((entry) => entry.id === folder.parent_id)
+    return (root ?? folder).name
+  })
+  // Hidden behind another tab or page. Not `isActive`: that is one of the
+  // conversations shown side by side, and the others are there to be spoken
+  // to as well.
+  const hostHidden = useOverlayHostHidden()
+  // Never `disabled`: as typing, dictating goes on while the agent connects.
+  const voice = useComposerVoice({
+    editorRef,
+    ownerKey: isEditingQueueItem
+      ? `${voiceOwner}#queued:${editingItemId ?? ""}`
+      : voiceOwner,
+    // A queued message being edited is not the draft: its text is offered to
+    // copy instead.
+    saveToDraft: isEditingQueueItem ? undefined : saveVoiceToDraft,
+    hints: projectName ? [projectName] : undefined,
+    active: !hostHidden,
+  })
+  if (voice.phase === "idle" && voiceDraftKey !== effectiveDraftStorageKey) {
+    setVoiceDraftKey(effectiveDraftStorageKey)
+  }
+  useVoiceShortcut(voice, containerRef)
+  const { interceptSend, dropSend, prewarm: prewarmVoice, sendPending } = voice
+  // Another folder or agent picked while a send waits: it was not meant for
+  // that one.
+  useLayoutEffect(() => dropSend(), [dropSend, defaultPath, agentType])
+  const voiceUp = voice.phase !== "idle"
+  // Its text is still to come: it counts as content.
+  const dictating = isUnderWay(voice.phase)
+  // Nothing is added to a message whose send waits for its text.
+  const locked = disabled || sendPending
+  // Read-only, the editor lets go of the focus. It takes it back after if it
+  // had it at the press (on a phone, dictated to with the keyboard down, it
+  // did not) and the person did not go elsewhere.
+  const refocusRef = useRef(false)
+  useLayoutEffect(() => {
+    if (sendPending) {
+      const dom = editorRef.current?.getEditor()?.view.dom
+      refocusRef.current = dom?.contains(document.activeElement) === true
+      return
+    }
+    if (!refocusRef.current) return
+    refocusRef.current = false
+    // Editable again only after this commit's effects.
+    const raf = requestAnimationFrame(() => {
+      const at = document.activeElement
+      if (
+        at === null ||
+        at === document.body ||
+        containerRef.current?.contains(at)
+      ) {
+        editorRef.current?.getEditor()?.view.focus()
+      }
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [sendPending])
+  const handleEditorFocus = useCallback(() => {
+    // No pointer comes near the microphone first.
+    if (isPrimaryPointerCoarse()) prewarmVoice()
+    onFocus?.()
+  }, [onFocus, prewarmVoice])
+
+  // Attachments (images → thumbnail strip, files → inline badges) and the "+"
+  // menu's insertable shortcuts. Both are shared with the to-do task composers,
+  // so paste/drop/pick and the skill/quick-message entries behave identically
+  // wherever a prompt is written.
+  const attach = useComposerAttachments({
+    editorRef,
+    containerRef,
+    disabled: locked,
+    promptCapabilities,
+    attachmentTabId,
+    defaultPath,
+    logLabel: "MessageInput",
+    onIntakeStart: reportIntakeStart,
+  })
+  const {
+    attachments,
+    embeddedPayloadsRef,
+    clearAttachments,
+    hasUploadingImage,
+    hydrateFromBlocks,
+    imagePromptBlocks,
+    appendTextSnapshotAttachment,
+  } = attach
+
+  // Extension mount points' edits to the draft (plan §8.5). Their answers
+  // come late (a slash command's result, an attachment source's snapshot
+  // after the "+" menu closed), so each request captures this composer's
+  // context: a generation that moves on whenever the conversation, the
+  // workspace folder or the active tab changes, and when the composer
+  // unmounts. An answer for a generation that has passed is dropped (plan
+  // §8.5: switching workspace or conversation drops late results). A
+  // button's text goes in at the caret. Nothing is sent.
+  // Moved on at commit (layout effects), so no answer slips in between a
+  // context change and passive effects running.
+  const extensionContextGenerationRef = useRef(0)
+  useLayoutEffect(() => {
+    extensionContextGenerationRef.current += 1
+  }, [conversationId, defaultPath, isActive])
+  useLayoutEffect(
+    () => () => {
+      extensionContextGenerationRef.current += 1
+    },
+    []
+  )
+  const captureExtensionContext = useCallback(() => {
+    const generation = extensionContextGenerationRef.current
+    return () => extensionContextGenerationRef.current === generation
+  }, [])
+  const handleExtensionAttach = useCallback(
+    (attachment: AttachmentResolveResult) => {
+      dropSend()
+      appendTextSnapshotAttachment(attachment)
+      const editor = editorRef.current?.getEditor()
+      if (editor) setComposerEmpty(isComposerEmpty(editor))
+    },
+    [appendTextSnapshotAttachment, dropSend]
+  )
+  const handleExtensionInsertText = useCallback(
+    (text: string) => {
+      const handle = editorRef.current
+      const editor = handle?.getEditor()
+      if (!handle || !editor) return
+      dropSend()
+      handle.insertTextAtCursor(text)
+      setComposerEmpty(isComposerEmpty(editor))
+    },
+    [dropSend]
+  )
+  const menuShortcuts = useComposerShortcuts({
+    editorRef,
+    agentType: agentType ?? null,
+    onAfterInsert: syncComposerEmpty,
+    logLabel: "MessageInput",
+  })
+
   // Whether the async Clipboard read API is usable here. It's absent in
   // non-secure web deployments served over HTTP/LAN (see installClipboardFallback
   // in lib/utils, which only shims writeText), so the composer's custom
@@ -612,36 +861,19 @@ export function MessageInput({
   // ProseMirror state (not the DOM Selection) so it stays correct after the radix
   // menu takes focus.
   const [contextSelectionActive, setContextSelectionActive] = useState(false)
-  const [previewAttachmentId, setPreviewAttachmentId] = useState<string | null>(
-    null
-  )
-  const containerRef = useRef<HTMLDivElement>(null)
-  const lastDomDropAtRef = useRef(0)
-  const disabledRef = useRef(disabled)
+  // The token the last right click landed on, selected before the menu opened
+  // so every item below acts on it. Null when the pointer found nothing to act
+  // on (whitespace, the chrome around the text); cleared when the menu closes.
+  const [contextToken, setContextToken] = useState<TextToken | null>(null)
   const isPromptingRef = useRef(isPrompting)
   const hydratedRef = useRef(false)
   // Tracks the last queue-item id hydrated, so a re-edit of the *same* item
   // doesn't clobber the user's in-progress changes — keyed on id, not display
   // text (two attachment-only items share the text "Attached 1 attachment").
   const prevEditingItemIdRef = useRef<string | null>(null)
-  const dragActiveRef = useRef(false)
   // Bridge so the early `onChange` handler can call the editor-driven slash
   // detection that is defined further down (after the slash state).
   const detectSlashTriggerRef = useRef<(() => void) | null>(null)
-  // Route pasted / dropped / picked images to the top thumbnail strip whenever
-  // the agent can receive them in ANY form — either as a native ACP image block
-  // (`image`) or as an embedded resource blob (`embedded_context`, e.g. Grok,
-  // which advertises `image: false` but `embeddedContext: true`). Without the
-  // `embedded_context` arm, Grok's images fell through to the generic
-  // file-resource path and rendered as an inline badge instead of a thumbnail.
-  // `buildDraft` still picks the wire encoding per-capability, so the sent
-  // payload is unchanged for each agent — this only unifies the presentation.
-  const canAttachImages =
-    promptCapabilities.image || promptCapabilities.embedded_context
-
-  useEffect(() => {
-    disabledRef.current = disabled
-  }, [disabled])
 
   useEffect(() => {
     isPromptingRef.current = isPrompting
@@ -650,6 +882,7 @@ export function MessageInput({
   useEffect(() => {
     // navigator.clipboard is undefined at runtime in non-secure contexts even
     // though the DOM types claim it is always present, so guard with typeof.
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- browser-only read after mount keeps static-export hydration consistent
     setClipboardReadSupported(
       typeof navigator !== "undefined" &&
         typeof navigator.clipboard?.readText === "function"
@@ -657,26 +890,11 @@ export function MessageInput({
   }, [])
 
   // Localized group headings + panel chrome for the `@` mention panel.
-  const referenceGroupLabels = useMemo<ReferenceGroupLabels>(
-    () => ({
-      file: t("mentionGroupFile"),
-      agent: t("mentionGroupAgent"),
-      session: t("mentionGroupSession"),
-      commit: t("mentionGroupCommit"),
-      skill: t("mentionGroupSkill"),
-    }),
-    [t]
-  )
-  const mentionUiLabels = useMemo<MentionUiLabels>(
-    () => ({
-      empty: t("mentionEmpty"),
-      loading: t("mentionLoading"),
-      listbox: t("mentionListLabel"),
-      more: t("mentionMore"),
-      count: (count: number) => t("mentionCount", { count }),
-    }),
-    [t]
-  )
+  const {
+    groupLabels: referenceGroupLabels,
+    uiLabels: mentionUiLabels,
+    primaryAssistantName,
+  } = useComposerMentionLabels()
 
   // Live data sources for the unified `@` mention panel. Pre-warmed only while
   // this composer is the active one (`enabled`). Referentially stable.
@@ -684,12 +902,27 @@ export function MessageInput({
     defaultPath: defaultPath ?? null,
     enabled: isActive,
     labels: referenceGroupLabels,
+
+    primaryAssistantName,
   })
 
   // Debounced v2 draft persistence. We snapshot the Tiptap *document* (JSON, not
   // Markdown) ~300ms after the last change so inline reference badges survive a
   // reload — a Markdown round-trip would downgrade them to plain links.
   const draftSaveTimerRef = useRef<number | null>(null)
+  /** Persist (or clear) the draft from the document as it stands right now. */
+  const writeDraftNow = useCallback(() => {
+    const ed = editorRef.current
+    if (!ed || !effectiveDraftStorageKey) return
+    if (ed.isEmpty()) {
+      clearMessageInputDraftV2(effectiveDraftStorageKey)
+    } else {
+      saveMessageInputDraftV2(
+        effectiveDraftStorageKey,
+        stripEmbeddedReferences(ed.getJSON())
+      )
+    }
+  }, [effectiveDraftStorageKey])
   const scheduleDraftSave = useCallback(() => {
     if (typeof window === "undefined") return
     if (!effectiveDraftStorageKey || isEditingQueueItem) return
@@ -698,18 +931,22 @@ export function MessageInput({
     }
     draftSaveTimerRef.current = window.setTimeout(() => {
       draftSaveTimerRef.current = null
-      const ed = editorRef.current
-      if (!ed || !effectiveDraftStorageKey) return
-      if (ed.isEmpty()) {
-        clearMessageInputDraftV2(effectiveDraftStorageKey)
-      } else {
-        saveMessageInputDraftV2(
-          effectiveDraftStorageKey,
-          stripEmbeddedReferences(ed.getJSON())
-        )
-      }
+      writeDraftNow()
     }, 300)
-  }, [effectiveDraftStorageKey, isEditingQueueItem])
+  }, [effectiveDraftStorageKey, isEditingQueueItem, writeDraftNow])
+  /**
+   * Land a *pending* debounced save immediately, before something other than
+   * the user replaces the document. A save scheduled by the keystrokes that
+   * preceded a prompt recall would otherwise fire ~300ms later — after the
+   * recall — and store the recalled prompt in place of the draft it replaced.
+   */
+  const flushDraftSave = useCallback(() => {
+    if (typeof window === "undefined") return
+    if (draftSaveTimerRef.current == null) return
+    window.clearTimeout(draftSaveTimerRef.current)
+    draftSaveTimerRef.current = null
+    writeDraftNow()
+  }, [writeDraftNow])
 
   useEffect(() => {
     return () => {
@@ -718,56 +955,6 @@ export function MessageInput({
       }
     }
   }, [])
-
-  // Replay a sent `PromptInputBlock[]` (a queued message being re-edited) into
-  // the editor: prose + file badges inline, images into `attachments`, and any
-  // embedded/data-uri resources re-inlined as sentinel badges with their
-  // bytes-bearing blocks re-registered in the payload map.
-  const hydrateFromBlocks = useCallback(
-    (editor: Editor, blocks: PromptInputBlock[]) => {
-      embeddedPayloadsRef.current.clear()
-      const restored = restoreBlocksIntoEditor(editor, blocks)
-      setAttachments(
-        restored.filter((a): a is ImageInputAttachment => a.type === "image")
-      )
-      const resources = restored.filter(
-        (a): a is ResourceInputAttachment => a.type === "resource"
-      )
-      if (resources.length === 0) return
-      let chain = editor.chain().focus("end")
-      for (const att of resources) {
-        const refUri = buildEmbeddedReferenceUri()
-        const block: PromptInputBlock =
-          att.kind === "embedded"
-            ? {
-                type: "resource",
-                uri: att.uri,
-                mime_type: att.mimeType,
-                text: att.text ?? null,
-                blob: att.blob ?? null,
-              }
-            : {
-                type: "resource_link",
-                uri: att.uri,
-                name: att.name,
-                mime_type: att.mimeType,
-                description: null,
-              }
-        embeddedPayloadsRef.current.set(refUri, block)
-        chain = chain
-          .insertReference({
-            refType: "file",
-            id: refUri,
-            label: att.name,
-            uri: refUri,
-            meta: { fileKind: "file" },
-          })
-          .insertContent(" ")
-      }
-      chain.run()
-    },
-    []
-  )
 
   // One-time hydration once the editor is ready: a queue-edit payload, else a v2
   // draft document (or a legacy v1 Markdown draft migrated forward). Guarded so
@@ -798,7 +985,11 @@ export function MessageInput({
         const editor = ed.getEditor()
         if (editingDraftBlocks && editingDraftBlocks.length > 0 && editor) {
           // Full fidelity: restore inline badges + images from the blocks.
-          hydrateFromBlocks(editor, editingDraftBlocks)
+          hydrateFromBlocks(
+            editor,
+            editingDraftBlocks,
+            knownInvocationsRef.current
+          )
         } else if (editingDraftText != null) {
           ed.setText(editingDraftText)
         }
@@ -835,12 +1026,26 @@ export function MessageInput({
   // editor a tick after mount (mirrors the hydration effect's gate). Ordered
   // after that hydration effect so this rAF runs after its setContent, landing
   // the caret at the end of a restored draft rather than before it.
+  //
+  // Skipped on a coarse pointer, where focusing the editor raises the soft
+  // keyboard over the transcript. Each trigger here is a moment the user is
+  // more likely reading than typing: a session opening, a switch to one, a turn
+  // ending. Tapping the composer still focuses it (natively in the text, the
+  // chrome-press handler in the padding), so the keyboard comes up on demand.
+  // The pointer kind is read when the focus would happen, not subscribed to.
+  // Every open tab keeps its composer mounted, so a subscription would cost
+  // each one a listener and a re-render on every pointer change. As a
+  // dependency here it would also focus an idle composer when the pointer turns
+  // fine (a 2-in-1 docking to its mouse).
   useEffect(() => {
-    if (isActive && composerReady && !isPrompting) {
-      requestAnimationFrame(() => {
-        editorRef.current?.focus()
-      })
-    }
+    if (!isActive || !composerReady || isPrompting) return
+    if (isPrimaryPointerCoarse()) return
+    const raf = requestAnimationFrame(() => {
+      editorRef.current?.focus()
+    })
+    // Dropped if the tab goes inactive or a turn starts before the frame runs.
+    // A tiled group keeps that composer on screen, where it would take the caret.
+    return () => cancelAnimationFrame(raf)
   }, [isActive, composerReady, isPrompting])
 
   // Re-hydrate when the user (re)edits a *different* queue item after the
@@ -859,7 +1064,11 @@ export function MessageInput({
       const raf = requestAnimationFrame(() => {
         const editor = editorRef.current?.getEditor()
         if (editingDraftBlocks && editingDraftBlocks.length > 0 && editor) {
-          hydrateFromBlocks(editor, editingDraftBlocks)
+          hydrateFromBlocks(
+            editor,
+            editingDraftBlocks,
+            knownInvocationsRef.current
+          )
         } else if (editingDraftText != null) {
           editorRef.current?.setText(editingDraftText)
         }
@@ -881,9 +1090,10 @@ export function MessageInput({
   useEffect(() => {
     if (!injectContent || !composerReady) return
     const payload = injectContent
-    // Defer the editor mutation to the next frame. Inserting the skill badge
-    // creates a React NodeView, which @tiptap/react renders with a synchronous
-    // flushSync(); doing that here in the effect body runs flushSync during
+    // Defer the editor mutation to the next frame. Hydrating a handed-back
+    // message's badges creates React NodeViews, which @tiptap/react renders
+    // with a synchronous flushSync(); doing that here in the effect body runs
+    // flushSync during
     // React's commit phase and trips the "flushSync was called from inside a
     // lifecycle method" warning. Scheduling it out of the commit phase is the
     // same rAF pattern the hydration effects above use. onInjectConsumed fires
@@ -891,29 +1101,80 @@ export function MessageInput({
     // and lets the cleanup cancel our own rAF before it runs.
     const raf = requestAnimationFrame(() => {
       const handle = editorRef.current
-      if (handle) {
-        handle.setText(payload.text)
-        // Prepend the skill as the leading invocation badge, so the sent
-        // message opens with `${prefix}${id}`.
-        if (payload.skill) {
+      dropSend()
+      if ("handBack" in payload) {
+        // Added after whatever the composer holds, never in its place. The
+        // restore's edits reach `handleComposerChange` like typing does, so
+        // the stored draft the send cleared is written again too.
+        const editor = handle?.getEditor()
+        if (editor) {
+          hydrateFromBlocks(
+            editor,
+            payload.handBack,
+            knownInvocationsRef.current,
+            { append: true }
+          )
+          setComposerEmpty(isComposerEmpty(editor))
+        }
+      } else if (handle) {
+        if (payload.mode === "append") {
+          // Land at the end of whatever is already drafted, separated by a blank
+          // line so a Markdown block (the quote) is never glued onto the tail of
+          // the user's own sentence. `focus()` places the caret at end-of-doc
+          // first: the user was interacting with the transcript, so the editor's
+          // remembered selection is stale and could be anywhere.
           const editor = handle.getEditor()
-          if (editor) {
-            applyExpertReference(editor, {
-              refType: "skill",
-              id: payload.skill.id,
-              label: payload.skill.label,
-              uri: null,
-              meta: { invocationPrefix: skillPrefix, scope: "expert" },
-            })
-          }
+          const existing = editor ? serializeDocToText(editor.state.doc) : ""
+          handle.focus()
+          handle.insertTextAtCursor(
+            `${blankLineAfter(existing)}${payload.text}\n\n`
+          )
+        } else {
+          handle.setText(payload.text)
+          handle.focus()
         }
         setComposerEmpty(false)
-        handle.focus()
       }
       onInjectConsumed?.()
     })
     return () => cancelAnimationFrame(raf)
-  }, [injectContent, composerReady, skillPrefix, onInjectConsumed])
+  }, [
+    injectContent,
+    composerReady,
+    onInjectConsumed,
+    hydrateFromBlocks,
+    dropSend,
+  ])
+
+  // Drafts extensions ask for (`requestComposerDraft`, plan deltas D51): only
+  // filled in, never sent. An empty composer takes the text as its draft; one
+  // holding the user's own words keeps them and gets the text after a blank
+  // line, so a request never throws away what the user wrote.
+  useEffect(() => {
+    if (conversationId === undefined) return
+    return subscribeComposerDraft((request) => {
+      const target = request.target
+      const mine =
+        target.kind === "active"
+          ? isActive
+          : conversationId !== null && target.conversationId === conversationId
+      if (!mine) return false
+      const handle = editorRef.current
+      const editor = handle?.getEditor()
+      if (!handle || !editor) return false
+      dropSend()
+      if (isComposerEmpty(editor)) {
+        handle.setText(request.text)
+      } else {
+        const existing = serializeDocToText(editor.state.doc)
+        handle.focus()
+        handle.insertTextAtCursor(`${blankLineAfter(existing)}${request.text}`)
+      }
+      setComposerEmpty(isComposerEmpty(editor))
+      handle.focus()
+      return true
+    })
+  }, [conversationId, isActive, dropSend])
 
   // A skill / expert badge freezes its invocation prefix (`$` for Codex, `/`
   // elsewhere) at insert time. On the welcome page users routinely click a
@@ -925,40 +1186,112 @@ export function MessageInput({
   // carry no scope and stay `/`). rAF-deferred like the sibling editor-mutation
   // effects to stay off React's commit phase — the badge NodeView re-renders via
   // a synchronous flushSync().
+  // An expert's name goes with the agent too: a Harness plugin installed
+  // whole gives it as `superpowers:<id>` to one agent, as `<id>` to another.
+  const expertInvocation = menuShortcuts.expertInvocation
   useEffect(() => {
     if (!composerReady) return
     const raf = requestAnimationFrame(() => {
       const editor = editorRef.current?.getEditor()
-      if (editor) restampSkillPrefixes(editor, skillPrefix)
+      if (editor) {
+        restampSkillPrefixes(editor, skillPrefix)
+        restampExpertNames(editor, expertInvocation)
+      }
     })
     return () => cancelAnimationFrame(raf)
-  }, [skillPrefix, composerReady])
-
-  const setDragActiveIfChanged = useCallback((next: boolean) => {
-    if (dragActiveRef.current === next) return
-    dragActiveRef.current = next
-    setIsDragActive(next)
-  }, [])
-
-  const syncComposerEmpty = useCallback(() => {
-    const ed = editorRef.current?.getEditor()
-    setComposerEmpty(ed ? isComposerEmpty(ed) : true)
-  }, [])
+  }, [skillPrefix, expertInvocation, composerReady])
 
   const handleComposerChange = useCallback(() => {
+    // The history's own writes are not edits. They must not end navigation, and
+    // they must not be saved as the draft: overwriting the stored draft with a
+    // recalled prompt would lose what the user had typed if they closed the tab
+    // without stepping back down. An actual edit falls into the branch below
+    // and saves normally.
+    if (!applyingHistoryRef.current) {
+      if (historyIndexRef.current !== null) {
+        historyIndexRef.current = null
+        historyDraftRef.current = null
+      }
+      scheduleDraftSave()
+    }
     syncComposerEmpty()
-    scheduleDraftSave()
     detectSlashTriggerRef.current?.()
   }, [syncComposerEmpty, scheduleDraftSave])
+
+  // Arrow-key prompt history. RichComposer only calls this from the document
+  // edge, so the caret keeps moving line by line inside a multi-line entry. A
+  // step lands on the edge it travelled FROM — the top for older, the bottom
+  // for newer — so pressing the same key again keeps going. Editing ends the
+  // navigation (see `handleComposerChange`); re-entry always starts at the
+  // newest prompt. Returns true to consume the key.
+  const handleHistoryKeyDown = useCallback(
+    (direction: HistoryDirection): boolean => {
+      // Queue-edit mode owns the composer's content: recalling a chat prompt
+      // would replace the queued message being edited.
+      if (isEditingQueueItem) return false
+      if (direction === "older" && historyIndexRef.current === null) {
+        // Fresh navigation: seed here so a prompt sent since the last one is
+        // included, then stash the box before the first recall replaces it.
+        historyRef.current = getSentHistory?.() ?? []
+      }
+      const step = stepComposerHistory(
+        historyRef.current,
+        historyIndexRef.current,
+        direction
+      )
+      if (step.action === "none") {
+        // Keep the key while a navigation is open; with nothing to recall, let
+        // it fall through to the editor's caret movement.
+        return historyIndexRef.current !== null
+      }
+      if (step.enters) {
+        historyDraftRef.current = {
+          json: editorRef.current?.getJSON() ?? null,
+          text: editorRef.current?.getText() ?? "",
+        }
+        // A save the typing just before this keypress scheduled would fire
+        // ~300ms from now, AFTER the recall, and persist the recalled prompt
+        // as the draft. Land it on the document it was scheduled for instead —
+        // the stash above only lives in memory, so storage is what survives a
+        // tab switch made while a recalled prompt is on screen.
+        flushDraftSave()
+      }
+      applyingHistoryRef.current = true
+      if (step.action === "show") {
+        editorRef.current?.setText(step.text ?? "")
+      } else {
+        const draft = historyDraftRef.current
+        if (draft?.json) editorRef.current?.setDoc(draft.json)
+        else editorRef.current?.setText(draft?.text ?? "")
+        historyDraftRef.current = null
+      }
+      // Land on the edge we travelled from, so the SAME key keeps stepping.
+      editorRef.current
+        ?.getEditor()
+        ?.commands.focus(direction === "older" ? "start" : "end")
+      applyingHistoryRef.current = false
+      historyIndexRef.current = step.index
+      return true
+    },
+    [flushDraftSave, getSentHistory, isEditingQueueItem]
+  )
 
   const handleComposerReady = useCallback(() => {
     setComposerReady(true)
   }, [])
 
-  const availableModes = useMemo(() => modes ?? [], [modes])
+  // Localised HERE, once, at the source: the settings chip, its accessible
+  // name and every control in its popover all read these arrays, so one pass
+  // covers them all. Non-DeepSeek agents get their arrays back unchanged,
+  // identity included, so the memos below do not churn.
+  const vocabulary = useAgentVocabulary(agentType)
+  const availableModes = useMemo(
+    () => vocabulary.modes(modes ?? []),
+    [modes, vocabulary]
+  )
   const availableConfigOptions = useMemo(
-    () => configOptions ?? [],
-    [configOptions]
+    () => vocabulary.configOptions(configOptions ?? []),
+    [configOptions, vocabulary]
   )
   const hasConfigOptions = availableConfigOptions.length > 0
   const hasModes = availableModes.length > 0
@@ -977,37 +1310,52 @@ export function MessageInput({
     hasModes && Boolean(effectiveModeId) && !hasConfigOptions
   const showModeLoading = modeLoading && !hasConfigOptions && !showModeSelector
   const showConfigLoading = configOptionsLoading && !hasConfigOptions
+  const showSelectorsLoading = showConfigLoading || showModeLoading
   const hasAnySelector =
-    showConfigLoading || hasConfigOptions || showModeLoading || showModeSelector
-  const hasInlineSelectors = hasConfigOptions || showModeSelector
-  const hasFolderBranchPicker =
-    useConversationFolderBranchPickerVisible(attachmentTabId)
+    hasConfigOptions || showModeSelector || showSelectorsLoading
+  const hasFolderBranchPicker = useConversationFolderBranchPickerVisible(
+    attachmentTabId,
+    folderPickerOverride
+  )
   const folderBranchPickerAttached = hasFolderBranchPicker
-  const imageAttachments = useMemo(
-    () =>
-      attachments.filter(
-        (attachment): attachment is ImageInputAttachment =>
-          attachment.type === "image"
-      ),
-    [attachments]
-  )
-  const previewAttachment = useMemo(
-    () =>
-      previewAttachmentId
-        ? (imageAttachments.find((a) => a.id === previewAttachmentId) ?? null)
-        : null,
-    [previewAttachmentId, imageAttachments]
-  )
+  const imageAttachments = attach.imageAttachments
   const hasAttachments = attachments.length > 0
-  const hasSendableContent = !composerEmpty || hasAttachments
+  const hasSendableContent = !composerEmpty || hasAttachments || dictating
+  // The committed half of the report above: what the composer holds, and
+  // whether an intake is still in flight (once it settles, what it brought is
+  // already in `hasSendableContent` here). `intakeRevision` re-runs this after
+  // every intake, even one that started and settled within one render batch,
+  // where `intakePending` reads false both times.
+  const { intakePending, intakeRevision } = attach
+  useEffect(() => {
+    if (!effectiveDraftStorageKey) return
+    const intakeId = `${composerId}:intake`
+    setLiveComposerContent(
+      effectiveDraftStorageKey,
+      composerId,
+      hasSendableContent
+    )
+    setLiveComposerContent(effectiveDraftStorageKey, intakeId, intakePending)
+    return () => {
+      setLiveComposerContent(effectiveDraftStorageKey, composerId, false)
+      setLiveComposerContent(effectiveDraftStorageKey, intakeId, false)
+    }
+  }, [
+    composerId,
+    effectiveDraftStorageKey,
+    hasSendableContent,
+    intakePending,
+    intakeRevision,
+  ])
 
   // ── Slash command autocomplete ──
   //
   // The slash list shows the agent's own `availableCommands` verbatim —
   // experts are advertised as commands and now appear here alongside the
-  // rest. Codex additionally gets a `$`-triggered skills list (experts are
-  // symlinked skills, so they surface there) because its native command set
-  // is very small.
+  // rest. An agent that does not advertise its skills also gets the ones read
+  // from disk (experts are symlinked skills, so they surface there too): Codex
+  // on a `$`-triggered list, because its native command set is very small, and
+  // Antigravity after its commands on `/`.
   const [slashMenuOpen, setSlashMenuOpen] = useState(false)
   const [slashSelectedIndex, setSlashSelectedIndex] = useState(0)
   // The trigger char (`/` for agent commands, `$` for Codex skills) and the
@@ -1017,81 +1365,136 @@ export function MessageInput({
     null
   )
   const [slashFilter, setSlashFilter] = useState("")
+  // Where the live trigger token that opened the menu starts (document
+  // position), so an extension row only ever removes that token.
+  const slashTriggerFromRef = useRef<number | null>(null)
   const slashCommands = useMemo(
     () => availableCommands ?? [],
     [availableCommands]
   )
-  const [slashDropdownOpen, setSlashDropdownOpen] = useState(false)
-  const [slashDropdownSearch, setSlashDropdownSearch] = useState("")
-  const slashDropdownInputRef = useRef<HTMLInputElement>(null)
-  const filteredSlashDropdownCommands = useMemo(
-    () =>
-      rankByTextMatch(
-        slashDropdownSearch,
-        slashCommands,
-        (cmd) => cmd.name,
-        (cmd) => cmd.description
-      ),
-    [slashCommands, slashDropdownSearch]
+  // Read off the full list, not the filtered one, so typing never moves the
+  // rows' icon column in or out.
+  const skillCommandNames = useMemo(
+    () => skillMarkedCommands(slashCommands),
+    [slashCommands]
   )
-  const handleSlashDropdownOpenChange = useCallback((open: boolean) => {
-    setSlashDropdownOpen(open)
-    if (!open) setSlashDropdownSearch("")
-  }, [])
-  // Radix's MenuSubContent hardcodes its own onOpenAutoFocus that overwrites
-  // any prop we pass in (see @radix-ui/react-menu MenuSubContent). To put the
-  // search input in focus when the slash submenu opens, defer focus to a
-  // microtask after Radix finishes its own focus dance.
-  useEffect(() => {
-    if (!slashDropdownOpen) return
-    const id = requestAnimationFrame(() => {
-      slashDropdownInputRef.current?.focus()
-    })
-    return () => cancelAnimationFrame(id)
-  }, [slashDropdownOpen])
   const filteredSlashCommands = useMemo(() => {
     if (!slashMenuOpen || slashCommands.length === 0) return []
     if (slashTriggerChar !== "/") return []
     return rankByTextMatch(slashFilter, slashCommands, (cmd) => cmd.name)
   }, [slashMenuOpen, slashCommands, slashTriggerChar, slashFilter])
   const filteredSlashSkills = useMemo(() => {
-    // Skills autocomplete is Codex-only and triggered by `$`.
-    if (agentType !== "codex") return []
+    // Disk skills are listed only under the trigger their agent invokes them by.
+    if (!skillTrigger || slashTriggerChar !== skillTrigger) return []
     if (!slashMenuOpen || availableSkills.length === 0) return []
-    if (slashTriggerChar !== "$") return []
     return rankByTextMatch(
       slashFilter,
-      availableSkills,
+      skillsForMenu(availableSkills, slashCommands, skillTrigger),
       (skill) => skill.name,
       (skill) => skill.id
     )
-  }, [slashMenuOpen, availableSkills, agentType, slashTriggerChar, slashFilter])
+  }, [
+    slashMenuOpen,
+    availableSkills,
+    slashCommands,
+    skillTrigger,
+    slashTriggerChar,
+    slashFilter,
+  ])
+  // Extension slash commands (plan §8.5), after the agent's commands and the
+  // disk skills; only on `/`. Handled in Codeg: choosing one removes its
+  // `/name args` text and asks the extension, whose answer edits the draft
+  // here (or runs a command / opens a panel there). Nothing is sent. While
+  // extensions are off there are none and the menu behaves as before.
+  // `spot` is where that request's `insertText` answer goes: the place its
+  // `/name args` text was removed from, while the document is still the one
+  // it was removed from; else the caret (collapsed, so a selection made
+  // meanwhile is never replaced). Each request carries its own spot.
+  const applyExtensionSlashResult = useCallback(
+    (
+      result: SlashCommandResult,
+      spot: { doc: Editor["state"]["doc"]; pos: number } | null
+    ) => {
+      const handle = editorRef.current
+      const editor = handle?.getEditor()
+      if (!handle || !editor) return
+      dropSend()
+      if (result.kind === "replaceDraft") {
+        handle.setText(result.text)
+        handle.focus()
+      } else if (result.kind === "insertText") {
+        const pos =
+          spot && spot.doc === editor.state.doc
+            ? spot.pos
+            : editor.state.selection.to
+        editor.chain().setTextSelection(pos).run()
+        // `\n` → hard breaks, as a paste or a quick message inserts.
+        handle.insertTextAtCursor(result.text)
+      } else {
+        // `clear`: the `/name args` text is already gone.
+        editor.commands.focus()
+      }
+      setComposerEmpty(isComposerEmpty(editor))
+    },
+    [dropSend]
+  )
+  const {
+    rows: extensionSlashRows,
+    available: extensionSlashAvailable,
+    choose: chooseExtensionSlash,
+  } = useExtensionSlashCommandRows({
+    filter: slashFilter,
+    conversationId: conversationId ?? null,
+    folderPath: defaultPath ?? null,
+    active: slashMenuOpen && slashTriggerChar === "/",
+    captureContext: captureExtensionContext,
+  })
   const slashAutocompleteCount =
-    filteredSlashCommands.length + filteredSlashSkills.length
+    filteredSlashCommands.length +
+    filteredSlashSkills.length +
+    extensionSlashRows.length
+  // `/` is fed by the agent's own command list, which only exists once the
+  // connection is up — so while it is being established the panel shows a
+  // loading row rather than nothing at all. Disk skills (Codex's `$` list,
+  // Antigravity's `/` rows) never wait on a connection.
+  const slashLoading =
+    slashMenuOpen &&
+    slashTriggerChar === "/" &&
+    commandsLoading &&
+    slashCommands.length === 0
+  // Whether the panel is actually on screen — it renders for either rows or the
+  // loading row, and that is also what makes it own the editor's nav keys.
+  const slashMenuVisible =
+    slashMenuOpen && (slashAutocompleteCount > 0 || slashLoading)
 
   // Keep the highlighted row inside the current result window. As the user
   // types and the filter narrows, the previously-highlighted index can point
   // past the end of the merged list (commands + experts), which would make
   // Enter/Tab a silent no-op. Clamp back to the last available row whenever
-  // the count changes.
-  useEffect(() => {
-    if (
-      slashAutocompleteCount > 0 &&
-      slashSelectedIndex >= slashAutocompleteCount
-    ) {
-      setSlashSelectedIndex(slashAutocompleteCount - 1)
-    }
-  }, [slashAutocompleteCount, slashSelectedIndex])
+  // the count changes. Adjusted during render so no frame (and no key handler)
+  // ever sees the out-of-range index.
+  if (
+    slashAutocompleteCount > 0 &&
+    slashSelectedIndex >= slashAutocompleteCount
+  ) {
+    setSlashSelectedIndex(slashAutocompleteCount - 1)
+  }
 
   // Keep the highlighted row visible inside the popup when keyboard navigation
   // pushes it past the scroll viewport. Without this the cursor silently runs
   // off the rendered area when the filtered list overflows `max-h`.
   const slashMenuListRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
-    if (!slashMenuOpen) return
+    // Nothing to keep in view while the panel holds only its loading row.
+    if (!slashMenuOpen || slashAutocompleteCount === 0) return
     const container = slashMenuListRef.current
     if (!container) return
-    const el = container.children[slashSelectedIndex] as HTMLElement | undefined
+    // Rows by their marker, not by child position: the loading row can sit
+    // above them (an agent's disk skills show while its commands still load).
+    const el =
+      container.querySelectorAll<HTMLElement>("[data-slash-row]")[
+        slashSelectedIndex
+      ]
     if (!el) return
     const elTop = el.offsetTop
     const elBottom = elTop + el.offsetHeight
@@ -1104,20 +1507,19 @@ export function MessageInput({
     }
   }, [slashMenuOpen, slashSelectedIndex, slashAutocompleteCount])
 
-  // ── Editor-driven `/` (commands) and `$` (Codex skills) trigger detection ──
+  // ── Editor-driven `/` (commands, plus Antigravity's and OpenCode's skills)
+  // and `$` (Codex skills) trigger detection ──
   // The `@` mention panel is now owned by RichComposer; this only handles the
   // runtime-command menus. We inspect the text before the collapsed caret in the
   // current block: a `/` (any agent) or `$` (Codex) at the start or right after
   // whitespace, and not inside inline code / a code block, opens the menu.
   const detectSlashTrigger = useCallback(() => {
     const editor = editorRef.current?.getEditor()
-    const hasSlashSource =
-      slashCommands.length > 0 || availableSkills.length > 0
     const close = () => {
       setSlashMenuOpen(false)
       setSlashTriggerChar(null)
     }
-    if (!editor || !hasSlashSource) return close()
+    if (!editor) return close()
     const { selection } = editor.state
     if (!selection.empty) return close()
     if (editor.isActive("code") || editor.isActive("codeBlock")) return close()
@@ -1129,808 +1531,46 @@ export function MessageInput({
       " "
     )
     const regex =
-      agentType === "codex" ? /(^|\s)([/$])(\S*)$/ : /(^|\s)(\/)(\S*)$/
+      skillTrigger === "$" ? /(^|\s)([/$])(\S*)$/ : /(^|\s)(\/)(\S*)$/
     const match = before.match(regex)
     if (!match) return close()
-    setSlashTriggerChar(match[2] as "/" | "$")
+    const trigger = match[2] as "/" | "$"
+    // Only a commands-only `/` is gated here. Its source is the agent's own
+    // command list, which exists only once the connection is up — so an empty
+    // list means "nothing to show" unless the connection is still coming, where
+    // the panel opens on a loading row instead. A trigger that also lists disk
+    // skills (Codex's `$`, Antigravity's and OpenCode's `/`) is deliberately
+    // ungated: `useAgentSkills` reports an in-flight scan as an empty list, so
+    // closing on empty would strand a trigger typed before the scan lands. Left
+    // open, the panel simply stays hidden until the skills arrive and then fills
+    // itself in — no second keystroke needed.
+    // Extension commands (plan §8.5) keep it open as well: they exist
+    // without any connection.
+    if (
+      trigger === "/" &&
+      skillTrigger !== "/" &&
+      slashCommands.length === 0 &&
+      !commandsLoading &&
+      !extensionSlashAvailable
+    ) {
+      return close()
+    }
+    slashTriggerFromRef.current =
+      $from.pos - (match[2].length + match[3].length)
+    setSlashTriggerChar(trigger)
     setSlashFilter(match[3])
     setSlashSelectedIndex(0)
     setSlashMenuOpen(true)
-  }, [slashCommands.length, availableSkills.length, agentType])
+  }, [
+    slashCommands.length,
+    commandsLoading,
+    skillTrigger,
+    extensionSlashAvailable,
+  ])
 
   useEffect(() => {
     detectSlashTriggerRef.current = detectSlashTrigger
   }, [detectSlashTrigger])
-
-  // Insert one inline file reference badge per item, matching `@`-file mentions.
-  // A genuine `file://` item uses its uri directly (deduped against the document);
-  // an item carrying a `realBlock` (embedded bytes / `data:` link) gets an inert
-  // `codeg://embedded/…` display uri and its block is stashed in
-  // `embeddedPayloadsRef` for send-time reconciliation. Badges append at the doc
-  // end by default; pass `atCaret` to drop them at the composer's current caret
-  // (`focus()` keeps the retained selection even while the input is blurred —
-  // e.g. focus sits in the file editor), so "add to chat" lands a reference
-  // where the user left off instead of always at the end.
-  const insertFileReferences = useCallback(
-    (
-      items: Array<{
-        name: string
-        uri?: string
-        realBlock?: PromptInputBlock
-      }>,
-      opts: { atCaret?: boolean } = {}
-    ) => {
-      if (items.length === 0) return
-      const editor = editorRef.current?.getEditor()
-      if (!editor) return
-      const seen = new Set<string>()
-      let chain = opts.atCaret
-        ? editor.chain().focus()
-        : editor.chain().focus("end")
-      let inserted = 0
-      for (const item of items) {
-        let refUri: string
-        if (item.realBlock) {
-          refUri = buildEmbeddedReferenceUri()
-          embeddedPayloadsRef.current.set(refUri, item.realBlock)
-        } else {
-          if (!item.uri) continue
-          refUri = item.uri
-          if (seen.has(refUri) || editorHasFileReference(editor, refUri))
-            continue
-          seen.add(refUri)
-        }
-        chain = chain
-          .insertReference({
-            refType: "file",
-            id: refUri,
-            label: item.name,
-            uri: refUri,
-            meta: { fileKind: "file" },
-          })
-          .insertContent(" ")
-        inserted++
-      }
-      if (inserted > 0) chain.run()
-    },
-    []
-  )
-
-  const appendResourceLinks = useCallback(
-    (
-      links: Array<{
-        uri: string
-        name: string
-        mimeType: string | null
-        dedupeKey: string
-      }>,
-      opts: { atCaret?: boolean } = {}
-    ) => {
-      // `file://` links the agent can read directly become inline file badges
-      // (uri used as-is); a non-fetchable `data:` link keeps its real block out
-      // of band behind a sentinel badge.
-      insertFileReferences(
-        links
-          .filter((link) => link.uri)
-          .map((link) =>
-            link.uri.toLowerCase().startsWith("file://")
-              ? { name: link.name, uri: link.uri }
-              : {
-                  name: link.name,
-                  realBlock: {
-                    type: "resource_link" as const,
-                    uri: link.uri,
-                    name: link.name,
-                    mime_type: link.mimeType,
-                    description: null,
-                  },
-                }
-          ),
-        opts
-      )
-    },
-    [insertFileReferences]
-  )
-
-  const appendResourceAttachments = useCallback(
-    (paths: string[], opts: { atCaret?: boolean } = {}) => {
-      const normalized = paths
-        .filter(
-          (path): path is string => typeof path === "string" && path.length > 0
-        )
-        .map((path) => {
-          const uri = buildFileUri(path)
-          return {
-            uri,
-            name: fileNameFromPath(path),
-            mimeType: mimeTypeFromPath(path),
-            dedupeKey: uri,
-          }
-        })
-      appendResourceLinks(normalized, opts)
-    },
-    [appendResourceLinks]
-  )
-
-  // Attach a single file as a ranged badge (`foo.ts:10-25`), used by the file
-  // editor's "add selection to chat". The line span is encoded into both the
-  // label and the uri fragment (`file://…#L10-25`), so distinct selections of
-  // the same file stay distinct (the uri is the dedupe key in
-  // `insertFileReferences`) and the range rides along to the agent in the
-  // serialized `[label](uri)` link.
-  const appendFileRangeAttachment = useCallback(
-    (
-      path: string,
-      range: { start: number; end: number },
-      opts: { atCaret?: boolean } = {}
-    ) => {
-      if (!path) return
-      insertFileReferences(
-        [
-          {
-            name: formatFileRangeLabel(fileNameFromPath(path), range),
-            uri: buildFileUriWithRange(path, range),
-          },
-        ],
-        opts
-      )
-    },
-    [insertFileReferences]
-  )
-
-  // Shared upload pool used by the menu's "Upload local file" button,
-  // browser drag-drop in web mode, paste in web mode, and the fallback
-  // path of `appendFilesAsResources` for remote-desktop. Splits oversize
-  // from acceptable, runs uploads with bounded concurrency, surfaces
-  // failures via toast, and finally appends the successful paths as
-  // ResourceLinks. Returns nothing — all state changes happen via the
-  // existing setters / toast.
-  const uploadAndAppendFiles = useCallback(
-    async (files: File[]) => {
-      if (files.length === 0) return
-      const oversized = files.filter((f) => f.size > UPLOAD_MAX_BYTES)
-      const accepted = files.filter((f) => f.size <= UPLOAD_MAX_BYTES)
-      const limitMb = Math.round(UPLOAD_MAX_BYTES / (1024 * 1024))
-      if (oversized.length > 0) {
-        toast.error(
-          tAttach("attachUploadTooLarge", {
-            limit: limitMb,
-            names: oversized.map((f) => f.name).join(", "),
-          })
-        )
-      }
-      if (accepted.length === 0) return
-
-      // Concurrent uploads — one failure doesn't block the rest. Cap at 3:
-      // small enough to keep server load predictable, large enough to feel
-      // responsive for a handful of files.
-      const uploaded: string[] = []
-      const failed: Array<{ name: string; reason: unknown }> = []
-      const quotaRejected: string[] = []
-      const CONCURRENCY = 3
-      let cursor = 0
-      const workers = Array.from(
-        { length: Math.min(CONCURRENCY, accepted.length) },
-        async () => {
-          while (cursor < accepted.length) {
-            const idx = cursor++
-            const file = accepted[idx]
-            try {
-              const r = await uploadAttachment(file, attachmentTabId ?? null)
-              uploaded.push(r.path)
-            } catch (error) {
-              if (isEmptyAttachmentError(error)) {
-                // Empty files are explicitly dropped on the floor — log
-                // and move on without a user-facing error toast.
-                console.warn(
-                  `[MessageInput] skipping empty attachment: ${file.name}`
-                )
-                continue
-              }
-              const appError = extractAppCommandError(error)
-              if (appError?.i18n_key === UPLOAD_I18N_KEY_QUOTA_EXCEEDED) {
-                quotaRejected.push(file.name)
-                continue
-              }
-              failed.push({ name: file.name, reason: error })
-            }
-          }
-        }
-      )
-      await Promise.all(workers)
-
-      if (quotaRejected.length > 0) {
-        toast.error(
-          tAttach("attachUploadQuotaExceeded", {
-            names: quotaRejected.join(", "),
-          })
-        )
-      }
-      if (failed.length > 0) {
-        for (const f of failed) {
-          console.error(
-            `[MessageInput] upload attachment failed (${f.name}):`,
-            f.reason
-          )
-        }
-        toast.error(
-          tAttach("attachUploadFailed", {
-            names: failed.map((r) => r.name).join(", "),
-          })
-        )
-      }
-      if (uploaded.length > 0) {
-        appendResourceAttachments(uploaded)
-      }
-    },
-    [appendResourceAttachments, attachmentTabId, tAttach]
-  )
-
-  const appendEmbeddedResources = useCallback(
-    (
-      resources: Array<{
-        uri: string
-        name: string
-        mimeType: string | null
-        text?: string | null
-        blob?: string | null
-      }>
-    ) => {
-      // Inline bytes (no real path): each becomes a sentinel file badge whose
-      // embedded `resource` block is reconciled back in at send time.
-      insertFileReferences(
-        resources.map((resource) => ({
-          name: resource.name,
-          realBlock: {
-            type: "resource" as const,
-            uri: resource.uri,
-            mime_type: resource.mimeType,
-            text: resource.text ?? null,
-            blob: resource.blob ?? null,
-          },
-        }))
-      )
-    },
-    [insertFileReferences]
-  )
-
-  // Path-less files (browser `File` objects: drag-drop in web mode, paste,
-  // or `<input type=file>` in any mode) need a real backing path before
-  // the agent can read them. Only the truly local desktop keeps the legacy
-  // base64/embedded fallback — web and remote-desktop both push through
-  // `uploadAndAppendFiles` so the resulting ResourceLink points at a real
-  // server-side file.
-  const appendFilesAsResources = useCallback(
-    async (files: File[]) => {
-      if (files.length === 0) return
-      const pathLinks: Array<{
-        uri: string
-        name: string
-        mimeType: string | null
-        dedupeKey: string
-      }> = []
-      const fallbackDataLinks: Array<{
-        uri: string
-        name: string
-        mimeType: string | null
-        dedupeKey: string
-      }> = []
-      const embeddedResources: Array<{
-        uri: string
-        name: string
-        mimeType: string | null
-        text?: string | null
-        blob?: string | null
-      }> = []
-      const uploadCandidates: File[] = []
-
-      for (const file of files) {
-        const path = getFilePath(file)
-        const name = file.name || `resource-${randomUUID()}`
-        const mimeType = file.type || mimeTypeFromPath(name)
-        if (path) {
-          const uri = buildFileUri(path)
-          pathLinks.push({
-            uri,
-            name: fileNameFromPath(path),
-            mimeType: mimeTypeFromPath(path) ?? mimeType ?? null,
-            dedupeKey: uri,
-          })
-          continue
-        }
-
-        if (!showNativePaperclip) {
-          uploadCandidates.push(file)
-          continue
-        }
-
-        if (!promptCapabilities.embedded_context) {
-          const base64 = await blobToBase64(file)
-          const dataUri = buildDataUri(base64, mimeType ?? null)
-          fallbackDataLinks.push({
-            uri: dataUri,
-            name,
-            mimeType: mimeType ?? null,
-            dedupeKey: `${name}:${file.size}:${file.lastModified}`,
-          })
-          continue
-        }
-
-        const uri = buildClipboardResourceUri(name)
-        if (isTextLikeFile(file)) {
-          const textContent = await file.text()
-          embeddedResources.push({
-            uri,
-            name,
-            mimeType: mimeType ?? null,
-            text: textContent,
-          })
-        } else {
-          const blobContent = await blobToBase64(file)
-          embeddedResources.push({
-            uri,
-            name,
-            mimeType: mimeType ?? null,
-            blob: blobContent,
-          })
-        }
-      }
-
-      appendResourceLinks(pathLinks)
-      appendResourceLinks(fallbackDataLinks)
-      appendEmbeddedResources(embeddedResources)
-      if (uploadCandidates.length > 0) {
-        await uploadAndAppendFiles(uploadCandidates)
-      }
-    },
-    [
-      appendEmbeddedResources,
-      appendResourceLinks,
-      promptCapabilities.embedded_context,
-      showNativePaperclip,
-      uploadAndAppendFiles,
-    ]
-  )
-
-  const appendImageAttachments = useCallback(
-    async (files: File[]) => {
-      if (files.length === 0) return
-      // Web / remote-workspace mode: the prompt request runs through the
-      // HTTP API, whose body must stay small (axum's 2 MiB default limit —
-      // a couple of inline base64 screenshots would 413 the send). Stream
-      // the bytes through the upload endpoint instead; the base64 stays
-      // local for the thumbnail and the transport strips it from the sent
-      // block (`stripUploadedImagePayloads`), leaving the server to
-      // re-inline the bytes from the uploaded file (`prompt_hydration`).
-      // Desktop-local mode keeps the inline path — Tauri IPC has no body
-      // limit and the workspace has no uploads dir.
-      const uploadImages = !showNativePaperclip
-
-      const oversized = uploadImages
-        ? files.filter((f) => f.size > UPLOAD_MAX_BYTES)
-        : []
-      if (oversized.length > 0) {
-        toast.error(
-          tAttach("attachUploadTooLarge", {
-            limit: Math.round(UPLOAD_MAX_BYTES / (1024 * 1024)),
-            names: oversized.map((f) => f.name).join(", "),
-          })
-        )
-      }
-      const accepted = files.filter((file) => {
-        if (uploadImages && file.size > UPLOAD_MAX_BYTES) return false
-        if (uploadImages && file.size === 0) {
-          // Matches `uploadAttachment`'s EmptyAttachmentError semantics:
-          // dropped silently, no toast, no broken thumbnail.
-          console.warn(
-            `[MessageInput] skipping empty image attachment: ${file.name}`
-          )
-          return false
-        }
-        return true
-      })
-      if (accepted.length === 0) return
-
-      const parsed = await Promise.all(
-        accepted.map(async (file, index) => {
-          const mimeType =
-            file.type && file.type.startsWith("image/")
-              ? file.type
-              : (mimeTypeFromPath(file.name) ?? "image/png")
-          const base64Data = await blobToBase64(file)
-          return {
-            attachment: {
-              id: `image:${Date.now()}:${index}:${randomUUID()}`,
-              type: "image" as const,
-              data: base64Data,
-              uri: null,
-              name: file.name || `image-${Date.now()}-${index + 1}`,
-              mimeType,
-              ...(uploadImages ? { uploading: true } : {}),
-            },
-            file,
-          }
-        })
-      )
-      // Thumbnails appear immediately; uploads settle in the background and
-      // flip `uploading` off (send is gated on that in `handleSend`).
-      setAttachments((prev) => [...prev, ...parsed.map((p) => p.attachment)])
-      if (!uploadImages) return
-
-      const failed: Array<{ name: string; reason: unknown }> = []
-      const quotaRejected: string[] = []
-      const CONCURRENCY = 3
-      let cursor = 0
-      const workers = Array.from(
-        { length: Math.min(CONCURRENCY, parsed.length) },
-        async () => {
-          while (cursor < parsed.length) {
-            const idx = cursor++
-            const { attachment, file } = parsed[idx]
-            try {
-              const r = await uploadAttachment(file, attachmentTabId ?? null)
-              const uri = buildFileUri(r.path)
-              setAttachments((prev) =>
-                prev.map((a) =>
-                  a.id === attachment.id ? { ...a, uri, uploading: false } : a
-                )
-              )
-            } catch (error) {
-              setAttachments((prev) =>
-                prev.filter((a) => a.id !== attachment.id)
-              )
-              if (isEmptyAttachmentError(error)) {
-                console.warn(
-                  `[MessageInput] skipping empty image attachment: ${attachment.name}`
-                )
-                continue
-              }
-              const appError = extractAppCommandError(error)
-              if (appError?.i18n_key === UPLOAD_I18N_KEY_QUOTA_EXCEEDED) {
-                quotaRejected.push(attachment.name)
-                continue
-              }
-              failed.push({ name: attachment.name, reason: error })
-            }
-          }
-        }
-      )
-      await Promise.all(workers)
-
-      if (quotaRejected.length > 0) {
-        toast.error(
-          tAttach("attachUploadQuotaExceeded", {
-            names: quotaRejected.join(", "),
-          })
-        )
-      }
-      if (failed.length > 0) {
-        for (const f of failed) {
-          console.error(
-            `[MessageInput] image upload failed (${f.name}):`,
-            f.reason
-          )
-        }
-        toast.error(
-          tAttach("attachUploadFailed", {
-            names: failed.map((r) => r.name).join(", "),
-          })
-        )
-      }
-    },
-    [showNativePaperclip, attachmentTabId, tAttach]
-  )
-
-  const appendImagePathAttachments = useCallback(
-    async (paths: string[]) => {
-      if (paths.length === 0 || !canAttachImages) return
-      const settled = await Promise.allSettled(
-        paths.map(async (path, index) => {
-          const data = await readFileBase64(path, DRAG_DROP_IMAGE_MAX_BYTES)
-          return {
-            id: `image:${Date.now()}:${index}:${randomUUID()}`,
-            type: "image" as const,
-            data,
-            uri: buildFileUri(path),
-            name: fileNameFromPath(path),
-            mimeType: mimeTypeFromPath(path) ?? "image/png",
-          }
-        })
-      )
-
-      const parsed: ImageInputAttachment[] = []
-      settled.forEach((result, index) => {
-        if (result.status === "fulfilled") {
-          parsed.push(result.value)
-          return
-        }
-        console.error(
-          `[MessageInput] drop image path failed (${paths[index]}):`,
-          result.reason
-        )
-      })
-      if (parsed.length === 0) return
-      setAttachments((prev) => [...prev, ...parsed])
-    },
-    [canAttachImages]
-  )
-
-  const appendPathsFromDrop = useCallback(
-    async (paths: string[]) => {
-      if (paths.length === 0) return
-      const normalized = paths.filter(
-        (path): path is string => typeof path === "string" && path.length > 0
-      )
-      if (normalized.length === 0) return
-
-      const imagePaths: string[] = []
-      const resourcePaths: string[] = []
-      for (const path of normalized) {
-        const mimeType = mimeTypeFromPath(path) ?? ""
-        if (canAttachImages && mimeType.startsWith("image/")) {
-          imagePaths.push(path)
-        } else {
-          resourcePaths.push(path)
-        }
-      }
-
-      if (imagePaths.length > 0) {
-        await appendImagePathAttachments(imagePaths)
-      }
-      if (resourcePaths.length > 0) {
-        appendResourceAttachments(resourcePaths)
-      }
-    },
-    [appendImagePathAttachments, appendResourceAttachments, canAttachImages]
-  )
-
-  const appendPathsFromDropRef = useRef(appendPathsFromDrop)
-  useEffect(() => {
-    appendPathsFromDropRef.current = appendPathsFromDrop
-  }, [appendPathsFromDrop])
-
-  // Remote-workspace counterpart of `appendPathsFromDrop`. Reads each
-  // local path through Rust, ships the bytes via the upload proxy, then
-  // appends the resulting server-side paths as ResourceLinks. Failures
-  // (oversize, ENOENT, network) are reported in a single aggregated toast
-  // matching `uploadAndAppendFiles`.
-  const uploadPathsToRemote = useCallback(
-    async (paths: string[]) => {
-      const normalized = paths.filter(
-        (p): p is string => typeof p === "string" && p.length > 0
-      )
-      if (normalized.length === 0) return
-
-      const limitMb = Math.round(UPLOAD_MAX_BYTES / (1024 * 1024))
-      const succeeded: string[] = []
-      const failed: Array<{ name: string; reason: unknown }> = []
-      const oversize: string[] = []
-      const directories: string[] = []
-      const quotaRejected: string[] = []
-      const imageAttachmentsToAdd: ImageInputAttachment[] = []
-
-      const CONCURRENCY = 3
-      let cursor = 0
-      const workers = Array.from(
-        { length: Math.min(CONCURRENCY, normalized.length) },
-        async () => {
-          while (cursor < normalized.length) {
-            const idx = cursor++
-            const path = normalized[idx]
-            const name = path.split(/[/\\]/).pop() || path
-            try {
-              const r = await uploadLocalPathToRemote(
-                path,
-                attachmentTabId ?? null
-              )
-              // A dropped image keeps its image-ness: attach it as a
-              // thumbnail whose uri is the uploaded server-side file, so the
-              // agent receives a real image block (hydrated server-side)
-              // instead of a ResourceLink it may never open. The local path
-              // is only readable on THIS desktop — the thumbnail preview
-              // reads it via local IPC; the remote agent reads the upload.
-              const mimeType = r.mimeType ?? mimeTypeFromPath(name) ?? ""
-              if (canAttachImages && mimeType.startsWith("image/")) {
-                const previewData = await readLocalFileBase64(
-                  path,
-                  UPLOAD_MAX_BYTES
-                )
-                imageAttachmentsToAdd.push({
-                  id: `image:${Date.now()}:${idx}:${randomUUID()}`,
-                  type: "image",
-                  data: previewData,
-                  uri: buildFileUri(r.path),
-                  name,
-                  mimeType,
-                })
-                continue
-              }
-              succeeded.push(r.path)
-            } catch (error) {
-              if (isEmptyAttachmentError(error)) {
-                console.warn(
-                  `[MessageInput] skipping empty remote-drop attachment: ${name}`
-                )
-                continue
-              }
-              // The Rust side tags structured upload errors with an
-              // `i18n_key` (see `app_error::UPLOAD_I18N_KEY_*`); branch
-              // on the key so each user-visible category lands in its own
-              // toast instead of the generic "upload failed" bucket.
-              // Falling back to the bare message would couple us to the
-              // exact English phrasing in `remote_proxy.rs`.
-              const appError = extractAppCommandError(error)
-              const i18nKey = appError?.i18n_key ?? null
-              if (i18nKey === UPLOAD_I18N_KEY_TOO_LARGE) {
-                oversize.push(name)
-              } else if (i18nKey === UPLOAD_I18N_KEY_NOT_A_FILE) {
-                // Dragging a directory or a special file (FIFO, device
-                // node) lands here. The Rust guard short-circuits before
-                // we even read bytes; surface a dedicated toast so the
-                // user understands why nothing was attached.
-                directories.push(name)
-              } else if (i18nKey === UPLOAD_I18N_KEY_QUOTA_EXCEEDED) {
-                quotaRejected.push(name)
-              } else {
-                failed.push({ name, reason: error })
-              }
-            }
-          }
-        }
-      )
-      await Promise.all(workers)
-
-      if (oversize.length > 0) {
-        toast.error(
-          tAttach("attachUploadTooLarge", {
-            limit: limitMb,
-            names: oversize.join(", "),
-          })
-        )
-      }
-      if (directories.length > 0) {
-        toast.error(
-          tAttach("attachUploadNotAFile", {
-            names: directories.join(", "),
-          })
-        )
-      }
-      if (quotaRejected.length > 0) {
-        toast.error(
-          tAttach("attachUploadQuotaExceeded", {
-            names: quotaRejected.join(", "),
-          })
-        )
-      }
-      if (failed.length > 0) {
-        for (const f of failed) {
-          console.error(
-            `[MessageInput] remote path upload failed (${f.name}):`,
-            f.reason
-          )
-        }
-        toast.error(
-          tAttach("attachUploadFailed", {
-            names: failed.map((f) => f.name).join(", "),
-          })
-        )
-      }
-      if (imageAttachmentsToAdd.length > 0) {
-        setAttachments((prev) => [...prev, ...imageAttachmentsToAdd])
-      }
-      if (succeeded.length > 0) {
-        appendResourceAttachments(succeeded)
-      }
-    },
-    [appendResourceAttachments, attachmentTabId, canAttachImages, tAttach]
-  )
-
-  const uploadPathsToRemoteRef = useRef(uploadPathsToRemote)
-  useEffect(() => {
-    uploadPathsToRemoteRef.current = uploadPathsToRemote
-  }, [uploadPathsToRemote])
-
-  const appendFilesFromInput = useCallback(
-    async (files: File[]) => {
-      if (files.length === 0) return
-      const imageFiles: File[] = []
-      const resourceFiles: File[] = []
-      for (const file of files) {
-        const mimeType = file.type || mimeTypeFromPath(file.name) || ""
-        if (canAttachImages && mimeType.startsWith("image/")) {
-          imageFiles.push(file)
-        } else {
-          resourceFiles.push(file)
-        }
-      }
-
-      if (imageFiles.length > 0) {
-        await appendImageAttachments(imageFiles)
-      }
-      if (resourceFiles.length > 0) {
-        await appendFilesAsResources(resourceFiles)
-      }
-    },
-    [appendFilesAsResources, appendImageAttachments, canAttachImages]
-  )
-
-  // Routed from RichComposer's `onPasteFiles`. Returns true when the paste was
-  // consumed as an attachment (so the editor doesn't also insert it as text).
-  const handlePasteFiles = useCallback(
-    (event: ClipboardEvent): boolean => {
-      if (disabled) return false
-      // The context-menu "Paste" drives text through `view.pasteText`, which
-      // runs this handler with a synthetic `new ClipboardEvent("paste")` whose
-      // `clipboardData` is null. There's nothing to attach from it (and the
-      // image fallback below would otherwise fire a stray async clipboard read),
-      // so let the editor's own text paste proceed. Real pastes always carry a
-      // (non-null) DataTransfer, so this never short-circuits a genuine paste.
-      if (!event.clipboardData) return false
-      const files = filesFromClipboard(event.clipboardData)
-      if (files.length > 0) {
-        void appendFilesFromInput(files).catch((error) => {
-          console.error("[MessageInput] paste files failed:", error)
-        })
-        return true
-      }
-
-      // Linux/Tauri (WebKitGTK) fallback: screenshot tools (e.g. WeChat) write
-      // the image to the clipboard in a form the synchronous DataTransfer API
-      // can't read, so retry through the async Clipboard API. Only for a pure-
-      // image clipboard — when text is present we let the default paste run
-      // (mirroring `filesFromClipboard`) so copying a spreadsheet cell or rich
-      // web content isn't hijacked into an image attachment. Kept synchronous
-      // so `imageFilesFromClipboardApi` runs inside the paste user gesture.
-      if (clipboardHasText(event.clipboardData)) return false
-      void imageFilesFromClipboardApi()
-        .then((imageFiles) => {
-          if (imageFiles.length === 0) return
-          return appendFilesFromInput(imageFiles)
-        })
-        .catch((error) => {
-          console.error("[MessageInput] clipboard image paste failed:", error)
-        })
-      // The default paste of a textless clipboard is a no-op, so don't claim it.
-      return false
-    },
-    [appendFilesFromInput, disabled]
-  )
-
-  // Insert an inline file reference for a file-tree entry dropped onto the
-  // composer, placing the caret at the drop point first so the badge lands where
-  // the user released (native-textarea feel). Shared by the editor-level drop
-  // (`onDropFiles`) and the container-chrome drop (`handleContainerDrop`).
-  const insertTreeDropAtPoint = useCallback(
-    (absPath: string, clientX: number, clientY: number) => {
-      editorRef.current?.focusAtCoords(clientX, clientY)
-      appendResourceAttachments([absPath], { atCaret: true })
-    },
-    [appendResourceAttachments]
-  )
-
-  // Routed from RichComposer's `onDropFiles` (ProseMirror's `handleDrop`).
-  // Consumes a file-tree drag so PM does not insert the drag's `text/plain`
-  // absolute-path fallback as literal text, and stops propagation so the
-  // container's own drop handler doesn't double-insert. Returns false for every
-  // other drop (OS files, editor text moves) so existing behavior is untouched.
-  const handleEditorDrop = useCallback(
-    (event: DragEvent): boolean => {
-      if (disabled) return false
-      if (!hasFileTreeDragType(event.dataTransfer)) return false
-      const payload = readFileTreeDragPayload(event.dataTransfer)
-      if (!payload) return false
-      event.preventDefault()
-      event.stopPropagation()
-      // `stopPropagation` keeps the container's `onDrop` from double-inserting,
-      // but that handler is also what clears the drag overlay — and a completed
-      // drop doesn't reliably emit `dragleave`. Clear it here so the overlay
-      // can't get stuck covering the composer.
-      setDragActiveIfChanged(false)
-      insertTreeDropAtPoint(payload.absPath, event.clientX, event.clientY)
-      return true
-    },
-    [disabled, insertTreeDropAtPoint, setDragActiveIfChanged]
-  )
 
   useEffect(() => {
     if (!showModeSelector) return
@@ -1955,9 +1595,10 @@ export function MessageInput({
 
   // Replace the live `/`-or-`$` token immediately before the caret with
   // an inline reference badge (+ a trailing space unless one already follows),
-  // then close the menu. Used by both the command (`/`) and Codex-skill (`$`)
-  // selections — the badge serializes back to its literal `/cmd` / `$skill`
-  // token on send (see invocation-reference / referenceToMarkdown).
+  // then close the menu. Used by both the command (`/`) and disk-skill (`$` for
+  // Codex, `/` for Antigravity) selections — the badge serializes back to its
+  // literal `/cmd` / `$skill` token on send (see invocation-reference /
+  // referenceToMarkdown).
   const replaceTriggerWithReference = useCallback(
     (ref: ReferenceAttrs) => {
       const editor = editorRef.current?.getEditor()
@@ -2009,230 +1650,78 @@ export function MessageInput({
     [replaceTriggerWithReference, skillPrefix]
   )
 
-  // The "+" → Slash commands picker inserts a command badge at the current caret
-  // (no trigger token to replace), adding a leading space if the caret isn't at
-  // a boundary, and a trailing space after.
-  const handleSlashPopoverSelect = useCallback((cmd: AvailableCommandInfo) => {
-    const editor = editorRef.current?.getEditor()
-    if (!editor) return
-    const { $from } = editor.state.selection
-    const charBefore =
-      $from.parentOffset > 0
-        ? $from.parent.textBetween(
-            $from.parentOffset - 1,
-            $from.parentOffset,
-            undefined,
-            " "
-          )
+  // An extension slash command (plan §8.5): remove the live `/…` token and the
+  // rest of its line (the command's `args`) first, close the menu, then ask
+  // the extension with the draft as it was. Its answer comes back through
+  // `applyExtensionSlashResult`; nothing is sent to the agent. When the
+  // extension fails the request, the removed `/name args` text goes back
+  // where it was (the caret when the draft changed meanwhile), so the user's
+  // input is never lost. Only with a live `/` token right before a collapsed
+  // caret: a menu left open while the caret moved elsewhere just closes,
+  // deleting nothing.
+  const handleExtensionSlashSelect = useCallback(
+    (row: ExtensionSlashCommandRow) => {
+      const editor = editorRef.current?.getEditor()
+      if (!editor) return
+      const { selection } = editor.state
+      const { $from } = selection
+      const before = selection.empty
+        ? $from.parent.textBetween(0, $from.parentOffset, undefined, " ")
         : ""
-    const needsSpace = charBefore !== "" && !/\s/.test(charBefore)
-    let chain = editor.chain().focus()
-    if (needsSpace) chain = chain.insertContent(" ")
-    chain.insertReference(commandToReference(cmd)).insertContent(" ").run()
-  }, [])
-
-  // ── "+" menu skill shortcuts (experts / daily office / research) ──
-  //
-  // Surface the welcome-page skill families inside an active conversation. Each
-  // item drops that skill's leading invocation badge into the composer. A skill
-  // not linked to the current agent is "locked": clicking it surfaces a hint
-  // (and a jump to Settings) instead of injecting a badge the agent can't act on
-  // — the same gating QuickActions applies, to avoid a wasted send.
-  const expertsSorted = useMemo(
-    () =>
-      [...experts].sort(
-        (a, b) =>
-          (a.metadata.sort_order ?? 0) - (b.metadata.sort_order ?? 0) ||
-          a.metadata.id.localeCompare(b.metadata.id)
-      ),
-    [experts]
-  )
-
-  const scienceSorted = useMemo(
-    () =>
-      [...science].sort(
-        (a, b) =>
-          (a.metadata.sort_order ?? 0) - (b.metadata.sort_order ?? 0) ||
-          a.metadata.id.localeCompare(b.metadata.id)
-      ),
-    [science]
-  )
-
-  const isSkillLocked = useCallback(
-    (id: string) => !!agentType && skillStatusReady && !enabledIds.has(id),
-    [agentType, skillStatusReady, enabledIds]
-  )
-
-  const notifySkillNotEnabled = useCallback(
-    (skillLabel: string, section: SettingsSection) => {
-      const agentLabel = agentType ? getAgentLabel(agentType) : ""
-      toast.warning(
-        tQa("notEnabled.title", { skill: skillLabel, agent: agentLabel }),
-        {
-          description: tQa("notEnabled.description"),
-          action: {
-            label: tQa("notEnabled.action"),
-            onClick: () => {
-              void openSettingsWindow(section).catch((err) =>
-                console.error("[MessageInput] failed to open settings:", err)
-              )
-            },
-          },
-        }
+      const match = before.match(/(^|\s)(\/)(\S*)$/)
+      const tokenFrom = match
+        ? $from.pos - (match[2].length + match[3].length)
+        : null
+      // Only the token the menu's rows were listed for: a caret moved onto
+      // another `/…` text (a path, an earlier command) deletes nothing.
+      if (
+        !match ||
+        tokenFrom === null ||
+        tokenFrom !== slashTriggerFromRef.current ||
+        match[3] !== slashFilter
+      ) {
+        closeSlashMenu()
+        return
+      }
+      const draft = serializeDocToText(editor.state.doc)
+      // One character per inline leaf (a badge, a hard break), so string
+      // offsets are document offsets; the line ends at the first leaf.
+      const rest = $from.parent.textBetween(
+        $from.parentOffset,
+        $from.parent.content.size,
+        undefined,
+        "\n"
       )
-    },
-    [agentType, tQa]
-  )
-
-  // Insert a skill shortcut: seed the template only into an *empty* composer
-  // (never clobber an in-progress draft), then prepend the skill as the leading
-  // invocation badge. Deferred to the next frame — inserting the badge mounts a
-  // React NodeView rendered with a synchronous flushSync(), which warns if run
-  // during React's commit phase (same pattern as the inject/hydration effects).
-  const insertSkillShortcut = useCallback(
-    (skill: { id: string; label: string }, template: string) => {
-      requestAnimationFrame(() => {
-        const handle = editorRef.current
-        const editor = handle?.getEditor()
-        if (!handle || !editor) return
-        if (template && isComposerEmpty(editor)) {
-          handle.setText(template)
-        }
-        applyExpertReference(editor, {
-          refType: "skill",
-          id: skill.id,
-          label: skill.label,
-          uri: null,
-          meta: { invocationPrefix: skillPrefix, scope: "expert" },
-        })
-        syncComposerEmpty()
-        handle.focus()
+      const lineEnd = rest.indexOf("\n")
+      const argsText = lineEnd === -1 ? rest : rest.slice(0, lineEnd)
+      const from = tokenFrom
+      const to = $from.pos + argsText.length
+      // Plain text only: the token and its args stop at the first leaf.
+      const removed = editor.state.doc.textBetween(from, to)
+      editor.chain().focus().deleteRange({ from, to }).run()
+      const spot = { doc: editor.state.doc, pos: from }
+      setComposerEmpty(isComposerEmpty(editor))
+      closeSlashMenu()
+      chooseExtensionSlash(row, {
+        args: argsText.trim(),
+        draft,
+        onResult: (result) => applyExtensionSlashResult(result, spot),
+        // Same placement as an `insertText` answer: back at its spot while
+        // the draft is unchanged, else at the caret.
+        onError: () =>
+          applyExtensionSlashResult(
+            { kind: "insertText", text: removed },
+            spot
+          ),
       })
     },
-    [skillPrefix, syncComposerEmpty]
+    [
+      closeSlashMenu,
+      chooseExtensionSlash,
+      applyExtensionSlashResult,
+      slashFilter,
+    ]
   )
-
-  const handleExpertShortcut = useCallback(
-    (item: ExpertListItem) => {
-      const label =
-        pickLocalized(item.metadata.display_name, locale) || item.metadata.id
-      if (isSkillLocked(item.metadata.id)) {
-        notifySkillNotEnabled(label, "experts")
-        return
-      }
-      // Experts are open-ended: just the leading badge, no canned template.
-      insertSkillShortcut({ id: item.metadata.id, label }, "")
-    },
-    [locale, isSkillLocked, notifySkillNotEnabled, insertSkillShortcut]
-  )
-
-  const handleOfficeShortcut = useCallback(
-    (action: OfficeAction) => {
-      const label = tQa(action.id as Parameters<typeof tQa>[0])
-      if (isSkillLocked(action.skillId)) {
-        notifySkillNotEnabled(label, "office-tools")
-        return
-      }
-      insertSkillShortcut(
-        { id: action.skillId, label },
-        tQa(action.promptKey as Parameters<typeof tQa>[0])
-      )
-    },
-    [tQa, isSkillLocked, notifySkillNotEnabled, insertSkillShortcut]
-  )
-
-  const handleScienceShortcut = useCallback(
-    (item: ScienceListItem) => {
-      const label =
-        pickLocalized(item.metadata.display_name, locale) || item.metadata.id
-      if (isSkillLocked(item.metadata.id)) {
-        notifySkillNotEnabled(label, "science")
-        return
-      }
-      // Science skills are open-ended methodologies: just the leading badge,
-      // no canned template (mirrors experts).
-      insertSkillShortcut({ id: item.metadata.id, label }, "")
-    },
-    [locale, isSkillLocked, notifySkillNotEnabled, insertSkillShortcut]
-  )
-
-  const handlePickFiles = useCallback(async () => {
-    if (disabled) return
-    // Only wired up when `showNativePaperclip` is true (i.e. local desktop),
-    // so we can hand raw OS paths to the local agent without a round-trip.
-    try {
-      const selected = await openFileDialog({
-        multiple: true,
-        directory: false,
-        defaultPath,
-      })
-      if (!selected) return
-      const picked = Array.isArray(selected) ? selected : [selected]
-      appendResourceAttachments(picked.filter((item): item is string => !!item))
-    } catch (error) {
-      console.error("[MessageInput] pick files failed:", error)
-    }
-  }, [appendResourceAttachments, defaultPath, disabled])
-
-  const [serverFilePickerOpen, setServerFilePickerOpen] = useState(false)
-
-  const handleUploadLocalFiles = useCallback(async () => {
-    if (disabled) return
-    // Open a hidden <input type="file"> to grab File objects (browsers and
-    // Tauri webviews both produce blob-style File objects from this control,
-    // never raw OS paths), then upload each one — `uploadAttachment` picks
-    // the right transport (direct fetch in web mode, IPC-proxied multipart
-    // in remote-desktop mode).
-    const input = document.createElement("input")
-    input.type = "file"
-    input.multiple = true
-    input.onchange = async () => {
-      const all = input.files ? Array.from(input.files) : []
-      // Route through the shared classifier so images become thumbnail
-      // attachments (uploaded, then re-inlined server-side) instead of
-      // degrading to plain ResourceLinks; non-images keep the existing
-      // upload → ResourceLink path via `appendFilesAsResources`.
-      await appendFilesFromInput(all)
-    }
-    input.click()
-  }, [disabled, appendFilesFromInput])
-
-  const handleServerFilesSelected = useCallback(
-    (paths: string[]) => {
-      if (paths.length === 0) return
-      appendResourceAttachments(paths)
-    },
-    [appendResourceAttachments]
-  )
-
-  const loadQuickMessages = useCallback(async () => {
-    setQuickMessagesLoading(true)
-    try {
-      const list = await quickMessagesList()
-      setQuickMessages(list)
-    } catch (error) {
-      console.error("[MessageInput] load quick messages failed:", error)
-    } finally {
-      setQuickMessagesLoading(false)
-    }
-  }, [])
-
-  const handleAddMenuOpenChange = useCallback(
-    (open: boolean) => {
-      if (!open) return
-      // The editor keeps its selection while the menu is open, so a quick
-      // message inserts back at the same caret without tracking an offset.
-      loadQuickMessages().catch((error) => {
-        console.error("[MessageInput] quick messages refresh failed:", error)
-      })
-    },
-    [loadQuickMessages]
-  )
-
-  const handleQuickMessageSelect = useCallback((message: QuickMessage) => {
-    if (!message.content) return
-    editorRef.current?.insertTextAtCursor(message.content)
-  }, [])
 
   // Plain-text rendering of the editor's current selection, for the right-click
   // Cut/Copy. Read straight from ProseMirror state (stable while the radix menu
@@ -2261,7 +1750,7 @@ export function MessageInput({
   }, [selectionPlainText, t])
 
   const handleContextCut = useCallback(async () => {
-    if (disabled) return
+    if (locked) return
     const editor = editorRef.current?.getEditor()
     if (!editor) return
     // Capture the range up front so the post-write delete targets exactly what
@@ -2275,7 +1764,7 @@ export function MessageInput({
       remove: () => editor.chain().focus().deleteRange({ from, to }).run(),
       onWriteFailed: () => toast.error(t("clipboardWriteFailed")),
     })
-  }, [disabled, selectionPlainText, t])
+  }, [locked, selectionPlainText, t])
 
   const handleContextSelectAll = useCallback(() => {
     if (disabled) return
@@ -2284,20 +1773,50 @@ export function MessageInput({
     editor.chain().focus().selectAll().run()
   }, [disabled])
 
+  // A right click over the text picks up the token under the pointer first — an
+  // address, a link, a path, a word — and selects it, so Cut/Copy and the
+  // token's own row act on it without the user highlighting anything by hand. A
+  // click inside a live selection leaves that selection alone, as a native text
+  // field does. Capture phase because both menus read the selection as they
+  // open: radix's on the way back up, and the native one (which takes over
+  // wherever the custom menu is disabled) right after. Clicks on the chrome
+  // around the editor — the action bar, the padding — are left alone; there is
+  // no text under those to mean anything.
+  const handleComposerContextMenu = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      const editor = editorRef.current?.getEditor()
+      const target = event.target
+      const overText =
+        editor && target instanceof Node && editor.view.dom.contains(target)
+      if (!editor || !overText) {
+        setContextToken(null)
+        return
+      }
+      setContextToken(
+        selectTokenForContextMenu(editor, event.clientX, event.clientY)
+      )
+    },
+    []
+  )
+
   // Opening the custom right-click menu: snapshot whether there's a selection
-  // (gates Cut/Copy) and refresh the quick-messages list. The editor keeps its
-  // selection while the menu is open, so Paste / a quick message lands back at
-  // the same caret.
+  // (gates Cut/Copy — the token selection above has usually just made one) and
+  // refresh the quick-messages list. The editor keeps its selection while the
+  // menu is open (`InactiveSelectionHighlight` keeps it painted too), so an
+  // insert lands back where the right click was. Note the token selection makes
+  // that an insert OVER the token: Paste and a quick message replace the
+  // highlighted run, the way typing over any selection does.
   const handleContextMenuOpenChange = useCallback(
     (open: boolean) => {
-      if (!open) return
+      if (!open) {
+        setContextToken(null)
+        return
+      }
       const editor = editorRef.current?.getEditor()
       setContextSelectionActive(editor ? !editor.state.selection.empty : false)
-      loadQuickMessages().catch((error) => {
-        console.error("[MessageInput] quick messages refresh failed:", error)
-      })
+      menuShortcuts.refreshQuickMessages()
     },
-    [loadQuickMessages]
+    [menuShortcuts]
   )
 
   // Plain-text ("paste without formatting") paste, shared by the custom
@@ -2309,24 +1828,30 @@ export function MessageInput({
   // reproduces the shortcut everywhere in the box. Reading the clipboard happens
   // inside the menu-click / keydown user gesture, so the async Clipboard API has
   // the activation it needs.
-  const handleContextPaste = useCallback(async () => {
-    if (disabled) return
+  const pasteFromClipboard = useCallback(async () => {
+    if (locked) return
     const editor = editorRef.current?.getEditor()
     if (!editor) return
-    let text = ""
     // The async clipboard read can be blocked at call time even though the API
     // exists (denied permission, browser policy), so track that: with the native
     // menu (and its Paste) suppressed to show this one, a silent failure would
     // leave the user with no feedback and no fallback.
     let readBlocked = false
-    try {
-      text = (await navigator.clipboard.readText()) ?? ""
-    } catch {
-      // Permission denied / unsupported / no activation — fall through to the
-      // image path (a textless clipboard may still hold a screenshot).
-      readBlocked = true
-      text = ""
-    }
+    // Started before anything is awaited, so it still runs inside the gesture.
+    const textRead = (async () => {
+      try {
+        return (await navigator.clipboard.readText()) ?? ""
+      } catch {
+        // Permission denied / unsupported / no activation — fall through to the
+        // image path (a textless clipboard may still hold a screenshot).
+        readBlocked = true
+        return ""
+      }
+    })()
+    // Files copied in Finder / Explorer reach the text API only as their
+    // names: attach the files themselves instead, as a keyboard paste does.
+    if (await attach.appendClipboardFiles()) return
+    const text = await textRead
     if (text) {
       // Route through ProseMirror's own text paste so newlines, marks and the
       // editor's paste pipeline behave exactly like a keyboard paste.
@@ -2338,7 +1863,7 @@ export function MessageInput({
     try {
       const imageFiles = await imageFilesFromClipboardApi()
       if (imageFiles.length > 0) {
-        await appendFilesFromInput(imageFiles)
+        await attach.appendFilesFromInput(imageFiles)
         return
       }
     } catch (error) {
@@ -2351,7 +1876,18 @@ export function MessageInput({
     if (readBlocked) {
       toast.error(t("pasteUnavailable"))
     }
-  }, [disabled, appendFilesFromInput, t])
+  }, [locked, attach, t])
+  // Content is on its way from the first clipboard read on: counted as an
+  // intake, so draft tidying never takes this composer for blank meanwhile.
+  const handleContextPaste = useCallback(async () => {
+    if (locked) return
+    const settle = attach.beginIntake()
+    try {
+      await pasteFromClipboard()
+    } finally {
+      settle()
+    }
+  }, [attach, locked, pasteFromClipboard])
 
   // Bridges the composer's Ctrl/⌘+Shift+V key to the plain-text paste above.
   // Returns whether the shortcut was consumed: when disabled or when the async
@@ -2361,11 +1897,11 @@ export function MessageInput({
   // still works. The read runs inside this keydown gesture, so its activation
   // is preserved.
   const handlePlainPasteShortcut = useCallback((): boolean => {
-    if (disabled) return true
+    if (locked) return true
     if (!clipboardReadSupported) return false
     void handleContextPaste()
     return true
-  }, [disabled, clipboardReadSupported, handleContextPaste])
+  }, [locked, clipboardReadSupported, handleContextPaste])
 
   useEffect(() => {
     if (!attachmentTabId) return
@@ -2374,13 +1910,14 @@ export function MessageInput({
       const customEvent = event as CustomEvent<AttachFileToSessionDetail>
       if (!customEvent.detail) return
       if (customEvent.detail.tabId !== attachmentTabId) return
+      dropSend()
       const { path, range } = customEvent.detail
       // Drop the badge at the composer's current caret rather than the end, so
       // "add to chat" / "add file to chat" land where the user left off.
       if (range) {
-        appendFileRangeAttachment(path, range, { atCaret: true })
+        attach.appendFileRangeAttachment(path, range, { atCaret: true })
       } else {
-        appendResourceAttachments([path], { atCaret: true })
+        attach.appendResourceAttachments([path], { atCaret: true })
       }
     }
 
@@ -2388,7 +1925,110 @@ export function MessageInput({
     return () => {
       window.removeEventListener(ATTACH_FILE_TO_SESSION_EVENT, handleAttachFile)
     }
-  }, [appendResourceAttachments, appendFileRangeAttachment, attachmentTabId])
+  }, [attach, attachmentTabId, dropSend])
+
+  // Sidebar "add to session": drop a session mention badge — the very same
+  // reference the `@` panel's Sessions group inserts — at the caret. Deduped by
+  // uri like the file badges, so repeated menu clicks can't stack the same
+  // `codeg://session/<id>` twice; the focus still lands in the composer either
+  // way so the user sees where the badge went.
+  useEffect(() => {
+    if (!attachmentTabId) return
+
+    const handleAttachSession = (event: Event) => {
+      const customEvent = event as CustomEvent<AttachSessionToSessionDetail>
+      if (!customEvent.detail) return
+      if (customEvent.detail.tabId !== attachmentTabId) return
+      const editor = editorRef.current?.getEditor()
+      if (!editor) return
+      const { reference } = sessionToSuggestion(customEvent.detail.conversation)
+      if (
+        reference.uri &&
+        editorHasReference(editor, "session", reference.uri)
+      ) {
+        editor.commands.focus()
+        return
+      }
+      dropSend()
+      editor.chain().focus().insertReference(reference).insertContent(" ").run()
+    }
+
+    window.addEventListener(
+      ATTACH_SESSION_TO_SESSION_EVENT,
+      handleAttachSession
+    )
+    return () => {
+      window.removeEventListener(
+        ATTACH_SESSION_TO_SESSION_EVENT,
+        handleAttachSession
+      )
+    }
+  }, [attachmentTabId, dropSend])
+
+  // Built-in browser "send to chat": an element the person picked, a
+  // screenshot, the console. The block is page content — the backend already
+  // capped it and headed it "data, not instructions" — and it rides the same
+  // path a path-less pasted file takes: an inline badge whose bytes live in
+  // `embeddedPayloadsRef` until send. The badge also carries the page's
+  // address, so the message it is sent in can list the page under the bubble
+  // the way it does when read back from the agent's record. An agent that does
+  // not take embedded context gets the block as prose instead of silently
+  // getting nothing; the picture goes through the ordinary image path, which
+  // is capability-driven on its own.
+  useEffect(() => {
+    if (!attachmentTabId) return
+
+    const handleAttachPage = (event: Event) => {
+      const customEvent = event as CustomEvent<AttachPageToSessionDetail>
+      const detail = customEvent.detail
+      if (!detail) return
+      if (detail.tabId !== attachmentTabId) return
+      const editor = editorRef.current?.getEditor()
+      if (!editor) return
+      dropSend()
+      if (detail.text) {
+        if (promptCapabilities.embedded_context) {
+          attach.insertFileReferences(
+            [
+              {
+                name: detail.label,
+                ref: detail.uri,
+                realBlock: {
+                  type: "resource",
+                  uri: detail.uri,
+                  mime_type: "text/markdown",
+                  text: detail.text,
+                  blob: null,
+                },
+              },
+            ],
+            { atCaret: true }
+          )
+        } else {
+          // As LITERAL text, node by node: `insertContent(string)` parses its
+          // argument as HTML, and this block quotes the page's own markup —
+          // which would be parsed away, or would turn a `<span data-reference>`
+          // the page wrote into a real composer badge.
+          const needsSpace = editorRef.current?.isEmpty() === false
+          editor
+            .chain()
+            .focus("end")
+            .insertContent(
+              textToInlineContent(`${needsSpace ? "\n\n" : ""}${detail.text}`)
+            )
+            .run()
+        }
+      }
+      if (detail.image) void attach.appendFilesFromInput([detail.image])
+      // Read by the sender the moment `dispatchEvent` returns.
+      detail.accepted = true
+    }
+
+    window.addEventListener(ATTACH_PAGE_TO_SESSION_EVENT, handleAttachPage)
+    return () => {
+      window.removeEventListener(ATTACH_PAGE_TO_SESSION_EVENT, handleAttachPage)
+    }
+  }, [attach, attachmentTabId, promptCapabilities.embedded_context, dropSend])
 
   useEffect(() => {
     if (!attachmentTabId) return
@@ -2400,6 +2040,7 @@ export function MessageInput({
       const appendText = customEvent.detail.text
       const editor = editorRef.current?.getEditor()
       if (!editor) return
+      dropSend()
       // Append at the very end, separated by a space when the document isn't
       // empty (and doesn't already end in whitespace).
       const ed = editorRef.current
@@ -2415,133 +2056,7 @@ export function MessageInput({
     return () => {
       window.removeEventListener(APPEND_TEXT_TO_SESSION_EVENT, handleAppendText)
     }
-  }, [attachmentTabId])
-
-  useEffect(() => {
-    let cancelled = false
-    const unlisteners: Array<() => void | Promise<void>> = []
-
-    const cleanupListeners = () => {
-      for (const fn of unlisteners.splice(0)) {
-        disposeTauriListener(fn, "MessageInput.dragDrop")
-      }
-    }
-
-    type DragDropPayload =
-      | {
-          type: "enter" | "drop"
-          paths: string[]
-          position: { x: number; y: number }
-        }
-      | {
-          type: "over"
-          position: { x: number; y: number }
-        }
-      | { type: "leave" }
-
-    const handlePayload = (payload: DragDropPayload) => {
-      const host = containerRef.current
-      if (!host) return
-      if (payload.type === "leave") {
-        setDragActiveIfChanged(false)
-        return
-      }
-      const inside = pointWithinElement(payload.position, host)
-      if (payload.type === "drop") {
-        setDragActiveIfChanged(false)
-        if (Date.now() - lastDomDropAtRef.current < 250) return
-        if (!inside || disabledRef.current) return
-        if (getActiveRemoteConnectionId() !== null) {
-          // Remote workspace: local OS paths are unreachable from the
-          // remote agent, so stream the bytes through the upload proxy and
-          // attach the resulting server-side paths instead.
-          void uploadPathsToRemoteRef.current(payload.paths).catch((error) => {
-            console.error(
-              "[MessageInput] remote drag-drop upload failed:",
-              error
-            )
-          })
-          return
-        }
-        void appendPathsFromDropRef.current(payload.paths).catch((error) => {
-          console.error("[MessageInput] drag drop paths failed:", error)
-        })
-        return
-      }
-      setDragActiveIfChanged(inside && !disabledRef.current)
-    }
-
-    const setup = async () => {
-      if (!isDesktop()) return
-      const { getCurrentWebview } = await import("@tauri-apps/api/webview")
-      const { TauriEvent } = await import("@tauri-apps/api/event")
-      const webview = getCurrentWebview()
-      try {
-        const unlistenEnter = await webview.listen<{
-          paths: string[]
-          position: { x: number; y: number }
-        }>(TauriEvent.DRAG_ENTER, (event) => {
-          if (cancelled) return
-          handlePayload({
-            type: "enter",
-            paths: event.payload.paths,
-            position: event.payload.position,
-          })
-        })
-        unlisteners.push(unlistenEnter)
-
-        const unlistenOver = await webview.listen<{
-          position: { x: number; y: number }
-        }>(TauriEvent.DRAG_OVER, (event) => {
-          if (cancelled) return
-          handlePayload({
-            type: "over",
-            position: event.payload.position,
-          })
-        })
-        unlisteners.push(unlistenOver)
-
-        const unlistenDrop = await webview.listen<{
-          paths: string[]
-          position: { x: number; y: number }
-        }>(TauriEvent.DRAG_DROP, (event) => {
-          if (cancelled) return
-          handlePayload({
-            type: "drop",
-            paths: event.payload.paths,
-            position: event.payload.position,
-          })
-        })
-        unlisteners.push(unlistenDrop)
-
-        const unlistenLeave = await webview.listen(
-          TauriEvent.DRAG_LEAVE,
-          () => {
-            if (cancelled) return
-            handlePayload({ type: "leave" })
-          }
-        )
-        unlisteners.push(unlistenLeave)
-      } catch {
-        // Ignore non-Tauri environments.
-      } finally {
-        if (cancelled) {
-          cleanupListeners()
-        }
-      }
-    }
-
-    void setup()
-
-    return () => {
-      cancelled = true
-      cleanupListeners()
-    }
-  }, [setDragActiveIfChanged])
-
-  const removeAttachment = useCallback((id: string) => {
-    setAttachments((prev) => prev.filter((item) => item.id !== id))
-  }, [])
+  }, [attachmentTabId, dropSend])
 
   const buildDraft = useCallback((): PromptDraft | null => {
     const editor = editorRef.current?.getEditor()
@@ -2552,7 +2067,10 @@ export function MessageInput({
     // doc — guarantees the wire text matches the current agent regardless of any
     // timing/ordering (Codex needs `$skill`, not the slash-command `/skill`).
     // Cheap: one small-doc walk, and no dispatch when nothing is stale.
-    if (editor) restampSkillPrefixes(editor, skillPrefix)
+    if (editor) {
+      restampSkillPrefixes(editor, skillPrefix)
+      restampExpertNames(editor, expertInvocation)
+    }
     // Inline badges + prose → text/resource_link blocks (file mentions become
     // first-class ResourceLinks; agent/session/commit/skill stay inline text;
     // embedded badges are dropped here and re-added below from the payload map).
@@ -2587,47 +2105,89 @@ export function MessageInput({
     if (blocks.length === 0 && attachments.length === 0) return null
 
     // `attachments` holds only images now — files live inline as badges above.
-    // The wire encoding is capability-driven (native `image` block vs embedded
-    // `resource` blob) so an agent that advertises `image: false` but
-    // `embedded_context: true` (e.g. Grok) still receives the bytes it accepts.
-    for (const attachment of attachments) {
-      if (attachment.type === "image") {
-        blocks.push(
-          imageAttachmentToPromptBlock(attachment, promptCapabilities)
-        )
-      }
-    }
+    // The wire encoding is capability-driven inside the hook (native `image`
+    // block vs embedded `resource` blob), so an agent that advertises
+    // `image: false` but `embedded_context: true` still receives the bytes it
+    // accepts.
+    blocks.push(...imagePromptBlocks())
 
     const displayText =
       displayProse ||
       `Attached ${attachments.length} attachment${attachments.length > 1 ? "s" : ""}`
     return { blocks, displayText }
-  }, [attachments, skillPrefix, promptCapabilities])
+  }, [
+    attachments,
+    skillPrefix,
+    expertInvocation,
+    imagePromptBlocks,
+    embeddedPayloadsRef,
+  ])
 
   // Clear the editor + attachments after a send / enqueue / save.
   const resetComposer = useCallback(() => {
     editorRef.current?.clear()
     setComposerEmpty(true)
-    setAttachments([])
-    embeddedPayloadsRef.current.clear()
+    clearAttachments()
     closeSlashMenu()
-  }, [closeSlashMenu])
+    historyIndexRef.current = null
+    historyDraftRef.current = null
+  }, [clearAttachments, closeSlashMenu])
 
-  const handleSend = useCallback(() => {
-    // The editor stays editable while `disabled` (the agent is busy) so the user
-    // can keep typing, but a plain send is blocked — only enqueue / queue-edit
-    // save go through. Mirrors the legacy textarea's keydown guard.
-    if (disabled && !isPrompting && !isEditingQueueItem) return
+  // The editor stays editable while `disabled` (the agent is busy) so the user
+  // can keep typing, but a plain send is blocked — only enqueue / queue-edit
+  // save go through. Mirrors the legacy textarea's keydown guard.
+  const canSend =
+    isEditingQueueItem || (!linkDown && (!disabled || isPrompting))
+
+  // The composer as it is now, for a send that runs later than its press: one
+  // that waited for a dictated text, whose draft is what the box holds by
+  // then, and async steering, which must compare against the current draft,
+  // including images added or removed while delivery was awaiting
+  // confirmation.
+  const currentComposerRef = useRef({
+    buildDraft,
+    draftStorageKey: effectiveDraftStorageKey,
+    hasUploadingImage,
+    isPrompting,
+    canSend,
+  })
+  // Only read in handlers, so syncing it after commit is early enough.
+  useLayoutEffect(() => {
+    currentComposerRef.current = {
+      buildDraft,
+      draftStorageKey: effectiveDraftStorageKey,
+      hasUploadingImage,
+      isPrompting,
+      canSend,
+    }
+  })
+
+  // Every way to send goes through here. While dictating it ends the recording
+  // and sends once the text is in: how and where to is `send`'s, taken at the
+  // press; what is sent is read then.
+  const sendAfterDictation = useCallback(
+    (send: () => void) => {
+      const waits = interceptSend(() => {
+        if (currentComposerRef.current.canSend) send()
+        else toast.warning(tVoice("toasts.notSent"))
+      })
+      if (!waits) send()
+    },
+    [interceptSend, tVoice]
+  )
+
+  const sendDraft = useCallback(() => {
+    const now = currentComposerRef.current
     // An image whose web/remote upload hasn't settled has no server-side uri
     // yet — the transport would strip its base64 and the backend would have
     // nothing to hydrate. Block ALL three branches below (send / enqueue /
     // queue-edit save; a queued block is sent verbatim later) until uploads
     // finish. The draft stays intact, so this is a "wait a moment", not a loss.
-    if (attachments.some((a) => a.type === "image" && a.uploading)) {
+    if (now.hasUploadingImage) {
       toast.error(tAttach("attachUploadInProgress"))
       return
     }
-    const draft = buildDraft()
+    const draft = now.buildDraft()
     if (!draft) return
 
     // Edit mode: save back to queue item
@@ -2644,16 +2204,24 @@ export function MessageInput({
       return
     }
 
+    // Prompting with no queue to park the draft in (a canvas card). The backend
+    // runs one prompt per turn and turns a second one away, so sending here
+    // only ever bounced — after this composer had cleared itself for it, which
+    // is how the message used to vanish. Keep it where it is instead: like the
+    // upload gate above, a "wait a moment", not a loss.
+    if (now.isPrompting && !onEnqueue) {
+      toast.info(t("heldWhileResponding"), { id: HELD_WHILE_RESPONDING_TOAST })
+      return
+    }
+
     onSend(draft, showModeSelector ? effectiveModeId : null)
     if (effectiveDraftStorageKey) {
       clearMessageInputDraftV2(effectiveDraftStorageKey)
     }
     resetComposer()
   }, [
-    disabled,
-    attachments,
     tAttach,
-    buildDraft,
+    t,
     isEditingQueueItem,
     isPrompting,
     onSaveQueueEdit,
@@ -2664,37 +2232,119 @@ export function MessageInput({
     effectiveDraftStorageKey,
     resetComposer,
   ])
+  const handleSend = useCallback(() => {
+    if (canSend) sendAfterDictation(sendDraft)
+  }, [canSend, sendAfterDictation, sendDraft])
 
-  const handleForkSendClick = useCallback(() => {
-    if (!onForkSend) return
-    // Same uploading gate as `handleSend`: a fork-send consumes the draft
-    // (and its blocks) immediately, so an unsettled upload would strip to
-    // nothing on the wire.
-    if (attachments.some((a) => a.type === "image" && a.uploading)) {
+  // Mid-turn send over the session's live-feedback channel: a native push
+  // inserts into the running turn; a pull-tool session records a waiting note
+  // the agent reads on its next check (the copy is keyed on `steerChannel` so
+  // neither overpromises). Awaited, unlike the synchronous send/enqueue
+  // paths: the draft clears ONLY once the backend confirms the note was
+  // recorded — a turn-end race falls back to the queue (the note is never
+  // lost), any other failure keeps the draft for retry. A draft that holds
+  // more than plain text (image attachments, file badges) steers as its full
+  // block list — the same encoding a normal send uses, which the native wire
+  // carries verbatim — with the display text as the recorded note; nothing is
+  // silently stripped. Only the native wire takes blocks: the pull path
+  // rejects them as `NoActiveTurn`, which lands on the same enqueue fallback,
+  // so an attachment on a pull session goes to the queue whole. Unsettled
+  // uploads are gated here exactly like `handleSend` (no server-side uri to
+  // hydrate from yet), since the enqueue fallback below bypasses its gate.
+  const [steering, setSteering] = useState(false)
+  const steerDraft = useCallback(async () => {
+    if (!onSteer) return
+    const now = currentComposerRef.current
+    if (now.hasUploadingImage) {
       toast.error(tAttach("attachUploadInProgress"))
       return
     }
-    const draft = buildDraft()
+    const draft = now.buildDraft()
     if (!draft) return
-    // Fork-send consumes the draft synchronously, exactly like a normal send:
-    // fire-and-forget and clear the input immediately, so there is no in-flight
-    // editable window. If the fork can't run (queue non-empty / disconnected /
-    // failure) the parent re-queues the draft, so it is never lost.
-    onForkSend(draft, showModeSelector ? effectiveModeId : null)
-    if (effectiveDraftStorageKey) {
-      clearMessageInputDraftV2(effectiveDraftStorageKey)
+    const sentEditor = editorRef.current?.getEditor()
+    // Keep the whole edited draft: appending during delivery can retain text
+    // already sent, but clearing or trimming it would discard the user's edits.
+    const clearSentDraft = () => {
+      const current = currentComposerRef.current
+      if (
+        current.draftStorageKey === effectiveDraftStorageKey &&
+        editorRef.current?.getEditor() === sentEditor &&
+        JSON.stringify(current.buildDraft()) === JSON.stringify(draft)
+      ) {
+        resetComposer()
+      }
     }
-    resetComposer()
+    // `held`: the backend admitted the steer and holds it (plan §7.3), so
+    // the queue takes its handle and approved display copy, not the draft.
+    const enqueueInstead = (held?: HeldPrompt | null) => {
+      if (!onEnqueue) return
+      const modeId = showModeSelector ? effectiveModeId : null
+      if (held) {
+        onEnqueue(draftFromDisplayCopy(held.display), modeId, {
+          promptHandle: held.handle,
+        })
+      } else {
+        onEnqueue(draft, modeId)
+      }
+      clearSentDraft()
+      toast.info(t("steerQueuedInstead"))
+    }
+    const payload = buildSteerPayload(draft)
+    if (!payload) return
+    setSteering(true)
+    try {
+      await onSteer(payload.text, payload.blocks)
+      clearSentDraft()
+    } catch (err) {
+      if (err instanceof PromptDeniedError) {
+        // An extension refused it, or the turn was stopped while it was
+        // admitted: nothing was sent, the draft stays. Only a refusal is
+        // worth telling about.
+        if (!err.cancelled) {
+          toast.error(tExt("steerDenied"), { description: err.reason })
+        }
+      } else if (isNoActiveTurnRejection(err)) {
+        // The turn ended in the race window — reroute through the queue.
+        enqueueInstead(heldPromptOf(err))
+      } else {
+        toast.error(
+          t(steerChannel === "pull" ? "steerNoteFailed" : "steerFailed"),
+          { description: toErrorMessage(err) }
+        )
+      }
+    } finally {
+      setSteering(false)
+    }
   }, [
-    onForkSend,
-    attachments,
+    onSteer,
     tAttach,
-    buildDraft,
-    effectiveModeId,
+    onEnqueue,
     showModeSelector,
+    effectiveModeId,
     effectiveDraftStorageKey,
     resetComposer,
+    steerChannel,
+    t,
+    tExt,
   ])
+  const turnsEndedRef = useRef(0)
+  useLayoutEffect(() => {
+    if (!isPrompting) turnsEndedRef.current += 1
+  }, [isPrompting])
+  const handleSteerClick = useCallback(() => {
+    if (steering || linkDown) return
+    const turnsEnded = turnsEndedRef.current
+    sendAfterDictation(() => {
+      if (turnsEndedRef.current === turnsEnded) {
+        void steerDraft()
+        return
+      }
+      // The turn it was for ended while the text was awaited, and another may
+      // be running: queued, as when the backend finds the turn over.
+      sendDraft()
+      toast.info(t("steerQueuedInstead"))
+    })
+  }, [steering, linkDown, sendAfterDictation, steerDraft, sendDraft, t])
 
   // Navigation/confirm/escape keys for the `/` (commands) and `$` (Codex skills)
   // runtime menu, routed from inside the editor (RichComposer.onExternalMenuKeyDown)
@@ -2703,8 +2353,18 @@ export function MessageInput({
   // lets normal editing proceed.
   const handleExternalMenuKeyDown = useCallback(
     (event: KeyboardEvent): boolean => {
-      if (event.isComposing) return false
-      if (!slashMenuOpen || slashAutocompleteCount === 0) return false
+      if (isImeCompositionKey(event)) return false
+      if (!slashMenuVisible) return false
+      if (event.key === "Escape") {
+        closeSlashMenu()
+        return true
+      }
+      if (slashAutocompleteCount === 0) {
+        // Loading row: own the navigation/confirm keys so nothing submits or
+        // moves the caret under an open panel, but insert nothing. Same
+        // treatment the `@` panel gives its own stale state.
+        return ["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key)
+      }
       if (event.key === "ArrowDown") {
         setSlashSelectedIndex((i) =>
           i < slashAutocompleteCount - 1 ? i + 1 : 0
@@ -2718,32 +2378,37 @@ export function MessageInput({
         return true
       }
       if (event.key === "Enter" || event.key === "Tab") {
-        // The merged list is [commands, skills].
-        if (slashSelectedIndex < filteredSlashCommands.length) {
-          handleSlashSelect(filteredSlashCommands[slashSelectedIndex])
-        } else {
-          const skill =
-            filteredSlashSkills[
-              slashSelectedIndex - filteredSlashCommands.length
-            ]
+        // The merged list is [commands, skills, extension commands].
+        const entry = slashMenuEntryAt(
+          slashSelectedIndex,
+          {
+            commands: filteredSlashCommands.length,
+            skills: filteredSlashSkills.length,
+          },
+          extensionSlashRows
+        )
+        if (entry?.kind === "command") {
+          handleSlashSelect(filteredSlashCommands[entry.index])
+        } else if (entry?.kind === "skill") {
+          const skill = filteredSlashSkills[entry.index]
           if (skill) handleSkillAutocompleteSelect(skill)
+        } else if (entry?.kind === "extension") {
+          handleExtensionSlashSelect(entry.row)
         }
-        return true
-      }
-      if (event.key === "Escape") {
-        closeSlashMenu()
         return true
       }
       return false
     },
     [
-      slashMenuOpen,
+      slashMenuVisible,
       slashAutocompleteCount,
       slashSelectedIndex,
       filteredSlashCommands,
       filteredSlashSkills,
+      extensionSlashRows,
       handleSlashSelect,
       handleSkillAutocompleteSelect,
+      handleExtensionSlashSelect,
       closeSlashMenu,
     ]
   )
@@ -2753,254 +2418,129 @@ export function MessageInput({
   // (the editor handles that Escape to close the menu first).
   const handleContainerKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
-      if (e.nativeEvent.isComposing) return
+      if (isImeCompositionKey(e)) return
       if (
         isEditingQueueItem &&
         e.key === "Escape" &&
-        !slashMenuOpen &&
+        !slashMenuVisible &&
         onCancelQueueEdit
       ) {
         e.preventDefault()
         onCancelQueueEdit()
       }
     },
-    [isEditingQueueItem, slashMenuOpen, onCancelQueueEdit]
+    [isEditingQueueItem, slashMenuVisible, onCancelQueueEdit]
   )
 
-  // Clicking the input's empty chrome (its padding, the blank space below a
-  // short message, the gaps in the action bar) focuses the editor — previously
-  // only the editor surface itself was clickable. Interactive controls, inline
-  // badges and the editor surface handle their own clicks, so they're excluded;
-  // `preventDefault` keeps the editor from blurring before we refocus it. We
-  // focus *at the click point* (not the end of the document) so clicking the
-  // left/top padding next to existing text lands the caret there, like a native
-  // textarea, instead of always jumping to the end.
-  const handleChromeMouseDown = useCallback(
-    (e: React.MouseEvent<HTMLDivElement>) => {
-      // Not gated on `disabled`: the editor stays editable while connecting (see
-      // `handleSend`), so chrome clicks must focus too — else only the existing
-      // text line is clickable and the blank area below it is dead until ready.
-      if (!isComposerChromeClick(e.target)) return
-      // Keep the editor from blurring before we refocus it.
-      e.preventDefault()
-      editorRef.current?.focusAtCoords(e.clientX, e.clientY)
-    },
-    []
-  )
-
-  const handleContainerDragOver = useCallback(
-    (event: React.DragEvent<HTMLDivElement>) => {
-      const isTreeDrag = hasFileTreeDragType(event.dataTransfer)
-      if (!hasDragFiles(event.dataTransfer) && !isTreeDrag) return
-      event.preventDefault()
-      if (!disabled) {
-        // A file-tree entry is copied in as a reference, not moved.
-        if (isTreeDrag) event.dataTransfer.dropEffect = "copy"
-        setDragActiveIfChanged(true)
-      }
-    },
-    [disabled, setDragActiveIfChanged]
-  )
-
-  const handleContainerDragLeave = useCallback(
-    (event: React.DragEvent<HTMLDivElement>) => {
-      const related = event.relatedTarget
-      if (
-        related &&
-        related instanceof Node &&
-        event.currentTarget.contains(related)
-      ) {
-        return
-      }
-      setDragActiveIfChanged(false)
-    },
-    [setDragActiveIfChanged]
-  )
-
-  const handleContainerDrop = useCallback(
-    (event: React.DragEvent<HTMLDivElement>) => {
-      const treePayload = hasFileTreeDragType(event.dataTransfer)
-        ? readFileTreeDragPayload(event.dataTransfer)
-        : null
-      if (!hasDragFiles(event.dataTransfer) && !treePayload) return
-      event.preventDefault()
-      lastDomDropAtRef.current = Date.now()
-      setDragActiveIfChanged(false)
-      if (disabled) return
-      // A file-tree entry dropped on the composer chrome (the editor's own drop
-      // surface is handled first by `handleEditorDrop`) becomes an inline file
-      // reference at the drop point.
-      if (treePayload) {
-        insertTreeDropAtPoint(treePayload.absPath, event.clientX, event.clientY)
-        return
-      }
-      const files = Array.from(event.dataTransfer.files ?? [])
-      if (files.length > 0) {
-        void appendFilesFromInput(files).catch((error) => {
-          console.error("[MessageInput] drop files failed:", error)
-        })
-      }
-    },
-    [
-      appendFilesFromInput,
-      disabled,
-      insertTreeDropAtPoint,
-      setDragActiveIfChanged,
-    ]
-  )
+  // Clicking (or tapping) the input's empty chrome — its padding, the blank
+  // space below a short message, the gaps in the action bar — focuses the
+  // editor at that point. See the hook for why it takes one event per pointer
+  // kind, and why it is not gated on `disabled`.
+  const chromeFocus = useComposerChromeFocus(editorRef)
 
   const hasImageAttachments = imageAttachments.length > 0
-  const showDragActive = isDragActive && !disabled
+  const showDragActive = attach.isDragActive && !disabled
 
-  const inlineSelectorItems = (
-    <>
-      {hasConfigOptions &&
-        availableConfigOptions.map((option) => {
-          // Long model lists get the searchable + virtualized popover (a Radix
-          // menu of hundreds of items is the scroll jank); every other option —
-          // and short model lists — keep the lightweight inline dropdown.
-          const listGroups = modelPickerGroups(option)
-          if (listGroups) {
-            return (
-              <ModelOptionPicker
-                key={option.id}
-                option={option}
-                groups={listGroups}
-                onSelect={(configId, valueId) =>
-                  onConfigOptionChange?.(configId, valueId)
-                }
-              />
-            )
-          }
-          return (
-            <InlineSessionConfigSelector
-              key={option.id}
-              option={option}
-              derivedGroups={deriveModelGroups(option)}
-              onSelect={(configId, valueId) =>
-                onConfigOptionChange?.(configId, valueId)
-              }
-            />
-          )
-        })}
-      {showModeSelector && (
-        <InlineModeSelector
-          modes={availableModes}
-          selectedModeId={effectiveModeId!}
-          onSelect={handleModeSelect}
-          label={t("modeLabel")}
-        />
-      )}
-    </>
+  // One line — "+", the text, the settings chip, send — until what it holds
+  // has no room there, as the assistant's box (on the desktop as on a
+  // phone): open (the text over its row of buttons) once the text takes a
+  // second line, until it fits on one again or is gone (`useTextWrapped`),
+  // and for an attachment, a queued message being edited, files dragged over
+  // it, or a dictation. The focus, a short text, a menu leave it one line.
+  // Same DOM in both shapes (see `ComposerFrame`), so the editor never
+  // remounts. No floor: opened, it is as tall as its text and its row of
+  // buttons, growing line by line from the one line.
+  //
+  // A suggested reply over the empty box is drawn as its text would be: on
+  // the one line while it fits there (with its "Space to use" pill), open
+  // once it does not (`SuggestionHint` says so, measured on the one line),
+  // wrapping over as many lines as it takes — until it is taken, typed over
+  // or withdrawn.
+  const suggestionShown = offeredSuggestion !== null && composerEmpty
+  // `SuggestionHint` is drawn only (aria-hidden, and the placeholder it
+  // replaces is empty): what a screen reader hears of it is this id's text,
+  // the editor's description while it is shown.
+  const suggestionDescriptionId = useId()
+  const [wideSuggestion, setWideSuggestion] = useState<string | null>(null)
+  // Gone (taken, typed over, withdrawn): forgotten, so one shown again is
+  // measured again.
+  if (!suggestionShown && wideSuggestion !== null) setWideSuggestion(null)
+  const suggestionOpen = suggestionShown && wideSuggestion === offeredSuggestion
+  const onSuggestionOverflow = useCallback(
+    () => setWideSuggestion(offeredSuggestion),
+    [offeredSuggestion]
+  )
+  // The box's width changed while it was open for the suggestion: measured
+  // on the one line again, where it may fit now.
+  const onSuggestionRefit = useCallback(() => setWideSuggestion(null), [])
+  const openAnyway =
+    attachments.length > 0 ||
+    isEditingQueueItem ||
+    showDragActive ||
+    suggestionOpen ||
+    voiceUp
+  const isBlankNow = useCallback(() => {
+    const editor = editorRef.current?.getEditor()
+    return editor ? isComposerEmpty(editor) : true
+  }, [])
+  const wrapped = useTextWrapped(editorRef, composerReady, openAnyway, {
+    drawn: composerEmpty,
+    now: isBlankNow,
+  })
+  const open = wrapped || openAnyway
+
+  // The settings chip on the one line: the model, the effort and the mode
+  // while the box is empty, as many as leave the text's cell its room
+  // (`textCellRef`) — the agent's icon only once it holds text or a suggested
+  // reply, which leaves the text the room. Whatever the focus. Open, every
+  // value that fits.
+  const textCellRef = useRef<HTMLDivElement | null>(null)
+  const chipIconOnly = !open && (!composerEmpty || suggestionShown)
+  // Only the rows it has: an empty one would still take its gap.
+  const shapeOpen = useMemo(
+    () =>
+      composerOpenShape(
+        OPEN_COLUMNS,
+        [hasImageAttachments && "ctx", "editor"],
+        voiceUp ? VOICE_BUTTONS : OPEN_BUTTONS
+      ),
+    [hasImageAttachments, voiceUp]
   )
 
-  // Normalized settings for the collapsed (narrow) master–detail panel. Config
-  // options and the mode picker are mutually exclusive in this UI (see
-  // `showModeSelector`), but both are mapped so the panel stays agnostic.
-  const collapsedSettings = useMemo<SessionSelectorSetting[]>(() => {
-    const result: SessionSelectorSetting[] = []
-    if (hasConfigOptions) {
-      for (const option of availableConfigOptions) {
-        if (option.kind.type !== "select") continue
-        const kind = option.kind
-        // Model values that carry a `provider/` prefix group by provider; every
-        // other option keeps its server groups or stays flat (`null` derived).
-        const derived = deriveModelGroups(option)
-        const groups: SessionSelectorGroup[] = derived
-          ? derived.map((group) => ({
-              key: group.key,
-              name: group.name,
-              options: group.options.map((item) => ({
-                value: item.value,
-                name: item.name,
-                description: item.description,
-              })),
-            }))
-          : kind.groups.length > 0
-            ? kind.groups.map((group) => ({
-                key: group.group,
-                name: group.name,
-                options: group.options.map((item) => ({
-                  value: item.value,
-                  name: item.name,
-                  description: item.description,
-                })),
-              }))
-            : [
-                {
-                  key: "__flat__",
-                  name: null,
-                  options: kind.options.map((item) => ({
-                    value: item.value,
-                    name: item.name,
-                    description: item.description,
-                  })),
-                },
-              ]
-        // Resolve the left-rail summary against the built groups so a grouped
-        // model shows its prefix-stripped name (the provider is implied) rather
-        // than repeating `provider/`.
-        const current = groups
-          .flatMap((group) => group.options)
-          .find((item) => item.value === kind.current_value)
-        // A long model list gets a searchable + virtualized detail pane (a plain
-        // list of hundreds of buttons janks); short lists keep plain buttons.
-        const searchable =
-          isModelConfigOption(option) &&
-          kind.options.length > MODEL_LIST_VIRTUALIZE_THRESHOLD
-        result.push({
-          key: `config:${option.id}`,
-          title: option.name,
-          currentValue: kind.current_value,
-          currentLabel: current?.name ?? kind.current_value,
-          groups,
-          onSelect: (value) => onConfigOptionChange?.(option.id, value),
-          ...(searchable && {
-            search: {
-              placeholder: t("searchModel"),
-              inputLabel: t("searchModelAria"),
-              listLabel: t("modelListLabel"),
-              empty: t("noModels"),
-            },
-          }),
-        })
-      }
-    }
-    if (showModeSelector) {
-      const selected = availableModes.find(
-        (mode) => mode.id === effectiveModeId
-      )
-      result.push({
-        key: "mode",
-        title: t("modeLabel"),
-        currentValue: effectiveModeId ?? "",
-        currentLabel: selected?.name ?? effectiveModeId ?? "",
-        groups: [
-          {
-            key: "__modes__",
-            name: null,
-            options: availableModes.map((mode) => ({
-              value: mode.id,
-              name: mode.name,
-              description: mode.description,
-            })),
-          },
-        ],
-        onSelect: (value) => handleModeSelect(value),
-      })
-    }
-    return result
-  }, [
-    hasConfigOptions,
-    availableConfigOptions,
-    showModeSelector,
-    availableModes,
-    effectiveModeId,
-    onConfigOptionChange,
-    handleModeSelect,
-    t,
-  ])
+  // The agent's settings — its config options, or the legacy mode list for an
+  // agent that publishes none (the two never show together, see
+  // `showModeSelector`) — as the one ordered list the settings chip edits.
+  const sessionSettings = useMemo(
+    () =>
+      buildSessionSettings({
+        configOptions: availableConfigOptions,
+        modes: showModeSelector ? availableModes : [],
+        currentModeId: showModeSelector ? effectiveModeId : null,
+        modeTitle: t("modeLabel"),
+      }),
+    [
+      availableConfigOptions,
+      showModeSelector,
+      availableModes,
+      effectiveModeId,
+      t,
+    ]
+  )
+  const hasSettingValues = sessionSettings.some((setting) => setting.summary)
+  const handleSessionSettingChange = useCallback(
+    (target: SessionSettingTarget, value: string) => {
+      if (target.type === "mode") handleModeSelect(value)
+      else onConfigOptionChange?.(target.configId, value)
+    },
+    [handleModeSelect, onConfigOptionChange]
+  )
 
+  // Pressing send leaves the caret in the text, as the bar's buttons do.
+  const keepCaret = dictating
+    ? (event: React.MouseEvent) => event.preventDefault()
+    : undefined
+  // With the microphone there, an empty box has nothing to send and no send
+  // button, which could only be disabled: the microphone has its place.
   const actionButtons = isEditingQueueItem ? (
     <div className="flex items-center gap-1">
       <Button
@@ -3013,8 +2553,9 @@ export function MessageInput({
         <X className="size-4" />
       </Button>
       <Button
+        onMouseDown={keepCaret}
         onClick={handleSend}
-        disabled={!hasSendableContent}
+        disabled={!hasSendableContent || sendPending}
         size="icon"
         className="h-8 w-8"
         title={tQueue("saveEdit")}
@@ -3023,55 +2564,109 @@ export function MessageInput({
       </Button>
     </div>
   ) : isPrompting && onCancel ? (
+    onSteer && onEnqueue && hasSendableContent ? (
+      // Sessions with a working live-feedback channel surface the mid-turn
+      // actions that already exist but were keyboard-only/invisible: the
+      // primary half of the split queues the draft (what Enter has always
+      // done here), the dropdown sends it over the channel — a native push
+      // inserts into the RUNNING turn, a pull-tool session records a waiting
+      // note for the agent's next check (label keyed on `steerChannel`).
+      // Without `onSteer` this branch stays pixel-identical to the
+      // historical Stop-only form below.
+      <div className="flex items-center gap-1">
+        <Button
+          onClick={onCancel}
+          disabled={linkDown}
+          variant="destructive"
+          size="icon"
+          className="h-8 w-8"
+          title={t("cancel")}
+        >
+          <Square className="size-4" />
+        </Button>
+        <div className="flex items-center">
+          <Button
+            onMouseDown={keepCaret}
+            onClick={handleSend}
+            disabled={steering || linkDown || sendPending}
+            size="icon"
+            className="h-8 w-8 rounded-r-none"
+            title={t("queueMessage")}
+          >
+            <Send className="size-4" />
+          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                disabled={steering || linkDown || sendPending}
+                size="icon"
+                className="h-8 w-5 rounded-l-none border-l border-primary-foreground/20"
+                aria-label={t(
+                  steerChannel === "pull" ? "steerAsNote" : "steerIntoTurn"
+                )}
+              >
+                <ChevronUp className="size-4" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" side="top">
+              <DropdownMenuItem
+                onSelect={handleSteerClick}
+                disabled={steering || linkDown || sendPending}
+              >
+                {/* Icon carries the same promise as the label: the bolt is
+                    the instant insert, the clock is the note that waits —
+                    the very glyph the notes strip uses for `pending`. */}
+                {steerChannel === "pull" ? (
+                  <Clock className="h-4 w-4" />
+                ) : (
+                  <Zap className="h-4 w-4" />
+                )}
+                {t(steerChannel === "pull" ? "steerAsNote" : "steerIntoTurn")}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      </div>
+    ) : (
+      <Button
+        onClick={onCancel}
+        disabled={linkDown}
+        variant="destructive"
+        size="icon"
+        className="h-8 w-8"
+        title={t("cancel")}
+      >
+        <Square className="size-4" />
+      </Button>
+    )
+  ) : isAdmitting && onCancel ? (
+    // The prompt is on screen but its turn has not started: extension hooks
+    // are still admitting it. Stopping now means it is never sent (the draft
+    // comes back to the composer).
     <Button
       onClick={onCancel}
+      disabled={linkDown}
       variant="destructive"
       size="icon"
       className="h-8 w-8"
       title={t("cancel")}
+      aria-label={t("cancel")}
     >
       <Square className="size-4" />
     </Button>
-  ) : onForkSend ? (
-    <div className="flex items-center">
+  ) : voice.visible && !hasSendableContent ? null : (
+    <div className="flex items-center gap-1">
       <Button
+        onMouseDown={keepCaret}
         onClick={handleSend}
-        disabled={disabled || !hasSendableContent}
+        disabled={disabled || linkDown || !hasSendableContent || sendPending}
         size="icon"
-        className="h-8 w-8 rounded-r-none"
+        className="h-8 w-8"
         title={t("send")}
       >
         <Send className="size-4" />
       </Button>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            disabled={disabled || !hasSendableContent}
-            size="icon"
-            className="h-8 w-5 rounded-l-none border-l border-primary-foreground/20"
-            aria-label={t("forkAndSend")}
-          >
-            <ChevronUp className="size-4" />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" side="top">
-          <DropdownMenuItem onSelect={handleForkSendClick}>
-            <GitFork className="h-4 w-4" />
-            {t("forkAndSend")}
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
     </div>
-  ) : (
-    <Button
-      onClick={handleSend}
-      disabled={disabled || !hasSendableContent}
-      size="icon"
-      className="h-8 w-8"
-      title={t("send")}
-    >
-      <Send className="size-4" />
-    </Button>
   )
 
   return (
@@ -3085,19 +2680,32 @@ export function MessageInput({
       // tab's desktop commit). Absent when there's no tab to attach to.
       data-tree-drop-composer={attachmentTabId ?? undefined}
       onKeyDown={handleContainerKeyDown}
-      onDragOver={handleContainerDragOver}
-      onDragLeave={handleContainerDragLeave}
-      onDrop={handleContainerDrop}
+      {...attach.containerDragProps}
     >
-      {slashMenuOpen && slashAutocompleteCount > 0 && (
-        <div className="absolute bottom-full left-0 right-0 mb-1 z-50 flex max-h-[min(16rem,40dvh)] flex-col overflow-hidden rounded-xl border border-border bg-popover shadow-lg">
+      {slashMenuVisible && (
+        <div
+          data-testid="slash-menu"
+          className="absolute bottom-full left-0 right-0 mb-1 z-50 flex max-h-[min(16rem,40dvh)] flex-col overflow-hidden rounded-xl border border-border bg-popover shadow-lg"
+        >
           {/* No search box: the user types the filter inline after `/` (like the
               `@` panel); navigation is routed from the editor's keydown. */}
           <div ref={slashMenuListRef} className="flex-1 overflow-y-auto p-1">
+            {slashLoading && (
+              // The connection is still coming up, so the agent hasn't named its
+              // commands yet. Holding the panel open (instead of ignoring the
+              // `/`) tells the user the list is on its way; the rows replace
+              // this the moment `availableCommands` lands. The panel takes no
+              // focus, so the wait is announced through a polite live region —
+              // the same treatment the `@` panel gives its own loading state.
+              <div role="status" aria-live="polite">
+                <SelectorLoadingChip label={t("slashLoading")} />
+              </div>
+            )}
             {filteredSlashCommands.map((cmd, i) => (
               <button
                 key={`cmd-${cmd.name}`}
                 type="button"
+                data-slash-row=""
                 className={cn(
                   "flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm",
                   i === slashSelectedIndex
@@ -3109,12 +2717,11 @@ export function MessageInput({
                   handleSlashSelect(cmd)
                 }}
               >
-                <span className="shrink-0 font-mono text-primary">
-                  {commandInvocationToken(cmd.name)}
-                </span>
-                <span className="truncate text-xs text-muted-foreground">
-                  {cmd.description}
-                </span>
+                <CommandOptionLabel
+                  command={cmd}
+                  skill={skillCommandNames.has(cmd.name)}
+                  kindColumn={skillCommandNames.size > 0}
+                />
               </button>
             ))}
             {filteredSlashSkills.map((skill, i) => {
@@ -3123,6 +2730,7 @@ export function MessageInput({
                 <button
                   key={`skill-${skill.scope}-${skill.id}`}
                   type="button"
+                  data-slash-row=""
                   className={cn(
                     "flex w-full items-start gap-2 rounded-lg px-3 py-2 text-left text-sm",
                     absoluteIndex === slashSelectedIndex
@@ -3147,18 +2755,38 @@ export function MessageInput({
                 </button>
               )
             })}
+            {/* Extension slash commands (plan §8.5); nothing while
+                extensions are off. */}
+            <ExtensionSlashCommandRows
+              filter={slashFilter}
+              conversationId={conversationId ?? null}
+              folderPath={defaultPath ?? null}
+              rows={extensionSlashRows}
+              selectedIndex={
+                slashSelectedIndex -
+                filteredSlashCommands.length -
+                filteredSlashSkills.length
+              }
+              onChoose={handleExtensionSlashSelect}
+            />
           </div>
         </div>
       )}
-      {/* When the folder/branch row is attached below the composer, this group
-          clips both into one rounded box (`overflow-hidden rounded-xl`); the
-          drag-active ring rides the wrapper so it isn't clipped. Standalone
-          (no row) it's layout-neutral (`display:contents`). */}
+      {/* Attached, this group clips the composer and the folder/branch row
+          below it into one rounded box (`overflow-hidden rounded-xl`); the
+          drag-active ring rides the wrapper so it isn't clipped. Standalone it
+          stays a plain block, never `display:contents`, because the row comes
+          and goes under a mounted editor (on a cold start it appears once the
+          restored tab's folder loads): some Blink builds (Chromium 111,
+          WebView2 145; not Chrome 153) drop the layout boxes inside the chrome
+          below, a size container (`@container`), when this ancestor flips
+          between `contents` and a box in either direction, leaving the editor
+          0x0 and unable to take input. */}
       <div
         className={cn(
-          folderBranchPickerAttached
-            ? "overflow-hidden rounded-xl transition-colors"
-            : "contents",
+          "block",
+          folderBranchPickerAttached &&
+            "overflow-hidden rounded-xl transition-colors",
           folderBranchPickerAttached &&
             showDragActive &&
             "ring-1 ring-primary/40"
@@ -3170,7 +2798,8 @@ export function MessageInput({
               not suppressed. Desktop/secure-web get the full custom menu. */}
           <ContextMenuTrigger asChild disabled={!clipboardReadSupported}>
             <div
-              onMouseDown={handleChromeMouseDown}
+              {...chromeFocus}
+              onContextMenuCapture={handleComposerContextMenu}
               className={cn(
                 // `codeg-composer-chrome` paints the text I-beam across the box's
                 // blank areas (padding, the dead space below a short message, the
@@ -3181,7 +2810,10 @@ export function MessageInput({
                 // vanishes over a workspace background image); it adapts per theme
                 // (dark ink in light mode, light ink in dark) and stays legible.
                 // Focus still swaps to `border-ring` below.
-                "codeg-composer-chrome @container relative flex flex-col rounded-xl border border-foreground/20 bg-transparent transition-colors",
+                "codeg-composer-chrome codeg-composer-pill @container relative flex flex-col border border-foreground/15 bg-transparent transition-colors",
+                // The assistant's box (`ComposerFrame`'s measure): round ends,
+                // kept as it opens, and the focus on the border alone.
+                COMPOSER_PILL_ROUND,
                 // Standard focus ring — always shown when the composer is
                 // focused (the plain default input style). `bg-background
                 // ws-transparent-bg`: opaque surface normally, but with a
@@ -3192,9 +2824,8 @@ export function MessageInput({
                 // solid surface + an INSET focus ring live here so the shared
                 // rounded box (clipped by the wrapper) reads as one control and
                 // the ring isn't clipped away.
-                folderBranchPickerAttached
-                  ? "bg-background ws-transparent-bg focus-within:border-ring focus-within:ring-[3px] focus-within:ring-inset focus-within:ring-ring/50"
-                  : "focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50",
+                folderBranchPickerAttached && "bg-background ws-transparent-bg",
+                "focus-within:border-ring",
                 // Active session, tiled across multiple sessions: a gradient
                 // flows around the border to mark which tile is active — but ONLY
                 // while the composer itself is not focused. Focusing it hides the
@@ -3208,472 +2839,223 @@ export function MessageInput({
                 className
               )}
             >
-              <ConversationContextBar
-                hasExtraContent={hasImageAttachments}
-                scrollEndTrigger={attachments.length}
-                extraContent={
-                  <>
-                    {imageAttachments.map((attachment) => (
-                      <div
-                        key={attachment.id}
-                        className="relative shrink-0 overflow-hidden rounded-md border border-border/70 bg-muted/30"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => setPreviewAttachmentId(attachment.id)}
-                          className="cursor-pointer transition-opacity hover:opacity-80"
-                        >
-                          <Image
-                            src={`data:${attachment.mimeType};base64,${attachment.data}`}
-                            alt={attachment.name}
-                            width={56}
-                            height={56}
-                            unoptimized
-                            className="h-14 w-14 object-cover"
-                          />
-                        </button>
-                        {attachment.uploading ? (
-                          // Web/remote upload still in flight — sends are
-                          // gated on this settling (see `handleSend`).
-                          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-background/50">
-                            <Loader2 className="h-4 w-4 animate-spin text-foreground/80" />
-                          </div>
-                        ) : null}
-                        <button
-                          type="button"
-                          onClick={() => removeAttachment(attachment.id)}
-                          className="absolute right-1 top-1 rounded-sm bg-background/70 p-0.5 hover:bg-background"
-                          aria-label={t("removeAttachmentAria", {
-                            name: attachment.name,
-                          })}
-                        >
-                          <X className="h-3 w-3" />
-                        </button>
-                      </div>
-                    ))}
-                  </>
-                }
-              />
-              <RichComposer
-                ref={editorRef}
-                placeholder={resolvedPlaceholder}
-                ariaLabel={resolvedPlaceholder}
-                autoFocus={autoFocus}
-                referenceSearch={referenceSearch}
-                mentionUiLabels={mentionUiLabels}
-                tabLabels={referenceGroupLabels}
-                onChange={handleComposerChange}
-                onReady={handleComposerReady}
-                onSubmit={handleSend}
-                onFocus={onFocus}
-                onPasteFiles={handlePasteFiles}
-                onDropFiles={handleEditorDrop}
-                onPlainPaste={handlePlainPasteShortcut}
-                submitShortcut={shortcuts.send_message}
-                newlineShortcut={shortcuts.newline_in_message}
-                isExternalMenuOpen={slashMenuOpen && slashAutocompleteCount > 0}
-                onExternalMenuKeyDown={handleExternalMenuKeyDown}
-                className="min-h-0 flex-1"
-              />
-              <div className="flex shrink-0 items-end justify-between gap-1 px-2 pb-2">
-                <div className="flex min-w-0 items-end gap-1">
-                  <DropdownMenu onOpenChange={handleAddMenuOpenChange}>
-                    <DropdownMenuTrigger asChild>
-                      <Button
-                        disabled={disabled}
-                        variant="ghost"
-                        size="icon-xs"
-                        className="shrink-0 text-muted-foreground"
-                        title={t("addActions")}
-                        aria-label={t("addActions")}
-                      >
-                        <Plus className="size-4" />
-                      </Button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent
-                      side="top"
-                      align="start"
-                      className="min-w-56 w-auto"
-                    >
-                      {showNativePaperclip ? (
-                        <DropdownMenuItem
-                          onClick={() => {
-                            handlePickFiles().catch((error) => {
-                              console.error(
-                                "[MessageInput] pick files from menu failed:",
-                                error
-                              )
-                            })
-                          }}
-                        >
-                          <Paperclip className="size-4" />
-                          {t("attachFiles")}
-                        </DropdownMenuItem>
-                      ) : (
-                        <>
-                          <DropdownMenuItem
-                            onClick={() => {
-                              handleUploadLocalFiles().catch((error) => {
-                                console.error(
-                                  "[MessageInput] upload local files failed:",
-                                  error
-                                )
-                              })
-                            }}
-                          >
-                            <Upload className="size-4" />
-                            {t("attachLocalUpload")}
-                          </DropdownMenuItem>
-                          <DropdownMenuItem
-                            onClick={() => setServerFilePickerOpen(true)}
-                          >
-                            <FolderSearch className="size-4" />
-                            {t("attachServerFile")}
-                          </DropdownMenuItem>
-                        </>
-                      )}
-                      <DropdownMenuSub>
-                        <DropdownMenuSubTrigger>
-                          <MessageSquareText className="size-4" />
-                          {t("quickMessages")}
-                        </DropdownMenuSubTrigger>
-                        <DropdownMenuSubContent
-                          className="min-w-40 overflow-y-auto"
-                          style={{
-                            maxWidth: "min(20rem, calc(100vw - 1rem))",
-                            maxHeight:
-                              "min(32rem, var(--radix-dropdown-menu-content-available-height))",
-                          }}
-                        >
-                          {quickMessagesLoading &&
-                          quickMessages.length === 0 ? (
-                            <div className="px-3 py-4 text-center text-xs text-muted-foreground">
-                              {t("quickMessagesLoading")}
-                            </div>
-                          ) : quickMessages.length === 0 ? (
-                            <div className="px-3 py-4 text-center text-xs text-muted-foreground">
-                              {t("quickMessagesEmpty")}
-                            </div>
-                          ) : (
-                            quickMessages.map((message) => (
-                              <DropdownMenuItem
-                                key={message.id}
-                                onClick={() =>
-                                  handleQuickMessageSelect(message)
-                                }
-                              >
-                                <span className="truncate">
-                                  {message.title || (
-                                    <span className="italic text-muted-foreground">
-                                      {t("quickMessageUntitled")}
-                                    </span>
-                                  )}
-                                </span>
-                              </DropdownMenuItem>
-                            ))
-                          )}
-                        </DropdownMenuSubContent>
-                      </DropdownMenuSub>
-                      {onAddFeedback && (
-                        <DropdownMenuItem
-                          disabled={feedbackAddDisabled}
-                          onClick={onAddFeedback}
-                          title={
-                            feedbackAddDisabled
-                              ? t("liveFeedbackDisabledHint")
-                              : undefined
-                          }
-                        >
-                          <MessageSquarePlus className="size-4" />
-                          {t("liveFeedback")}
-                        </DropdownMenuItem>
-                      )}
-                      <DropdownMenuSub
-                        open={slashDropdownOpen}
-                        onOpenChange={handleSlashDropdownOpenChange}
-                      >
-                        <DropdownMenuSubTrigger
-                          disabled={slashCommands.length === 0}
-                        >
-                          <Command className="size-4" />
-                          {t("slashCommands")}
-                        </DropdownMenuSubTrigger>
-                        <DropdownMenuSubContent
-                          className="flex min-w-72 flex-col overflow-hidden p-0"
-                          style={{
-                            maxWidth: "min(20rem, calc(100vw - 1rem))",
-                            maxHeight:
-                              "min(32rem, var(--radix-dropdown-menu-content-available-height))",
-                          }}
-                        >
-                          <div className="flex shrink-0 items-center gap-2 border-b border-border/60 px-3 py-2">
-                            <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                            <input
-                              ref={slashDropdownInputRef}
-                              type="text"
-                              role="searchbox"
-                              aria-label={t("slashSearchPlaceholder")}
-                              value={slashDropdownSearch}
-                              onChange={(e) =>
-                                setSlashDropdownSearch(e.target.value)
-                              }
-                              onKeyDown={(e) => {
-                                if (e.key === "ArrowDown") {
-                                  e.preventDefault()
-                                  const container = e.currentTarget.closest(
-                                    '[data-slot="dropdown-menu-sub-content"]'
-                                  )
-                                  const firstItem =
-                                    container?.querySelector<HTMLElement>(
-                                      '[role="menuitem"]'
-                                    )
-                                  firstItem?.focus()
-                                  return
-                                }
-                                if (e.key === "Enter") {
-                                  e.preventDefault()
-                                  const first = filteredSlashDropdownCommands[0]
-                                  if (first) {
-                                    handleSlashPopoverSelect(first)
-                                    setSlashDropdownOpen(false)
-                                  }
-                                  return
-                                }
-                                if (e.key === "Escape" || e.key === "Tab")
-                                  return
-                                // Prevent radix DropdownMenu's built-in typeahead
-                                // from hijacking letter keys while the user is
-                                // typing.
-                                e.stopPropagation()
-                              }}
-                              placeholder={t("slashSearchPlaceholder")}
-                              className="flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
-                              autoComplete="off"
-                              spellCheck={false}
-                            />
-                          </div>
-                          <div className="flex-1 overflow-y-auto p-1">
-                            {filteredSlashDropdownCommands.length === 0 ? (
-                              <div className="px-3 py-6 text-center text-xs text-muted-foreground">
-                                {t("slashSearchEmpty")}
-                              </div>
-                            ) : (
-                              filteredSlashDropdownCommands.map((cmd) => (
-                                <DropdownMenuItem
-                                  key={cmd.name}
-                                  onClick={() => handleSlashPopoverSelect(cmd)}
-                                  // Radix focuses the item on pointermove, which
-                                  // fires while scrolling (items slide under the
-                                  // cursor) and steals focus from the search input.
-                                  // Short-circuit that default with preventDefault
-                                  // so the search keeps focus until the user
-                                  // explicitly clicks.
-                                  onPointerMove={(e) => e.preventDefault()}
-                                  onPointerLeave={(e) => e.preventDefault()}
-                                  className="hover:bg-accent hover:text-accent-foreground"
-                                >
-                                  <DropdownRadioItemContent
-                                    label={commandInvocationToken(cmd.name)}
-                                    description={cmd.description}
-                                  />
-                                </DropdownMenuItem>
-                              ))
-                            )}
-                          </div>
-                        </DropdownMenuSubContent>
-                      </DropdownMenuSub>
-                      {/* A custom-dir pi can't have skills managed by codeg's
-                          default-dir store, so hide these shortcuts instead of
-                          offering ones that lock with a Settings path the
-                          Experts/Office matrices also hide for this agent. */}
-                      {skillManagementSupported && (
-                        <>
-                          <DropdownMenuSub>
-                            <DropdownMenuSubTrigger
-                              disabled={expertsSorted.length === 0}
-                            >
-                              <Sparkles className="size-4" />
-                              {t("experts")}
-                            </DropdownMenuSubTrigger>
-                            <DropdownMenuSubContent
-                              className="min-w-44 overflow-y-auto"
-                              style={{
-                                maxWidth: "min(20rem, calc(100vw - 1rem))",
-                                maxHeight:
-                                  "min(32rem, var(--radix-dropdown-menu-content-available-height))",
-                              }}
-                            >
-                              {expertsSorted.map((item) => {
-                                const Icon = getExpertIcon(item.metadata.icon)
-                                const label =
-                                  pickLocalized(
-                                    item.metadata.display_name,
-                                    locale
-                                  ) || item.metadata.id
-                                return (
-                                  <DropdownMenuItem
-                                    key={item.metadata.id}
-                                    onClick={() => handleExpertShortcut(item)}
-                                  >
-                                    <Icon className="size-4" />
-                                    <span className="flex-1 truncate">
-                                      {label}
-                                    </span>
-                                    {isSkillLocked(item.metadata.id) && (
-                                      <Lock className="ml-auto size-3.5 shrink-0 text-muted-foreground/70" />
-                                    )}
-                                  </DropdownMenuItem>
-                                )
-                              })}
-                            </DropdownMenuSubContent>
-                          </DropdownMenuSub>
-                          <DropdownMenuSub>
-                            <DropdownMenuSubTrigger>
-                              <FileStack className="size-4" />
-                              {t("office")}
-                            </DropdownMenuSubTrigger>
-                            <DropdownMenuSubContent
-                              className="min-w-44 overflow-y-auto"
-                              style={{
-                                maxWidth: "min(20rem, calc(100vw - 1rem))",
-                                maxHeight:
-                                  "min(32rem, var(--radix-dropdown-menu-content-available-height))",
-                              }}
-                            >
-                              {OFFICE_ACTIONS.map((action) => {
-                                const Icon = action.icon
-                                const label = tQa(
-                                  action.id as Parameters<typeof tQa>[0]
-                                )
-                                return (
-                                  <DropdownMenuItem
-                                    key={action.id}
-                                    onClick={() => handleOfficeShortcut(action)}
-                                  >
-                                    <Icon className="size-4" />
-                                    <span className="flex-1 truncate">
-                                      {label}
-                                    </span>
-                                    {isSkillLocked(action.skillId) && (
-                                      <Lock className="ml-auto size-3.5 shrink-0 text-muted-foreground/70" />
-                                    )}
-                                  </DropdownMenuItem>
-                                )
-                              })}
-                            </DropdownMenuSubContent>
-                          </DropdownMenuSub>
-                          <DropdownMenuSub>
-                            <DropdownMenuSubTrigger
-                              disabled={scienceSorted.length === 0}
-                            >
-                              <FlaskConical className="size-4" />
-                              {t("research")}
-                            </DropdownMenuSubTrigger>
-                            <DropdownMenuSubContent
-                              className="min-w-44 overflow-y-auto"
-                              style={{
-                                maxWidth: "min(20rem, calc(100vw - 1rem))",
-                                maxHeight:
-                                  "min(32rem, var(--radix-dropdown-menu-content-available-height))",
-                              }}
-                            >
-                              {scienceSorted.map((item) => {
-                                const Icon = getScienceIcon(item.metadata.icon)
-                                const label =
-                                  pickLocalized(
-                                    item.metadata.display_name,
-                                    locale
-                                  ) || item.metadata.id
-                                return (
-                                  <DropdownMenuItem
-                                    key={item.metadata.id}
-                                    onClick={() => handleScienceShortcut(item)}
-                                  >
-                                    <Icon className="size-4" />
-                                    <span className="flex-1 truncate">
-                                      {label}
-                                    </span>
-                                    {isSkillLocked(item.metadata.id) && (
-                                      <Lock className="ml-auto size-3.5 shrink-0 text-muted-foreground/70" />
-                                    )}
-                                  </DropdownMenuItem>
-                                )
-                              })}
-                            </DropdownMenuSubContent>
-                          </DropdownMenuSub>
-                        </>
-                      )}
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                  {hasInlineSelectors && (
-                    <div className="hidden min-w-0 items-end gap-1 @[30rem]:flex">
-                      {inlineSelectorItems}
-                    </div>
+              {showActiveFlow && (
+                <span aria-hidden="true" className="codeg-composer-flow-ring" />
+              )}
+              {/* 0.5rem in from the border and between the parts, the text
+                  included (see `COMPOSER_FRAME_PAD`). */}
+              <ComposerFrame
+                open={open}
+                line={hasSettingValues ? SHAPE_LINE : SHAPE_LINE_NO_VALUES}
+                expanded={shapeOpen}
+                className={COMPOSER_FRAME_PAD}
+              >
+                {hasImageAttachments ? (
+                  // The strip keeps its own 0.5rem in (`px-2 pt-2`): out to
+                  // the frame's edges, so its pictures stand where the text
+                  // does (`COMPOSER_BLOCK_INSET`).
+                  <div
+                    className={cn("-mx-2 -mt-2 min-w-0", COMPOSER_BLOCK_INSET)}
+                    style={{ gridArea: "ctx" }}
+                  >
+                    <ConversationContextBar
+                      hasExtraContent={hasImageAttachments}
+                      scrollEndTrigger={attachments.length}
+                      extraContent={
+                        <ComposerImageThumbnails
+                          attachments={imageAttachments}
+                          onRemove={attach.removeAttachment}
+                          disabled={sendPending}
+                        />
+                      }
+                    />
+                  </div>
+                ) : null}
+                {/* The editor and a suggested reply over it share one cell
+                    (`SuggestionHint`): as tall as the taller. */}
+                <div
+                  ref={textCellRef}
+                  className={cn(
+                    "grid min-w-0 grid-cols-[minmax(0,1fr)] *:col-start-1 *:row-start-1",
+                    !open && COMPOSER_CELL_GAP
                   )}
-                  {hasAnySelector && (
+                  style={{ gridArea: "editor" }}
+                >
+                  {suggestionShown && offeredSuggestion ? (
+                    <>
+                      <SuggestionHint
+                        suggestion={offeredSuggestion}
+                        hint={t("promptSuggestionHint")}
+                        open={open}
+                        onOverflow={onSuggestionOverflow}
+                        onRefit={onSuggestionRefit}
+                      />
+                      {/* Out of flow (`sr-only`), so the cell is sized as
+                          before. */}
+                      <span id={suggestionDescriptionId} className="sr-only">
+                        {offeredSuggestion} {t("promptSuggestionHint")}
+                      </span>
+                    </>
+                  ) : null}
+                  <RichComposer
+                    ref={editorRef}
+                    placeholder={shownPlaceholder}
+                    ariaLabel={resolvedPlaceholder}
+                    ariaDescribedBy={
+                      suggestionShown && offeredSuggestion
+                        ? suggestionDescriptionId
+                        : undefined
+                    }
+                    promptSuggestion={offeredSuggestion}
+                    autoFocus={autoFocus}
+                    disabled={sendPending}
+                    referenceSearch={referenceSearch}
+                    mentionUiLabels={mentionUiLabels}
+                    tabLabels={referenceGroupLabels}
+                    // The `@` panel spans the whole composer and opens above it —
+                    // the same box the `/` menu hangs off (this container), so the
+                    // two read as one affordance.
+                    mentionAnchorRef={containerRef}
+                    knownInvocations={knownInvocations}
+                    onChange={handleComposerChange}
+                    onReady={handleComposerReady}
+                    onSubmit={handleSend}
+                    onFocus={handleEditorFocus}
+                    onPasteFiles={attach.handlePasteFiles}
+                    onDropFiles={attach.handleEditorDrop}
+                    onPlainPaste={handlePlainPasteShortcut}
+                    submitShortcut={shortcuts.send_message}
+                    newlineShortcut={shortcuts.newline_in_message}
+                    isExternalMenuOpen={slashMenuVisible}
+                    onExternalMenuKeyDown={handleExternalMenuKeyDown}
+                    onHistoryKeyDown={handleHistoryKeyDown}
+                    // The box's old 15rem cap, less the action row and border,
+                    // on the editor itself so it scrolls rather than being
+                    // clipped; the text's padding by the shape (see
+                    // `ComposerFrame`'s measure).
+                    className={cn(
+                      COMPOSER_EDITOR_MAX_HEIGHT,
+                      open ? COMPOSER_TEXT_OPEN : COMPOSER_TEXT_LINE
+                    )}
+                  />
+                </div>
+                {voiceUp ? null : (
+                  <>
+                    <div className="flex" style={{ gridArea: "plus" }}>
+                      <ComposerAddMenu
+                        disabled={disabled}
+                        attachments={attach}
+                        // The assistant's "+", its glyph matched to the send
+                        // button's paper plane: Lucide draws the plane across 20
+                        // of its 24 units and the "+" across 14, so at the same
+                        // 16px the "+" read smaller. At 20px the two read level;
+                        // the stroke is thinned back to the plane's 1.33px.
+                        triggerClassName={cn(
+                          COMPOSER_HOVER_PILL,
+                          "[&_svg]:size-5 [&_svg]:[stroke-width:1.6]"
+                        )}
+                        shortcuts={menuShortcuts}
+                        slashCommands={slashCommands}
+                        onAddFeedback={onAddFeedback}
+                        feedbackAddDisabled={feedbackAddDisabled}
+                        extensionItems={
+                          <ExtensionAttachmentSourceItems
+                            conversationId={conversationId ?? null}
+                            folderPath={defaultPath ?? null}
+                            onAttach={handleExtensionAttach}
+                            captureContext={captureExtensionContext}
+                          />
+                        }
+                      />
+                    </div>
+                    {/* Extension composer buttons (plan §8.5), in both shapes;
+                    nothing while extensions are off — the part then takes
+                    no room (`empty:hidden`, its gap a margin). */}
                     <div
                       className={cn(
-                        "flex",
-                        hasInlineSelectors && "@[30rem]:hidden"
+                        "flex min-w-0 items-center gap-1 empty:hidden",
+                        COMPOSER_CELL_GAP
                       )}
+                      style={{ gridArea: "ext" }}
                     >
-                      <Popover
-                        open={collapsedSelectorsOpen}
-                        onOpenChange={setCollapsedSelectorsOpen}
-                      >
-                        <PopoverTrigger asChild>
-                          <Button
-                            variant="ghost"
-                            size="icon-xs"
-                            className="shrink-0"
-                            title={t("agentSettings")}
-                            aria-label={t("agentSettings")}
-                          >
-                            {agentType ? (
-                              <AgentIcon
-                                agentType={agentType}
-                                className="size-3"
-                              />
-                            ) : (
-                              <Cog className="size-3" />
-                            )}
-                          </Button>
-                        </PopoverTrigger>
-                        <PopoverContent
-                          ref={collapsedSelectorsGuard.contentRef}
-                          side="top"
-                          align="start"
-                          aria-label={t("agentSettings")}
-                          onPointerDownOutside={
-                            collapsedSelectorsGuard.onPointerDownOutside
-                          }
-                          onFocusOutside={
-                            collapsedSelectorsGuard.onFocusOutside
-                          }
-                          className="w-[22rem] max-w-[calc(100vw-1rem)] p-1"
-                        >
-                          {showConfigLoading && (
-                            <SelectorLoadingChip label={t("loadingSettings")} />
-                          )}
-                          {showModeLoading && (
-                            <SelectorLoadingChip label={t("loadingMode")} />
-                          )}
-                          {collapsedSettings.length > 0 && (
-                            <SessionSelectorsPanel
-                              settings={collapsedSettings}
-                              settingsLabel={t("agentSettings")}
-                              onAfterSelect={() =>
-                                setCollapsedSelectorsOpen(false)
-                              }
-                            />
-                          )}
-                        </PopoverContent>
-                      </Popover>
+                      <ExtensionComposerActions
+                        conversationId={conversationId ?? null}
+                        folderPath={defaultPath ?? null}
+                        disabled={disabled}
+                        onInsertText={handleExtensionInsertText}
+                        // One line: one button, so the text keeps its room in a
+                        // narrow box (a canvas card).
+                        collapsed={!open}
+                      />
                     </div>
-                  )}
-                </div>
-                <div className="shrink-0">{actionButtons}</div>
-              </div>
+                  </>
+                )}
+                {!voiceUp && (hasAnySelector || agentPicker) && (
+                  // Beside send, fitted to its room: values drop by
+                  // priority (model, then mode, then effort) rather than all
+                  // squeezing. On one line it reads the model, the effort and
+                  // the mode, as many as leave the text its room, the mode
+                  // dropped first — the agent's icon only while the box is
+                  // written in (`chipIconOnly`).
+                  <SessionSettingsPicker
+                    agentType={agentType ?? null}
+                    settings={sessionSettings}
+                    loadingLabel={
+                      showSelectorsLoading
+                        ? showConfigLoading
+                          ? t("loadingSettings")
+                          : t("loadingMode")
+                        : // Still connecting, so not yet known to have none.
+                          agentPicker && commandsLoading
+                          ? t("loadingSettings")
+                          : null
+                    }
+                    agentPicker={agentPicker}
+                    onChange={handleSessionSettingChange}
+                    // As writing in the box does: reconnects a session that
+                    // dropped, so its settings load instead of missing.
+                    onOpen={onFocus}
+                    fit
+                    brief={!open}
+                    textRef={open ? undefined : textCellRef}
+                    iconOnly={chipIconOnly}
+                    slotClassName={COMPOSER_CELL_GAP}
+                    slotStyle={{ gridArea: "capsule" }}
+                  />
+                )}
+                {voiceUp ? (
+                  <div className="min-w-0" style={{ gridArea: "voice" }}>
+                    <VoiceBar voice={voice} textInset={COMPOSER_TEXT_INSET} />
+                  </div>
+                ) : voice.visible ? (
+                  <div
+                    className={cn("flex", COMPOSER_CELL_GAP)}
+                    style={{ gridArea: "mic" }}
+                  >
+                    <VoiceButton
+                      voice={voice}
+                      // Its glyph matched to the send button's paper plane, as
+                      // the "+" is: Lucide draws the microphone across 14 of
+                      // its 24 units and the plane across 20. The stroke is
+                      // thinned back to the plane's 1.33px.
+                      className="[&_svg]:size-4.5 [&_svg]:[stroke-width:1.78]"
+                    />
+                  </div>
+                ) : null}
+                {actionButtons && (
+                  <div
+                    className={cn(
+                      "flex",
+                      COMPOSER_CELL_GAP,
+                      // Beside the bar's buttons, under its live text.
+                      voiceUp && "self-end"
+                    )}
+                    style={{ gridArea: "send" }}
+                  >
+                    {actionButtons}
+                  </div>
+                )}
+              </ComposerFrame>
               {showDragActive && (
                 <div className="pointer-events-none absolute inset-1 z-20 flex items-center justify-center rounded-md border border-dashed border-primary/50 bg-background/80 text-xs text-muted-foreground">
                   {t("dropFilesToAttach")}
@@ -3682,8 +3064,14 @@ export function MessageInput({
             </div>
           </ContextMenuTrigger>
           <ContextMenuContent>
+            {contextToken && composerTokenOpenTarget(contextToken) !== null && (
+              <>
+                <ComposerTokenAction token={contextToken} />
+                <ContextMenuSeparator />
+              </>
+            )}
             <ContextMenuItem
-              disabled={disabled || !contextSelectionActive}
+              disabled={locked || !contextSelectionActive}
               onSelect={() => void handleContextCut()}
             >
               <Scissors className="size-4" />
@@ -3697,7 +3085,7 @@ export function MessageInput({
               {t("copy")}
             </ContextMenuItem>
             <ContextMenuItem
-              disabled={disabled}
+              disabled={locked}
               onSelect={() => {
                 void handleContextPaste()
               }}
@@ -3714,7 +3102,7 @@ export function MessageInput({
             </ContextMenuItem>
             <ContextMenuSeparator />
             <ContextMenuSub>
-              <ContextMenuSubTrigger disabled={disabled}>
+              <ContextMenuSubTrigger disabled={locked}>
                 <MessageSquareText className="size-4" />
                 {t("quickMessages")}
               </ContextMenuSubTrigger>
@@ -3726,19 +3114,20 @@ export function MessageInput({
                     "min(32rem, var(--radix-context-menu-content-available-height))",
                 }}
               >
-                {quickMessagesLoading && quickMessages.length === 0 ? (
+                {menuShortcuts.quickMessagesLoading &&
+                menuShortcuts.quickMessages.length === 0 ? (
                   <div className="px-3 py-4 text-center text-xs text-muted-foreground">
                     {t("quickMessagesLoading")}
                   </div>
-                ) : quickMessages.length === 0 ? (
+                ) : menuShortcuts.quickMessages.length === 0 ? (
                   <div className="px-3 py-4 text-center text-xs text-muted-foreground">
                     {t("quickMessagesEmpty")}
                   </div>
                 ) : (
-                  quickMessages.map((message) => (
+                  menuShortcuts.quickMessages.map((message) => (
                     <ContextMenuItem
                       key={message.id}
-                      onSelect={() => handleQuickMessageSelect(message)}
+                      onSelect={() => menuShortcuts.insertQuickMessage(message)}
                     >
                       <span className="truncate">
                         {message.title || (
@@ -3756,46 +3145,50 @@ export function MessageInput({
         </ContextMenu>
         {hasFolderBranchPicker && (
           // `px-2` mirrors the action bar so this row lines up with the composer
-          // above; the folder icon then aligns with the centered "+" icon (both
-          // add the same 1px transparent border, paired with the picker buttons'
-          // `px-1.5`). The row only renders while attached below the composer, so
+          // above. The row only renders while attached below the composer, so
           // it always takes the rounded-bottom box treatment. Pickers sit at the
           // left edge; the context-usage circle + agent connection status
           // right-align at the trailing edge.
           <div className="flex items-center justify-between gap-2 rounded-b-xl px-2 pt-1 text-xs text-muted-foreground">
-            <div className="flex min-w-0 items-center gap-1">
-              <ConversationFolderBranchPicker tabId={attachmentTabId} />
+            {/* `ps-1` centres the folder icon on the "+" icon's column (u =
+                `--spacing`, which canvas cards pin, hence no rem here). The
+                "+" is a `size-8` square inside the composer's 1px border and
+                the action bar's `px-2`, so its `size-4` icon is centred at
+                1px + 2u + 4u; the folder chip's `size-3` icon sits behind this
+                row's `px-2`, `ps-1`, the chip's 1px border and `px-1.5`:
+                2u + 1u + 1px + 1.5u + 1.5u — the same 1px + 6u. Logical side,
+                so it mirrors with the row in RTL. */}
+            <div className="flex min-w-0 items-center gap-1 ps-1">
+              <ConversationFolderBranchPicker
+                tabId={attachmentTabId}
+                override={folderPickerOverride}
+              />
             </div>
-            {/* `pr-px` offsets the composer chrome's 1px border: the send button
-                sits INSIDE that border while this status row sits outside it, so
-                without the 1px nudge the trailing icon hangs 1px past the button.
-                With it, the connection icon's RIGHT edge is flush (0px) with the
-                send button's right edge in the action bar above — no centring
-                slot, which would inset the narrow icon and break the alignment. */}
-            <div className="flex shrink-0 items-center gap-3 pr-px">
-              <ComposerContextUsage tabId={attachmentTabId ?? null} />
+            {/* The connection icon's trailing edge lines up with the plain
+                send button's icon above: that `size-4` icon is centred in a
+                `size-8` button (2u inset, u = `--spacing`) that sits INSIDE
+                the composer's 1px border and the action bar's `px-2`, while
+                this row sits outside the border — hence 2u + 1px on top of the
+                row's `px-2`. (The live-feedback split ends in a narrower
+                chevron trigger, so it doesn't line up there.) Padding, not a
+                centring slot: the `size-3.5` heart would land 0.25u further in
+                than the `size-4` send icon. Logical side, so it mirrors in
+                RTL. */}
+            <div className="flex shrink-0 items-center gap-3 pe-[calc(var(--spacing)*2+1px)]">
+              <ComposerContextUsage
+                tabId={attachmentTabId ?? null}
+                agentType={agentType ?? null}
+              />
               <ComposerConnectionStatus tabId={attachmentTabId ?? null} />
             </div>
           </div>
         )}
       </div>
-      <ImagePreviewDialog
-        src={
-          previewAttachment
-            ? `data:${previewAttachment.mimeType};base64,${previewAttachment.data}`
-            : ""
-        }
-        alt={previewAttachment?.name ?? ""}
-        open={previewAttachment !== null}
-        onOpenChange={(open) => {
-          if (!open) setPreviewAttachmentId(null)
-        }}
-      />
-      {!showNativePaperclip && (
+      {!attach.showNativePaperclip && (
         <ServerFileBrowserDialog
-          open={serverFilePickerOpen}
-          onOpenChange={setServerFilePickerOpen}
-          onSelect={handleServerFilesSelected}
+          open={attach.serverFilePickerOpen}
+          onOpenChange={attach.setServerFilePickerOpen}
+          onSelect={attach.handleServerFilesSelected}
           initialPath={defaultPath ?? undefined}
         />
       )}

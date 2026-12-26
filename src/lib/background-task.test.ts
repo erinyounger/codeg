@@ -6,6 +6,7 @@ import {
   parseBackgroundLaunch,
   parseBackgroundTaskEnvelope,
   parseBackgroundTaskEnvelopes,
+  stripGrokSubagentScaffolding,
 } from "@/lib/background-task"
 import type { AdaptedToolCallPart } from "@/lib/adapters/ai-elements-adapter"
 
@@ -169,6 +170,54 @@ describe("parseBackgroundLaunch", () => {
   it("extracts the task id from a background launch result", () => {
     expect(parseBackgroundLaunch(LAUNCH)).toEqual({ taskId: "be7lh91re" })
   })
+  it("recognizes every wording Claude Code uses for a command moved to the background", () => {
+    // Claude Code 2.1.286's acknowledgements, verbatim. The steer one is from a
+    // live run: the transcript stores it bare, claude-agent-acp wraps it in a
+    // console fence on the wire.
+    const steered =
+      "Command was moved to the background (ID: bj0x9uqsf) so that a message that arrived while it was running can reach you; it was not interrupted. Output is being written to: /private/tmp/x/tasks/bj0x9uqsf.output. You will be notified when it completes. If it is still running after 30m in the background, it will be stopped and you will be notified. To check interim output, use Read on that file path."
+    expect(parseBackgroundLaunch(steered)).toEqual({ taskId: "bj0x9uqsf" })
+    expect(parseBackgroundLaunch("```console\n" + steered + "\n```")).toEqual({
+      taskId: "bj0x9uqsf",
+    })
+    expect(
+      parseBackgroundLaunch(
+        "Command did not complete within its 120s timeout and was moved to the background (ID: b3k9x2m1q). Output is being written to: /tmp/tasks/b3k9x2m1q.output. You will be notified when it completes."
+      )
+    ).toEqual({ taskId: "b3k9x2m1q" })
+    expect(
+      parseBackgroundLaunch(
+        "Command was manually backgrounded by user with ID: bz81ab3cd. Output is being written to: /tmp/tasks/bz81ab3cd.output."
+      )
+    ).toEqual({ taskId: "bz81ab3cd" })
+  })
+  it("finds the timed-out acknowledgement after the output so far", () => {
+    // Claude Code 2.1.312 (claude-agent-acp 0.99.0) puts what a command that
+    // outlived its timeout printed before the sentence; the transcript keeps
+    // it bare and the adapter fences it on the wire. Captured live.
+    const timedOut =
+      "tick-1\ntick-2\nCommand did not complete within its 2s timeout and was moved to the background (ID: bekp4cb00). Output is being written to: /private/tmp/claude-501/w/56c31d82/tasks/bekp4cb00.output. You will be notified when it completes. If it is still running after 30m in the background, it will be stopped and you will be notified. It is running now: do not start a second copy while it runs. If it is no longer needed, stop it with TaskStop. To check interim output, use Read on that file path."
+    expect(parseBackgroundLaunch(timedOut)).toEqual({ taskId: "bekp4cb00" })
+    expect(parseBackgroundLaunch("```console\n" + timedOut + "\n```")).toEqual({
+      taskId: "bekp4cb00",
+    })
+  })
+  it("recognizes OpenCode 2's background shell acknowledgement", () => {
+    // packages/core/src/tool/plugin/shell.ts `backgroundResult`, 2.2.0 capture.
+    expect(
+      parseBackgroundLaunch(
+        "Command moved to the background (shell ID: sh_17d9d0e2d001XnyG98WPjd9Z7G).\nOutput is streaming to: /w/xdg/data/opencode/shell/sh_17d9d0e2d001XnyG98WPjd9Z7G.log"
+      )
+    ).toEqual({ taskId: "sh_17d9d0e2d001XnyG98WPjd9Z7G" })
+  })
+  it("leaves an MCP tool that was moved to the background alone", () => {
+    // Not a command acknowledgement: the MCP card has no launch body to swap.
+    expect(
+      parseBackgroundLaunch(
+        'MCP tool "blocker/wait_for_answer" was moved to the background as task kjgwltsdi so that a message that arrived while it was running can reach you; it was not interrupted and keeps running'
+      )
+    ).toBeNull()
+  })
   it("extracts the task id from Grok's launch acknowledgement", () => {
     expect(parseBackgroundLaunch(GROK_LAUNCH)).toEqual({
       taskId: "term_b0d9512484964551a5bac4f82a805ae2",
@@ -254,8 +303,10 @@ describe("Grok TaskOutput envelopes", () => {
         grokPoll({ output: null, state: "input-available" })
       )
     ).toBe(true)
-    // Same tool polling a sub-agent: its result is a different payload, so the
-    // call leaves the lane as soon as it settles.
+    // Same tool polling a sub-agent whose payload is an UNKNOWN shape (fields
+    // nested under `Result` — not the flat 0.2.11x envelope): fail-safe out of
+    // the lane. The real flat envelope now parses — see the
+    // "SubagentCompleted" describe below.
     expect(
       isBackgroundTaskToolCall(
         grokPoll({
@@ -266,11 +317,10 @@ describe("Grok TaskOutput envelopes", () => {
         })
       )
     ).toBe(false)
-    // …and it leaves the lane even when the sub-agent payload never reaches
-    // `output` at all: no backend path serializes a `SubagentCompleted`
-    // rawOutput, so the settled poll arrives with an empty result. Keying the
-    // input-shape claim on "still in flight" (not on "has foreign output") is
-    // what stops it from rendering as a permanently running background row.
+    // …and it leaves the lane when a settled poll carries no output at all
+    // (an older backend that dropped the envelope). Keying the input-shape
+    // claim on "still in flight" (not on "has foreign output") is what stops
+    // it from rendering as a permanently running background row.
     expect(
       isBackgroundTaskToolCall(
         grokPoll({ output: null, state: "output-available" })
@@ -321,6 +371,366 @@ describe("Grok TaskOutput envelopes", () => {
       }),
     ])
     expect(rows[0].badge).toBe("failed")
+  })
+})
+
+describe("Grok SubagentCompleted envelopes (0.2.11x sub-agent polls)", () => {
+  // The flat shape the backend now passes through verbatim
+  // (`parsers/grok.rs::grok_task_output_envelope`): fields sit directly on the
+  // envelope, unlike `TaskOutput`'s nested `Result`. 0.2.9x instead folded
+  // sub-agents into `TaskOutput.Result` with a `[subagent:<type>]` command —
+  // parsing this restores that era's lane behavior.
+  const SUBAGENT_DONE = JSON.stringify({
+    type: "SubagentCompleted",
+    subagent_id: "019f9432-e0d8-74c3-bd02-0772c4e04a65",
+    subagent_type: "explore",
+    description: "Explore test pages",
+    status: "completed",
+    tool_calls: 35,
+    turns: 1,
+    duration_ms: 63775,
+    output: "## Codebase exploration summary",
+  })
+
+  it("parses the flat envelope into a sub-agent poll row", () => {
+    const env = parseBackgroundTaskEnvelope(SUBAGENT_DONE)
+    expect(env).not.toBeNull()
+    expect(env!.kind).toBe("poll")
+    expect(env!.taskId).toBe("019f9432-e0d8-74c3-bd02-0772c4e04a65")
+    expect(env!.taskType).toBe("subagent")
+    expect(env!.status).toBe("completed")
+    expect(env!.command).toBe("[subagent:explore] Explore test pages")
+    expect(env!.output).toBe("## Codebase exploration summary")
+  })
+
+  it("maps a cancelled sub-agent to the stopped kind", () => {
+    const env = parseBackgroundTaskEnvelope(
+      JSON.stringify({
+        type: "SubagentCompleted",
+        subagent_id: "s1",
+        status: "cancelled",
+      })
+    )
+    expect(env!.kind).toBe("stop")
+  })
+
+  it("rejects an empty envelope (nothing identifying)", () => {
+    expect(
+      parseBackgroundTaskEnvelope(JSON.stringify({ type: "SubagentCompleted" }))
+    ).toBeNull()
+  })
+
+  it("routes a settled flat sub-agent poll into the background lane", () => {
+    expect(isBackgroundTaskToolCall(grokPoll({ output: SUBAGENT_DONE }))).toBe(
+      true
+    )
+    const rows = buildBackgroundTaskRows([grokPoll({ output: SUBAGENT_DONE })])
+    expect(rows).toHaveLength(1)
+    expect(rows[0].badge).toBe("completed")
+    expect(rows[0].command).toBe("[subagent:explore] Explore test pages")
+    expect(rows[0].isSubagent).toBe(true)
+  })
+})
+
+describe("CodeBuddy TaskOutput snapshots", () => {
+  // Verbatim shape from a real session (`~/.codebuddy/projects/…/<sid>.jsonl`):
+  // a plain-text report, so neither the XML nor the JSON shape claimed it. The
+  // `Response:` section repeats the `--- RESULT ---` body verbatim — only the
+  // tail is shown.
+  const CB_AGENT_DONE = `Task ID: agent-5af21a8e9ff04b19
+Status: completed
+Duration: 19s
+Started: 2026-09-15T05:42:08.169Z
+Ended: 2026-09-15T05:42:27.996Z
+Agent Type: general-purpose
+Task ID (for resume): agent-5af21a8e9ff04b19
+
+Prompt:
+Run the command \`pnpm build\` in /Users/xggz/my/my-app.
+
+Response:
+Build succeeded (exit code 0).
+
+--- RESULT ---
+Build succeeded (exit code 0).
+
+**Summary:** Next.js 16.1.7 production build completed with no errors.`
+
+  const CB_AGENT_RUNNING = `Task ID: agent-77
+Status: running
+Duration: 3s
+Task ID (for resume): agent-77
+
+--- RESULT ---
+(no new progress since last check)
+
+(Task still running. You will be notified automatically when it completes.)
+
+<system-reminder data-role="tool-hint">
+Agent agent-77 is still running. You will be automatically notified via a <task-notification> message when it finishes — do NOT poll TaskOutput in a loop.
+</system-reminder>`
+
+  const CB_SHELL = `Shell ID: bash-9
+Command: pnpm dev
+Status: completed
+Duration: 2m 4s
+Timestamp: 2026-09-15T05:42:27.996Z
+
+Stdout (full):
+ready on :3000
+
+Stderr: (no output)`
+
+  it("parses a completed agent snapshot into a sub-agent row", () => {
+    const env = parseBackgroundTaskEnvelope(CB_AGENT_DONE)
+    expect(env).not.toBeNull()
+    expect(env!.kind).toBe("poll")
+    expect(env!.taskId).toBe("agent-5af21a8e9ff04b19")
+    expect(env!.taskType).toBe("subagent")
+    expect(env!.status).toBe("completed")
+    expect(env!.exitCode).toBeNull()
+    expect(env!.output).toContain("Next.js 16.1.7 production build")
+    // Only the RESULT tail — the header, the Prompt echo, and the duplicate
+    // Response section stay out of the card.
+    expect(env!.output).not.toContain("Task ID (for resume)")
+    expect(env!.output).not.toContain("Response:")
+    expect(env!.output).not.toContain("Prompt:")
+  })
+
+  it("strips the model-facing tool hint from a running snapshot", () => {
+    const env = parseBackgroundTaskEnvelope(CB_AGENT_RUNNING)
+    expect(env!.status).toBe("running")
+    expect(env!.output).toContain("no new progress")
+    expect(env!.output).not.toContain("system-reminder")
+    expect(env!.output).not.toContain("do NOT poll TaskOutput")
+  })
+
+  it("maps a cancelled worker to the stopped kind", () => {
+    const env = parseBackgroundTaskEnvelope(
+      "Task ID: agent-9\nStatus: cancelled\n\n--- RESULT ---\n(Task was cancelled)"
+    )
+    expect(env!.kind).toBe("stop")
+  })
+
+  it("keeps a team-member snapshot's note (no RESULT separator)", () => {
+    const env = parseBackgroundTaskEnvelope(
+      "Task ID: agent-t\nStatus: running\n\nThis is a team member task (status: running). TaskOutput does not wait for teammates."
+    )
+    expect(env!.taskId).toBe("agent-t")
+    expect(env!.output).toBe(
+      "This is a team member task (status: running). TaskOutput does not wait for teammates."
+    )
+  })
+
+  it("parses a background shell snapshot (command + stdout/stderr)", () => {
+    const env = parseBackgroundTaskEnvelope(CB_SHELL)
+    expect(env!.taskId).toBe("bash-9")
+    expect(env!.taskType).toBe("local_bash")
+    expect(env!.command).toBe("pnpm dev")
+    expect(env!.status).toBe("completed")
+    expect(env!.exitCode).toBeNull()
+    expect(env!.output).toContain("ready on :3000")
+    expect(env!.output).not.toContain("Duration:")
+  })
+
+  it("is not fooled by header labels echoed in the captured output", () => {
+    // Shell output is arbitrary: a command can print lines the header is made
+    // of. That is harmless as long as they don't form the whole five-line run.
+    const SNAPSHOT = `Shell ID: bash-7
+Command: ./emit-header.sh
+Status: completed
+Duration: 3s
+Timestamp: 2026-09-15T05:42:27.996Z
+
+Stdout (full):
+Status: running
+Duration: 99s
+Timestamp: 2026-01-01T00:00:00.000Z
+decoy
+
+Stderr: (no output)`
+    const env = parseBackgroundTaskEnvelope(SNAPSHOT)
+    expect(env).not.toBeNull()
+    expect(env!.command).toBe("./emit-header.sh")
+    expect(env!.status).toBe("completed")
+    expect(env!.output).toContain("Status: running")
+    expect(env!.output).toContain("decoy")
+    expect(env!.output).not.toContain("./emit-header.sh")
+
+    const [row] = buildBackgroundTaskRows([
+      poll({ output: SNAPSHOT, input: null }),
+    ])
+    expect(row.badge).toBe("completed")
+    expect(row.command).toBe("./emit-header.sh")
+    expect(row.output).toContain("decoy")
+  })
+
+  it("abstains whenever the header cannot be located with certainty", () => {
+    // `Command:` interpolates the submitted command verbatim and unescaped
+    // (`title: task.originalCommand`), so a multiline one pushes the header down
+    // by an unknown amount — and since the command AND the captured output are
+    // both arbitrary, either can reproduce the header run. No scan direction
+    // resolves that, so the parser claims the row only when the run sits at its
+    // fixed offset AND occurs nowhere else. Anything else renders generically,
+    // as it did before this parser existed.
+    const MULTILINE = `Shell ID: bash-9
+Command: pnpm install &&
+pnpm build
+Status: completed
+Duration: 12s
+Timestamp: 2026-09-15T05:42:27.996Z
+
+Stdout (full):
+done
+
+Stderr: (no output)`
+    // (1) Ordinary multiline command: the run is not at its fixed offset.
+    expect(parseBackgroundTaskEnvelope(MULTILINE)).toBeNull()
+
+    // (2) A heredoc forging the run EXACTLY, immediately after `Command:` — the
+    // case a fixed-offset check alone would accept, yielding the truncated
+    // command `cat <<'EOF'` and the forged `running` status. Two candidate runs
+    // exist, so nothing is claimed.
+    expect(
+      parseBackgroundTaskEnvelope(`Shell ID: bash-3
+Command: cat <<'EOF'
+Status: completed
+Duration: fake
+Timestamp: fake
+
+Stdout (full):
+EOF
+Status: running
+Duration: 1s
+Timestamp: 2026-09-15T05:42:27.996Z
+
+Stdout (full):
+hi`)
+    ).toBeNull()
+
+    // (3) Single-line command whose OUTPUT reproduces the whole run — a forged
+    // header and an innocent echo are indistinguishable here, so this abstains
+    // too. Accepted cost of never emitting wrong data.
+    expect(
+      parseBackgroundTaskEnvelope(`Shell ID: bash-4
+Command: ./emit-header.sh
+Status: completed
+Duration: 3s
+Timestamp: 2026-09-15T05:42:27.996Z
+
+Stdout (full):
+Status: running
+Duration: 99s
+Timestamp: 2026-01-01T00:00:00.000Z
+
+Stdout (full):
+decoy`)
+    ).toBeNull()
+
+    // Abstaining means the row renders generically — never with a truncated
+    // command or a status lifted out of unrelated text.
+    const [row] = buildBackgroundTaskRows([
+      poll({ output: MULTILINE, input: null }),
+    ])
+    expect(row.command).toBeNull()
+    expect(row.output).toBeNull()
+  })
+
+  it("does not hijack ordinary tool output that merely mentions a task id", () => {
+    expect(
+      parseBackgroundTaskEnvelope("Task ID: agent-1 was dispatched earlier.")
+    ).toBeNull()
+    expect(
+      parseBackgroundTaskEnvelope("Task ID: agent-1\nsomething else entirely")
+    ).toBeNull()
+    expect(parseBackgroundTaskEnvelope("Shell ID: s1\nStatus: done")).toBeNull()
+    // Shell-shaped prefix whose header never closes: rejected outright rather
+    // than half-parsed into a permanently-running row.
+    expect(
+      parseBackgroundTaskEnvelope("Shell ID: s1\nCommand: ls\nStatus: running")
+    ).toBeNull()
+    expect(
+      parseBackgroundTaskEnvelope(
+        "Shell ID: s1\nCommand: ls\nStatus: running\nDuration: 1s"
+      )
+    ).toBeNull()
+    expect(
+      isBackgroundTaskToolCall(
+        poll({
+          toolName: "Bash",
+          input: null,
+          output: "Shell ID: s1\nCommand: ls\nStatus: running",
+        })
+      )
+    ).toBe(false)
+  })
+
+  it("renders a settled snapshot as a completed row carrying its report", () => {
+    const [row] = buildBackgroundTaskRows([
+      poll({ output: CB_AGENT_DONE, input: null }),
+    ])
+    // Regression: the report used to be dropped and the row stuck on "running".
+    expect(row.badge).toBe("completed")
+    expect(row.isSubagent).toBe(true)
+    expect(row.output).toContain("Next.js 16.1.7 production build")
+  })
+})
+
+describe("Grok sub-agent rows", () => {
+  // Verbatim tail of a real 0.2.9x `TaskOutput.Result.output` for a polled
+  // sub-agent (session 019fe6be…, `pnpm build`): the report ends with two
+  // machine-facing blocks addressed to the parent model.
+  const REPORT = [
+    "## Build Result: **Succeeded**",
+    "",
+    "Optimized production build completed successfully.",
+    "",
+    "<subagent_meta>id=019fe6bf-0bcb-70c2-a02d-e5c006dfc32a, type=general-purpose, tool_calls=1, turns=1, duration_ms=18651</subagent_meta>",
+    "",
+    "<subagent_result>",
+    "subagent_id: 019fe6bf-0bcb-70c2-a02d-e5c006dfc32a",
+    "subagent_type: general-purpose",
+    'To continue this subagent\'s conversation, use resume_from="019fe6bf-0bcb-70c2-a02d-e5c006dfc32a".',
+    "</subagent_result>",
+  ].join("\n")
+
+  const SUBAGENT_TASK_OUTPUT = JSON.stringify({
+    type: "TaskOutput",
+    Result: {
+      task_id: "019fe6bf-0bcb-70c2-a02d-e5c006dfc32a",
+      command: "[subagent:general-purpose] Run pnpm build",
+      status: "completed",
+      exit_code: 0,
+      output: REPORT,
+    },
+  })
+
+  it("strips the meta / result scaffolding from the displayed output", () => {
+    expect(stripGrokSubagentScaffolding(REPORT)).toBe(
+      "## Build Result: **Succeeded**\n\nOptimized production build completed successfully."
+    )
+  })
+
+  it("returns non-Grok output untouched (same reference)", () => {
+    const plain = "$ next build\n✓ Compiled successfully\n"
+    expect(stripGrokSubagentScaffolding(plain)).toBe(plain)
+    expect(stripGrokSubagentScaffolding(null)).toBeNull()
+  })
+
+  it("flags a 0.2.9x `[subagent:…]` TaskOutput row and cleans its output", () => {
+    const rows = buildBackgroundTaskRows([
+      grokPoll({ output: SUBAGENT_TASK_OUTPUT }),
+    ])
+    expect(rows).toHaveLength(1)
+    expect(rows[0].isSubagent).toBe(true)
+    expect(rows[0].output).not.toContain("<subagent_meta>")
+    expect(rows[0].output).not.toContain("resume_from")
+    expect(rows[0].output).toContain("## Build Result")
+  })
+
+  it("leaves an ordinary background shell row alone", () => {
+    const rows = buildBackgroundTaskRows([poll({ output: COMPLETED })])
+    expect(rows[0].isSubagent).toBe(false)
   })
 })
 

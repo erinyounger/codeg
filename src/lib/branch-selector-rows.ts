@@ -2,8 +2,8 @@
  * Flat, virtualization-ready row model for the branch selector popup.
  *
  * The rich branch selector (`BranchDropdown`) renders operations (pull / fetch /
- * commit / push / new branch / worktree / stash / manage remotes) AND the full
- * local+remote branch tree as ONE searchable, virtualized, flat list — mirroring
+ * commit / push / new branch / worktree) AND the full local+remote branch tree
+ * as ONE searchable, virtualized, flat list — mirroring
  * the model picker's `flattenModelGroups` + `ModelOptionList` split. This module
  * is the pure half: it flattens the prefix-grouped {@link BranchTreeNode} trees
  * (from `@/lib/branch-tree`) plus the operation metadata into a linear
@@ -36,8 +36,27 @@ export type BranchLeafAction =
   | "switch"
   | "merge"
   | "rebase"
+  /** Update the branch in place, without checking it out. */
+  | "pull"
+  /** Publish the branch, without checking it out. Local branches only. */
+  | "push"
   | "delete"
   | "deleteRemote"
+  /**
+   * Remove the worktree holding this branch, keeping the branch (and its
+   * workspace folder, for a worktree you mean to recreate). Worktree branches
+   * only — they are the ones `delete` can never touch.
+   */
+  | "deleteWorktree"
+  /** Remove the worktree, the branch, and the worktree's workspace folder. */
+  | "deleteWorktreeAndBranch"
+
+/**
+ * Which block a section header opens. "worktree" is the shortcut list of
+ * branches checked out in the repo's other worktrees — a flat subset shown
+ * above Local, which still lists every local branch including those.
+ */
+export type BranchSectionScope = "local" | "remote" | "worktree"
 
 export type BranchRow =
   | {
@@ -51,7 +70,7 @@ export type BranchRow =
   | {
       kind: "section"
       key: string
-      scope: "local" | "remote"
+      scope: BranchSectionScope
       count: number
       expanded: boolean
     }
@@ -74,10 +93,25 @@ export type BranchRow =
       isTracking: boolean
       isWorktree: boolean
     }
-  | { kind: "empty"; key: string; scope: "local" | "remote" }
+  | { kind: "empty"; key: string; scope: BranchSectionScope }
 
 export interface BuildBranchRowsInput {
   operations: BranchOperationMeta[]
+  /**
+   * Branches checked out in the repo's OTHER worktrees, already ordered and
+   * prefix-grouped (see `worktreeBranchNodes`). Rendered as a shortcut section
+   * above Local, which keeps listing every local branch including these — the
+   * section is a shortcut, not a partition.
+   *
+   * Empty vs absent are DIFFERENT, and every caller has to say which it means:
+   * `[]` is "this surface has the section, the repo just has no other worktree"
+   * → the "(0)" header + empty row, exactly as the remote section behaves with
+   * no remote, so the local block never shifts position between repos. `null` is
+   * "this surface has no worktree section at all" → nothing is emitted. The
+   * git-log branch filter reuses this row model and is a `null` caller; folding
+   * the two cases together silently grew a phantom section there.
+   */
+  worktreeNodes: BranchTreeNode[] | null
   localNodes: BranchTreeNode[]
   remoteSections: RemoteBranchSection[]
   /** Total local branch count (for the section header's "(n)"). */
@@ -94,6 +128,7 @@ export interface BuildBranchRowsInput {
   query: string
 }
 
+const worktreeSectionKey = sectionKey("worktree")
 const localSectionKey = sectionKey("local")
 const remoteSectionKey = sectionKey("remote")
 
@@ -247,14 +282,16 @@ function matchAndRankLeaves(
 /**
  * Flatten operations + branch trees into a single linear row list.
  *
- * - Empty query: operations block → separator → Local section (its prefix tree,
- *   descending only expanded groups) → Remote section (single-remote strips the
- *   wrapper; multi-remote nests each remote as a group). Sections default open.
- * - Non-empty query: operations whose label matches → separator → matched local
- *   leaves then matched remote leaves, flat under their section headers and
- *   ranked by relevance (exact > prefix > "/"-segment boundary > substring, ties
- *   broken by earlier match position then name); groups dropped, collapse state
- *   ignored, empty sections omitted.
+ * - Empty query: operations block → separator → Worktree section (its own
+ *   prefix tree; absent entirely when `worktreeNodes` is null) → Local section
+ *   (its prefix tree, descending only expanded groups) → Remote section
+ *   (single-remote strips the wrapper; multi-remote nests each remote as a
+ *   group). Every section present defaults open.
+ * - Non-empty query: operations whose label matches → separator → matched
+ *   worktree, then local, then remote leaves, flat under their section headers
+ *   and ranked by relevance (exact > prefix > "/"-segment boundary > substring,
+ *   ties broken by earlier match position then name); groups dropped, collapse
+ *   state ignored, empty sections omitted.
  *
  * Indentation depth: operations flat; a section header is depth 0; its children
  * are depth 1 (and deeper per nesting).
@@ -262,6 +299,7 @@ function matchAndRankLeaves(
 export function buildBranchRows(input: BuildBranchRowsInput): BranchRow[] {
   const {
     operations,
+    worktreeNodes,
     localNodes,
     remoteSections,
     localCount,
@@ -304,6 +342,22 @@ export function buildBranchRows(input: BuildBranchRowsInput): BranchRow[] {
   const branchRows: BranchRow[] = []
 
   if (searching) {
+    const worktreeMatches = worktreeNodes
+      ? matchAndRankLeaves(collectLeaves(worktreeNodes), q)
+      : []
+    if (worktreeMatches.length > 0) {
+      branchRows.push({
+        kind: "section",
+        key: worktreeSectionKey,
+        scope: "worktree",
+        count: worktreeMatches.length,
+        expanded: true,
+      })
+      for (const leaf of worktreeMatches) {
+        emitLeaf(branchRows, leaf, 1, false, ctx)
+      }
+    }
+
     const localMatches = matchAndRankLeaves(collectLeaves(localNodes), q)
     if (localMatches.length > 0) {
       branchRows.push({
@@ -334,6 +388,31 @@ export function buildBranchRows(input: BuildBranchRowsInput): BranchRow[] {
       for (const leaf of remoteMatches) emitLeaf(branchRows, leaf, 1, true, ctx)
     }
   } else {
+    // Worktree section — only on the surfaces that asked for one (`null` skips
+    // it outright; `[]` still gets the header + empty row).
+    if (worktreeNodes) {
+      const worktreeExpanded = !collapsed.has(worktreeSectionKey)
+      branchRows.push({
+        kind: "section",
+        key: worktreeSectionKey,
+        scope: "worktree",
+        // Leaf count, not node count: a prefix group stands for its branches.
+        count: collectLeaves(worktreeNodes).length,
+        expanded: worktreeExpanded,
+      })
+      if (worktreeExpanded) {
+        if (worktreeNodes.length === 0) {
+          branchRows.push({
+            kind: "empty",
+            key: "empty:worktree",
+            scope: "worktree",
+          })
+        } else {
+          emitTree(branchRows, worktreeNodes, 1, false, ctx)
+        }
+      }
+    }
+
     // Local section
     const localExpanded = !collapsed.has(localSectionKey)
     branchRows.push({
@@ -399,4 +478,47 @@ export function buildBranchRows(input: BuildBranchRowsInput): BranchRow[] {
 /** Row kinds the keyboard cursor can land on (skips separators + empty rows). */
 export function isNavigableRow(row: BranchRow): boolean {
   return row.kind !== "separator" && row.kind !== "empty"
+}
+
+/**
+ * The per-branch actions offered for a leaf, in three groups: what this branch
+ * does to the CURRENT one (switch/merge/rebase), what it syncs with its remote
+ * (pull/push — both in place, no checkout), and the destructive tail. "push" is
+ * local-only: publishing `origin/x` is meaningless.
+ *
+ * The destructive tail depends on where the branch lives:
+ * - remote → "deleteRemote", except for the remote branch the current local
+ *   branch tracks (deleting that is nonsensical), which gets nothing;
+ * - local, checked out in another worktree → the two worktree removals, and NOT
+ *   "delete": git refuses to delete a branch a worktree holds, so plain delete
+ *   there is an error message with extra steps;
+ * - local, checked out in the repo's own main working tree → nothing, since
+ *   neither of those escapes applies to it (see `isMainWorktree`);
+ * - plain local → "delete".
+ */
+export function branchLeafActions({
+  isRemote,
+  isTracking,
+  isWorktree,
+  isMainWorktree = false,
+}: Pick<
+  Extract<BranchRow, { kind: "leaf" }>,
+  "isRemote" | "isTracking" | "isWorktree"
+> & {
+  /**
+   * This branch is the one the repo's *main* working tree has checked out (only
+   * ever true when viewing from a linked worktree). Its checkout is the repo
+   * itself, so neither removal applies and plain delete would still be refused —
+   * it gets no destructive action at all.
+   */
+  isMainWorktree?: boolean
+}): BranchLeafAction[] {
+  const actions: BranchLeafAction[] = ["switch", "merge", "rebase", "pull"]
+  if (!isRemote) actions.push("push")
+  if (isTracking) return actions
+  if (isRemote) actions.push("deleteRemote")
+  else if (isMainWorktree) return actions
+  else if (isWorktree) actions.push("deleteWorktree", "deleteWorktreeAndBranch")
+  else actions.push("delete")
+  return actions
 }

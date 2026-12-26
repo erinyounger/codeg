@@ -3,6 +3,7 @@
 import * as React from "react"
 import { Select as SelectPrimitive } from "radix-ui"
 
+import { useOverlaySafeArea } from "@/components/ui/overlay-safe-area"
 import { cn } from "@/lib/utils"
 import { ChevronDownIcon, CheckIcon, ChevronUpIcon } from "lucide-react"
 
@@ -64,10 +65,12 @@ function SelectContent({
   align = "center",
   ...props
 }: React.ComponentProps<typeof SelectPrimitive.Content>) {
+  const safeArea = useOverlaySafeArea()
   return (
     <SelectPrimitive.Portal>
       <SelectPrimitive.Content
         data-slot="select-content"
+        collisionBoundary={safeArea}
         data-align-trigger={position === "item-aligned"}
         className={cn(
           "bg-popover text-popover-foreground data-open:animate-in data-closed:animate-out data-closed:fade-out-0 data-open:fade-in-0 data-closed:zoom-out-95 data-open:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 ring-foreground/5 min-w-36 rounded-2xl shadow-2xl ring-1 duration-100 relative z-50 max-h-(--radix-select-content-available-height) origin-(--radix-select-content-transform-origin) overflow-x-hidden overflow-y-auto data-[align-trigger=true]:animate-none",
@@ -111,13 +114,32 @@ function SelectLabel({
 function SelectItem({
   className,
   children,
+  description,
+  badge,
   ...props
-}: React.ComponentProps<typeof SelectPrimitive.Item>) {
+}: React.ComponentProps<typeof SelectPrimitive.Item> & {
+  /**
+   * Secondary line under the item's label, for a list whose values need
+   * explaining (agent modes, model options). Rendered OUTSIDE `ItemText` on
+   * purpose: Radix mirrors `ItemText` into the trigger to render `SelectValue`,
+   * so a description placed inside it would also print on the closed trigger
+   * and blow up a compact chip's height.
+   */
+  description?: string | null
+  /** A small chip after the label in the open list only (the agent's
+   *  "Recommended" pick) — outside `ItemText` for the same reason. */
+  badge?: string | null
+}) {
+  const normalizedDescription = description?.trim()
   return (
     <SelectPrimitive.Item
       data-slot="select-item"
       className={cn(
         "focus:bg-accent focus:text-accent-foreground not-data-[variant=destructive]:focus:**:text-accent-foreground gap-2.5 rounded-xl py-2 pr-8 pl-3 text-sm [&_svg:not([class*='size-'])]:size-4 *:[span]:last:flex *:[span]:last:items-center *:[span]:last:gap-2 relative flex w-full cursor-default items-center outline-hidden select-none data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0",
+        // Two-line item: stack, and drop the row gap the description's own
+        // `mt-0.5` replaces. Only applied when there IS a description, so every
+        // existing single-line item renders exactly as before.
+        normalizedDescription && "flex-col items-start gap-0",
         className
       )}
       {...props}
@@ -127,7 +149,23 @@ function SelectItem({
           <CheckIcon className="pointer-events-none" />
         </SelectPrimitive.ItemIndicator>
       </span>
-      <SelectPrimitive.ItemText>{children}</SelectPrimitive.ItemText>
+      {badge ? (
+        <span className="flex items-center gap-1.5">
+          <SelectPrimitive.ItemText>{children}</SelectPrimitive.ItemText>
+          <span className="bg-muted text-muted-foreground rounded-4xl px-1.5 py-px text-[0.625rem] leading-none">
+            {badge}
+          </span>
+        </span>
+      ) : (
+        <SelectPrimitive.ItemText>{children}</SelectPrimitive.ItemText>
+      )}
+      {normalizedDescription ? (
+        // Same treatment as the chat composer's menu rows
+        // (`DropdownRadioItemContent`), so the two surfaces read alike.
+        <p className="text-muted-foreground mt-0.5 text-xs leading-snug whitespace-pre-wrap wrap-break-word">
+          {normalizedDescription}
+        </p>
+      ) : null}
     </SelectPrimitive.Item>
   )
 }

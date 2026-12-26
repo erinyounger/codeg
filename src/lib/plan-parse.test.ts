@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 
 import {
+  antigravityUpdateStepsEntries,
   extractPlanMarkdown,
   isPlanLikeToolName,
   isPlanModeToolName,
@@ -8,6 +9,7 @@ import {
   normalizePriority,
   normalizeStatus,
   parseTodosFromJson,
+  planEntriesForToolCall,
 } from "./plan-parse"
 
 describe("normalizeStatus", () => {
@@ -62,10 +64,20 @@ describe("isPlanModeToolName", () => {
     expect(isPlanModeToolName("exit_plan_mode")).toBe(true)
     expect(isPlanModeToolName("switch_mode")).toBe(true)
     expect(isPlanModeToolName("switchMode")).toBe(true)
+    expect(isPlanModeToolName("plan_review")).toBe(true)
+    expect(isPlanModeToolName("planReview")).toBe(true)
+  })
+
+  it("plan_review is also plan-like, harmlessly (the seeded call has no input)", () => {
+    // codex-acp ≥1.1.8's review gate contains "plan", so it matches the broader
+    // predicate too. That is fine: codeg seeds the call WITHOUT rawInput, so
+    // agent-plan's extractor finds no entries and builds no plan checklist.
+    expect(isPlanLikeToolName("plan_review")).toBe(true)
+    expect(isPlanModeToolName("plan_review")).toBe(true)
   })
 
   it("is narrower than isPlanLikeToolName: update_plan is plan-like, not plan-mode", () => {
-    // update_plan (Codex) converts to a PlanCard checklist — it must NOT be
+    // update_plan (Codex) converts to a plan checklist — it must NOT be
     // pulled out of grouping as a mode tool.
     expect(isPlanLikeToolName("update_plan")).toBe(true)
     expect(isPlanModeToolName("update_plan")).toBe(false)
@@ -73,7 +85,9 @@ describe("isPlanModeToolName", () => {
 
   it("returns false for unrelated and plan-named-but-not-mode tools", () => {
     expect(isPlanModeToolName("TodoWrite")).toBe(false)
-    expect(isPlanModeToolName("plan_review")).toBe(false)
+    // `plan_review` moved to the positive set (codex-acp ≥1.1.8's review gate),
+    // so keep a different plan-named work tool as the negative example.
+    expect(isPlanModeToolName("plan_summary")).toBe(false)
     expect(isPlanModeToolName("Bash")).toBe(false)
   })
 })
@@ -211,5 +225,47 @@ describe("parseTodosFromJson", () => {
     expect(parseTodosFromJson("not json")).toEqual([])
     expect(parseTodosFromJson(JSON.stringify({ other: 1 }))).toEqual([])
     expect(parseTodosFromJson("")).toEqual([])
+  })
+})
+
+describe("Antigravity update_steps", () => {
+  const input = JSON.stringify({
+    steps: [
+      { status: "in_progress", title: "Launch research subagents" },
+      { status: "pending", title: "Collect and synthesize findings" },
+      { status: "done", title: "Plan" },
+    ],
+  })
+
+  it("converts in history exactly when it does live", () => {
+    expect(isPlanLikeToolName("update_steps")).toBe(true)
+    expect(
+      planEntriesForToolCall("update_steps", input).map((e) => e.status)
+    ).toEqual(["in_progress", "pending", "completed"])
+    // Only its own `steps` list counts, as live.
+    expect(
+      planEntriesForToolCall(
+        "update_steps",
+        JSON.stringify({ steps: [], todos: [{ content: "A" }] })
+      )
+    ).toEqual([])
+    // Other plan tools keep their own lists; `steps` is not one of them.
+    expect(parseTodosFromJson(input)).toEqual([])
+    expect(
+      planEntriesForToolCall(
+        "TodoWrite",
+        JSON.stringify({ todos: [{ content: "A" }] })
+      )
+    ).toHaveLength(1)
+  })
+
+  it("reads the live call only under its own name, with a non-empty list", () => {
+    expect(antigravityUpdateStepsEntries("update_steps", input)).toHaveLength(3)
+    expect(antigravityUpdateStepsEntries("Run update_steps", input)).toBeNull()
+    expect(antigravityUpdateStepsEntries("other", input)).toBeNull()
+    expect(
+      antigravityUpdateStepsEntries("update_steps", '{"steps":[]}')
+    ).toBeNull()
+    expect(antigravityUpdateStepsEntries("update_steps", "not json")).toBeNull()
   })
 })

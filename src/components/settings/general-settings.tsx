@@ -1,10 +1,22 @@
 "use client"
 
 import { useCallback, useEffect, useState } from "react"
-import { Loader2, MonitorCog, RefreshCw, SquareTerminal } from "lucide-react"
+import {
+  Cpu,
+  FolderCog,
+  Loader2,
+  Palette,
+  RefreshCw,
+  SquareTerminal,
+} from "lucide-react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 
+import { SettingCard, SettingRow } from "@/components/shared/setting-card"
+import {
+  SettingsError,
+  SettingsSection,
+} from "@/components/shared/settings-section"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -15,6 +27,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
+import { Switch } from "@/components/ui/switch"
 import {
   getAvailableTerminalShells,
   getSystemRenderingSettings,
@@ -29,10 +42,12 @@ import type { AvailableTerminalShells, TerminalShellOption } from "@/lib/types"
 import { usePlatform } from "@/hooks/use-platform"
 import { relaunchApp } from "@/lib/updater"
 import { toErrorMessage } from "@/lib/app-error"
-import { DelegationSettingsSection } from "@/components/settings/delegation-settings"
-import { SessionFeedbackSettingsSection } from "@/components/settings/session-feedback-settings"
-import { AskQuestionSettingsSection } from "@/components/settings/ask-question-settings"
-import { SessionInfoSettingsSection } from "@/components/settings/session-info-settings"
+import { CloseBehaviorSettingsSection } from "@/components/settings/close-behavior-settings"
+import { DesktopNotificationSettingsSection } from "@/components/settings/desktop-notification-settings"
+import { MentionPanelSettingsSection } from "@/components/settings/mention-panel-settings"
+import { NotificationSoundSettingsSection } from "@/components/settings/notification-sound-settings"
+import { WindowAttentionSettingsSection } from "@/components/settings/window-attention-settings"
+import { ExperimentalSettingsSection } from "@/components/extensions/experimental-settings-section"
 
 const TERMINAL_SHELL_OPTION_SYSTEM = "system"
 const TERMINAL_SHELL_OPTION_CUSTOM = "custom"
@@ -63,7 +78,7 @@ export function GeneralSettings() {
   // Backend-driven shell label keys are dynamic strings, so widen `t`
   // for that single call site rather than casting at every use.
   const tDynamic = t as unknown as (key: string) => string
-  const { isWindows } = usePlatform()
+  const { isWindows, isLinux } = usePlatform()
 
   // Rendering settings are a local Tauri preference (preferences.json). They
   // are only meaningful when the active transport is the local Tauri shell —
@@ -71,7 +86,11 @@ export function GeneralSettings() {
   // which deliberately does not expose this endpoint.
   const renderingSettingsLoadable =
     isDesktop() && getActiveRemoteConnectionId() === null
-  const renderingSectionVisible = renderingSettingsLoadable && isWindows
+  // Windows (WebView2) and Linux (WebKitGTK) each expose an env knob the
+  // backend can flip at startup. macOS (WKWebView) exposes none, so showing a
+  // switch that cannot do anything there would be a lie.
+  const renderingSectionVisible =
+    renderingSettingsLoadable && (isWindows || isLinux)
 
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -84,6 +103,19 @@ export function GeneralSettings() {
   )
   const [customShellPath, setCustomShellPath] = useState<string>("")
   const [customPathExists, setCustomPathExists] = useState<boolean | null>(null)
+  // The last persisted `default_shell`, kept verbatim. Both terminal settings
+  // share one stored row, so saving the color toggle has to send the shell
+  // back unchanged — and `selectedShellId`/`customShellPath` can't reconstruct
+  // it (the custom row is cleared until the user presses Save).
+  //
+  // Tri-state, and the third state carries weight: `undefined` means the load
+  // never landed, which is NOT the same as `null` ("use the system shell").
+  // Sending `null` for an unknown shell would persist "system" over whatever
+  // the user had chosen, so the color toggle stays inert until this is known.
+  const [storedDefaultShell, setStoredDefaultShell] = useState<
+    string | null | undefined
+  >(undefined)
+  const [colorizeCommandOutput, setColorizeCommandOutput] = useState(false)
 
   const [disableHwAccel, setDisableHwAccel] = useState(false)
   const [savingRendering, setSavingRendering] = useState(false)
@@ -109,6 +141,8 @@ export function GeneralSettings() {
         ])
 
       setAvailableShells(terminalShells)
+      setStoredDefaultShell(terminalSettings.default_shell)
+      setColorizeCommandOutput(terminalSettings.colorize_command_output)
       const initialId = resolveSelectedShellId(
         terminalSettings.default_shell,
         terminalShells.options
@@ -145,50 +179,106 @@ export function GeneralSettings() {
   }, [renderingSettingsLoadable])
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- initial settings fetch
     loadSettings().catch((err) => {
       console.error("[Settings] load general settings failed:", err)
     })
   }, [loadSettings])
 
+  /// Resolves to whether the row was actually written, so the caller can put
+  /// back whatever it moved ahead of the save.
   const persistTerminalShell = useCallback(
-    async (defaultShell: string | null) => {
+    async (defaultShell: string | null): Promise<boolean> => {
       setSavingTerminal(true)
       try {
         const result = await updateSystemTerminalSettings({
           default_shell: defaultShell,
+          // Sent back unchanged — the save replaces the whole stored row, so
+          // omitting it would silently reset the color opt-in.
+          colorize_command_output: colorizeCommandOutput,
         })
-        // Re-fetch options to refresh `exists` flags (e.g. user just installed
-        // pwsh, or backend filter dropped a cross-platform stale value).
-        const refreshedShells = await getAvailableTerminalShells()
-        setAvailableShells(refreshedShells)
-        const nextSelectedId = resolveSelectedShellId(
-          result.default_shell,
-          refreshedShells.options
-        )
-        setSelectedShellId(nextSelectedId)
-        if (nextSelectedId === TERMINAL_SHELL_OPTION_CUSTOM) {
-          setCustomShellPath(result.default_shell ?? "")
-          setCustomPathExists(
-            result.default_shell
-              ? await probeTerminalShellPath(result.default_shell)
-              : null
+        // Record the persisted shell BEFORE anything else that can throw. The
+        // row is already written at this point, so every later failure is
+        // cosmetic — except leaving this stale, which would have the color
+        // toggle send the superseded shell back and undo the save that just
+        // succeeded.
+        setStoredDefaultShell(result.default_shell)
+
+        // Everything below only refreshes what is on screen. It is scoped
+        // separately because a failure here is NOT a failed save: reporting it
+        // as one sends the user to re-save a setting that is already stored.
+        try {
+          // Re-fetch options to refresh `exists` flags (e.g. user just
+          // installed pwsh, or backend filter dropped a cross-platform stale
+          // value) and the shell the new selection resolves to.
+          const refreshedShells = await getAvailableTerminalShells()
+          setAvailableShells(refreshedShells)
+          const nextSelectedId = resolveSelectedShellId(
+            result.default_shell,
+            refreshedShells.options
           )
-        } else {
-          setCustomShellPath("")
-          setCustomPathExists(null)
+          setSelectedShellId(nextSelectedId)
+          if (nextSelectedId === TERMINAL_SHELL_OPTION_CUSTOM) {
+            setCustomShellPath(result.default_shell ?? "")
+            setCustomPathExists(
+              result.default_shell
+                ? await probeTerminalShellPath(result.default_shell)
+                : null
+            )
+          } else {
+            setCustomShellPath("")
+            setCustomPathExists(null)
+          }
+        } catch (err) {
+          // The stored row is correct and already in effect; only the line
+          // under the picker is a revision behind until the page is reopened.
+          console.error("[Settings] refresh terminal shells failed:", err)
         }
+        return true
       } catch (err) {
+        const message = toErrorMessage(err)
+        toast.error(t("terminalSaveFailed", { message }))
+        return false
+      } finally {
+        setSavingTerminal(false)
+      }
+    },
+    [colorizeCommandOutput, t]
+  )
+
+  // Persist the command-color opt-in, sending the current shell back
+  // unchanged. Reverts the switch on failure so it never shows a state the
+  // backend rejected.
+  const persistColorizeCommandOutput = useCallback(
+    async (next: boolean, prev: boolean) => {
+      // The switch is disabled in this state; the guard is here too because a
+      // save that guessed at `default_shell` would overwrite a setting the
+      // user never touched, and that is not something to leave to one prop.
+      if (storedDefaultShell === undefined) {
+        setColorizeCommandOutput(prev)
+        return
+      }
+      setSavingTerminal(true)
+      try {
+        const result = await updateSystemTerminalSettings({
+          default_shell: storedDefaultShell,
+          colorize_command_output: next,
+        })
+        setColorizeCommandOutput(result.colorize_command_output)
+      } catch (err) {
+        setColorizeCommandOutput(prev)
         const message = toErrorMessage(err)
         toast.error(t("terminalSaveFailed", { message }))
       } finally {
         setSavingTerminal(false)
       }
     },
-    [t]
+    [storedDefaultShell, t]
   )
 
   const onShellSelectChange = useCallback(
     (nextId: string) => {
+      const previousId = selectedShellId
       setSelectedShellId(nextId)
       if (nextId === TERMINAL_SHELL_OPTION_CUSTOM) {
         // Don't persist yet — wait for user to type a path and press Save.
@@ -197,9 +287,15 @@ export function GeneralSettings() {
         return
       }
       const matched = availableShells?.options.find((opt) => opt.id === nextId)
-      void persistTerminalShell(matched?.value ?? null)
+      void persistTerminalShell(matched?.value ?? null).then((saved) => {
+        // The row moves ahead of the save so the picker feels immediate; a
+        // rejected save has to put it back. Left alone it would name a shell
+        // that nothing uses — not the line under it, not a new terminal tab,
+        // not an agent's command — while the toast that said so scrolls away.
+        if (!saved) setSelectedShellId(previousId)
+      })
     },
-    [availableShells, persistTerminalShell]
+    [availableShells, persistTerminalShell, selectedShellId]
   )
 
   const onCustomPathSave = useCallback(() => {
@@ -257,40 +353,53 @@ export function GeneralSettings() {
         </section>
 
         {loadError && (
-          <div className="rounded-md border border-red-500/30 bg-red-500/5 px-3 py-2 text-xs text-red-400">
+          <SettingsError>
             {t("loadFailed", { message: loadError })}
-          </div>
+          </SettingsError>
         )}
 
-        <section className="rounded-xl border bg-card p-4 space-y-4">
-          <div className="flex items-center gap-2">
-            <SquareTerminal className="h-4 w-4 text-muted-foreground" />
-            <h2 className="text-sm font-semibold">{t("terminalTitle")}</h2>
-          </div>
-
-          <p className="text-xs text-muted-foreground leading-5">
-            {t("terminalDescription")}
-          </p>
-
-          <div className="space-y-2">
-            <label className="text-xs font-medium text-muted-foreground">
-              {t("defaultTerminalShell")}
-            </label>
+        {/* The section is the picker: heading, purpose and control on one line,
+            with what the shell currently resolves to under them. A card holding
+            a single row would only say the heading back one line lower. */}
+        <SettingsSection
+          icon={SquareTerminal}
+          title={t("terminalTitle")}
+          description={
+            <>
+              {t("terminalDescription")}
+              {availableShells ? (
+                <span className="mt-1 block">
+                  {t("terminalCurrentShell", {
+                    path: availableShells.resolved_shell,
+                  })}
+                </span>
+              ) : null}
+            </>
+          }
+          htmlFor="terminal-default-shell"
+          control={
             <Select
               value={selectedShellId}
               onValueChange={onShellSelectChange}
               disabled={savingTerminal || !availableShells}
             >
-              <SelectTrigger className="w-full sm:w-64">
+              {/* `size` rather than a bare `h-8`: the trigger's height is
+                  gated on `data-size`, which outranks an ungated utility
+                  in the class list. */}
+              <SelectTrigger
+                id="terminal-default-shell"
+                size="sm"
+                className="w-52 bg-background text-xs"
+              >
                 <SelectValue />
               </SelectTrigger>
-              <SelectContent align="start">
+              <SelectContent align="end">
                 {availableShells?.options.map((opt) => (
                   <SelectItem key={opt.id} value={opt.id}>
                     <span className="flex items-center gap-2">
                       <span>{tDynamic(opt.label_key)}</span>
                       {!opt.exists && !opt.accepts_custom_path && (
-                        <span className="text-[10px] text-muted-foreground">
+                        <span className="text-3xs text-muted-foreground">
                           ({t("terminalShellNotInstalled")})
                         </span>
                       )}
@@ -299,21 +408,19 @@ export function GeneralSettings() {
                 ))}
               </SelectContent>
             </Select>
-            {availableShells && (
-              <p className="text-[11px] text-muted-foreground">
-                {t("terminalCurrentShell", {
-                  path: availableShells.resolved_shell,
-                })}
-              </p>
-            )}
-
-            {selectedShellId === TERMINAL_SHELL_OPTION_CUSTOM && (
-              <div className="space-y-2 pt-2">
-                <label className="text-xs font-medium text-muted-foreground">
-                  {t("terminalShellCustomPath")}
-                </label>
+          }
+        >
+          {selectedShellId === TERMINAL_SHELL_OPTION_CUSTOM && (
+            <SettingCard>
+              <SettingRow
+                icon={FolderCog}
+                title={t("terminalShellCustomPath")}
+                description={t("terminalShellCustomHint")}
+                htmlFor="terminal-custom-shell"
+              >
                 <div className="flex gap-2">
                   <Input
+                    id="terminal-custom-shell"
                     value={customShellPath}
                     onChange={(event) => {
                       setCustomShellPath(event.target.value)
@@ -321,9 +428,10 @@ export function GeneralSettings() {
                     }}
                     placeholder={t("terminalShellCustomPlaceholder")}
                     disabled={savingTerminal}
-                    className="flex-1"
+                    className="h-8 flex-1 bg-background font-mono text-xs"
                   />
                   <Button
+                    type="button"
                     size="sm"
                     onClick={onCustomPathSave}
                     disabled={savingTerminal || !customShellPath.trim()}
@@ -332,52 +440,73 @@ export function GeneralSettings() {
                   </Button>
                 </div>
                 {customPathExists === false && customShellPath.trim() && (
-                  <p className="text-[11px] text-amber-500">
+                  <p className="text-2xs text-amber-500">
                     {t("terminalShellNotFoundWarning")}
                   </p>
                 )}
-                <p className="text-[11px] text-muted-foreground">
-                  {t("terminalShellCustomHint")}
-                </p>
-              </div>
-            )}
-          </div>
-        </section>
+              </SettingRow>
+            </SettingCard>
+          )}
+        </SettingsSection>
+
+        {/* Titled by the option rather than by "Color": the switch forces color
+            ON for every command an agent runs, so the heading has to say what
+            it does, not which category it files under. */}
+        <SettingsSection
+          icon={Palette}
+          title={t("colorizeCommandOutput")}
+          description={t("colorizeCommandOutputDescription")}
+          htmlFor="colorize-command-output"
+          control={
+            <Switch
+              id="colorize-command-output"
+              checked={colorizeCommandOutput}
+              // Inert until the persisted row has been read: the save replaces
+              // the whole row, so toggling on a failed load would write the
+              // shell field back as "system" and silently drop the user's
+              // choice. The shell picker above is gated the same way.
+              disabled={savingTerminal || storedDefaultShell === undefined}
+              onCheckedChange={(next) => {
+                const prev = colorizeCommandOutput
+                setColorizeCommandOutput(next)
+                void persistColorizeCommandOutput(next, prev)
+              }}
+            />
+          }
+        />
 
         {renderingSectionVisible && (
-          <section className="rounded-xl border bg-card p-4 space-y-4">
-            <div className="flex items-center gap-2">
-              <MonitorCog className="h-4 w-4 text-muted-foreground" />
-              <h2 className="text-sm font-semibold">{t("renderingTitle")}</h2>
-            </div>
-
-            <p className="text-xs text-muted-foreground leading-5">
-              {t("renderingDescription")}
-            </p>
-
-            <label className="inline-flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
+          // Titled by the option, not by the category it belongs to: the switch
+          // turns acceleration *off*, so labelling it "Rendering" would read as
+          // the opposite of what it does.
+          <SettingsSection
+            icon={Cpu}
+            title={t("disableHardwareAcceleration")}
+            description={t("renderingDescription")}
+            htmlFor="disable-hardware-acceleration"
+            control={
+              <Switch
+                id="disable-hardware-acceleration"
                 checked={disableHwAccel}
                 disabled={savingRendering}
-                onChange={(event) => {
-                  const next = event.target.checked
+                onCheckedChange={(next) => {
                   const prev = disableHwAccel
                   setDisableHwAccel(next)
-                  saveRenderingSettings(next, prev)
+                  void saveRenderingSettings(next, prev)
                 }}
               />
-              {t("disableHardwareAcceleration")}
-            </label>
-
+            }
+          >
             {renderingDirty && (
-              <div className="flex items-center justify-between gap-3 rounded-md border bg-muted/20 px-3 py-2 text-xs">
-                <span className="text-muted-foreground">
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-xs">
+                <span className="min-w-0 text-muted-foreground">
                   {t("restartRequired")}
                 </span>
                 <Button
+                  type="button"
                   size="sm"
-                  onClick={restartNow}
+                  className="shrink-0"
+                  onClick={() => void restartNow()}
                   disabled={savingRendering}
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
@@ -385,16 +514,24 @@ export function GeneralSettings() {
                 </Button>
               </div>
             )}
-          </section>
+          </SettingsSection>
         )}
 
-        <DelegationSettingsSection />
+        <MentionPanelSettingsSection />
 
-        <SessionFeedbackSettingsSection />
+        <CloseBehaviorSettingsSection />
 
-        <AskQuestionSettingsSection />
+        {/* "How Codeg gets my attention", adjacent on purpose: a banner in
+            the OS notification centre, the window's own taskbar entry or Dock
+            icon, and a sound from inside the window. */}
+        <DesktopNotificationSettingsSection />
 
-        <SessionInfoSettingsSection />
+        <WindowAttentionSettingsSection />
+
+        <NotificationSoundSettingsSection />
+
+        {/* Last on the page: features still settling. */}
+        <ExperimentalSettingsSection />
       </div>
     </ScrollArea>
   )

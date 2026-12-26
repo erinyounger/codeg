@@ -3,205 +3,51 @@
 import type { ReactNode } from "react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
-import { openUrl } from "@/lib/platform"
-import { getActiveRemoteConnectionId, isDesktop } from "@/lib/transport"
 import { toErrorMessage } from "@/lib/app-error"
+import { openExternalTab, windowOpenReachesABrowser } from "@/lib/link-open"
+import {
+  isPrimaryModifier,
+  useOpenUrlTarget,
+} from "@/hooks/use-open-url-target"
 import type { LinkSafetyConfig, LinkSafetyModalProps } from "streamdown"
 import { toast } from "sonner"
+import { useTranscriptRoot } from "@/components/ai-elements/markdown-local-image"
 import { useActiveFolder } from "@/contexts/active-folder-context"
-import { useWorkspaceActions } from "@/contexts/workspace-context"
-import { isHomeRelativePath } from "@/lib/file-open-target"
+import { useOpenFileTarget } from "@/hooks/use-open-file-target"
+import { isHomeRelativePath, joinRootRel } from "@/lib/file-open-target"
 import { isAbsoluteFilePath } from "@/lib/file-path-display"
 import { cn } from "@/lib/utils"
 
-export interface LocalFileTarget {
-  path: string
-  line: number | null
-}
+import {
+  OS_HANDLER_PROTOCOLS,
+  getAllowedExternalProtocol,
+  normalizeSlashPath,
+  parseLocalFileTarget,
+  type LocalFileTarget,
+} from "@/lib/link-classify"
 
-const WINDOWS_ABSOLUTE_PATH = /^[a-zA-Z]:[\\/]/
-const URL_SCHEME = /^[a-zA-Z][a-zA-Z\d+\-.]*:/
-const ALLOWED_EXTERNAL_PROTOCOLS = new Set([
-  "http:",
-  "https:",
-  "mailto:",
-  "tel:",
-])
-// Protocols handled by the OS (mail client, dialer) rather than a browser
-// page load. They must NOT be opened via `window.open(_, "_blank")` — most
-// browsers leave behind an empty `about:blank` tab once the OS handler fires.
-const OS_HANDLER_PROTOCOLS = new Set(["mailto:", "tel:"])
-
-function normalizeSlashPath(path: string): string {
-  return path.replace(/\\/g, "/")
-}
-
-/** Strip leading slash before Windows drive letter: /C:/foo → C:/foo */
-function stripLeadingSlashOnWindows(p: string): string {
-  if (p.startsWith("/") && WINDOWS_ABSOLUTE_PATH.test(p.slice(1))) {
-    return p.slice(1)
-  }
-  return p
-}
-
-function decodeUriSafely(value: string): string {
-  try {
-    return decodeURIComponent(value)
-  } catch {
-    return value
-  }
-}
-
-function parseLineValue(raw: string | undefined): number | null {
-  if (!raw) return null
-  const line = Number.parseInt(raw, 10)
-  if (!Number.isFinite(line) || line <= 0) return null
-  return line
-}
-
-function parseHashLine(hash: string): number | null {
-  const normalized = hash.startsWith("#") ? hash.slice(1) : hash
-  if (!normalized) return null
-  // `L<start>` / `L<start>-<end>` / `L<start>-L<end>` (GitHub-style) — a range
-  // (e.g. the editor's "add selection" badge `#L10-25`) jumps to its start line.
-  return (
-    parseLineValue(normalized.match(/^L(\d+)(?:-L?\d+)?$/i)?.[1]) ??
-    parseLineValue(normalized.match(/^line=(\d+)$/i)?.[1]) ??
-    parseLineValue(normalized.match(/^(\d+)$/)?.[1])
-  )
-}
-
-function splitPathAndLine(rawPath: string): LocalFileTarget {
-  const trimmed = rawPath.trim()
-  const match = trimmed.match(/^(.*):(\d+)(?::\d+)?$/)
-  if (!match) {
-    return { path: trimmed, line: null }
-  }
-
-  const maybePath = match[1]
-  if (!maybePath || maybePath.endsWith("://")) {
-    return { path: trimmed, line: null }
-  }
-
-  const line = parseLineValue(match[2])
-  if (!line) {
-    return { path: trimmed, line: null }
-  }
-
-  return { path: maybePath, line }
-}
-
-function isLocalPathLike(path: string): boolean {
-  // "//host/…" (forward slashes) is protocol-relative — a WEB url, not a
-  // local path. It must fall through to the external-URL route, never into
-  // local file IO. A "\\server\share" (backslashes) IS a local UNC path
-  // (a web url never uses backslashes) — the form remark-file-uri-links
-  // emits for file://server/share URIs.
-  return (
-    (path.startsWith("/") && !path.startsWith("//")) ||
-    path.startsWith("\\\\") ||
-    path.startsWith("./") ||
-    path.startsWith("../") ||
-    path.startsWith("~/") ||
-    WINDOWS_ABSOLUTE_PATH.test(path)
-  )
-}
+// The parsing helpers live in `@/lib/link-classify` now (shared with the
+// built-in browser's link decision and the terminal); re-exported here so the
+// transcript-side importers keep their historical entry point.
+export { parseLocalFileTarget }
+export type { LocalFileTarget }
 
 /**
- * Parse a link target into a local file path + optional line, or null when it
- * isn't a local file (a web url, an unsupported scheme, a bare-relative path).
- * Exported so the transcript's file-badge action menu (message/
- * file-reference-actions.tsx) resolves a badge's path exactly the way a click
- * on that badge resolves it.
+ * Whether {@link useOpenLinkOrFile} has anywhere to send `rawUrl`: a local
+ * file, or an external url whose protocol is on the allow-list. Mirrors that
+ * hook's own branch order, so a caller offering an "open" affordance can leave
+ * it out rather than show one that can only end in the unsupported-protocol
+ * toast (`ftp://`, `vscode://`, a bare relative path with no folder to
+ * anchor it).
+ *
+ * A `true` answer is not a promise the open succeeds — a folder-relative path
+ * still needs an active folder, which only the hook can see.
  */
-export function parseLocalFileTarget(rawUrl: string): LocalFileTarget | null {
-  const trimmed = rawUrl.trim()
-  if (!trimmed) return null
-
-  if (trimmed.toLowerCase().startsWith("file://")) {
-    try {
-      const parsed = new URL(trimmed)
-      const rawPathname = decodeUriSafely(parsed.pathname)
-      // A non-empty host is a UNC authority (file://server/share/x) —
-      // preserve it as //server/share/x rather than dropping to /share/x.
-      const normalizedPathname = parsed.host
-        ? `//${parsed.host}${rawPathname}`
-        : stripLeadingSlashOnWindows(rawPathname)
-      const pathAndLine = splitPathAndLine(normalizedPathname)
-      if (!pathAndLine.path) return null
-      return {
-        path: normalizeSlashPath(pathAndLine.path),
-        line: parseHashLine(parsed.hash) ?? pathAndLine.line,
-      }
-    } catch {
-      return null
-    }
-  }
-
-  if (URL_SCHEME.test(trimmed) && !WINDOWS_ABSOLUTE_PATH.test(trimmed)) {
-    return null
-  }
-
-  // Split on raw # / ? before decoding so encoded `%23` / `%3F` inside the
-  // path don't get promoted to fragment/query separators (which would point
-  // the file opener at the wrong file).
-  const hashIndex = trimmed.indexOf("#")
-  const rawHash = hashIndex >= 0 ? trimmed.slice(hashIndex) : ""
-  const beforeHash = hashIndex >= 0 ? trimmed.slice(0, hashIndex) : trimmed
-  const queryIndex = beforeHash.indexOf("?")
-  const rawPathPart =
-    queryIndex >= 0 ? beforeHash.slice(0, queryIndex) : beforeHash
-  const decodedPath = decodeUriSafely(rawPathPart)
-  const pathAndLine = splitPathAndLine(decodedPath)
-  const normalizedPath = stripLeadingSlashOnWindows(pathAndLine.path)
-  if (!isLocalPathLike(normalizedPath)) return null
-
-  return {
-    path: normalizeSlashPath(normalizedPath),
-    line: parseHashLine(rawHash) ?? pathAndLine.line,
-  }
-}
-
-function parseExternalUrl(rawUrl: string): URL | null {
-  const trimmed = rawUrl.trim()
-  if (!trimmed) return null
-
-  if (trimmed.startsWith("//")) {
-    // Protocol-relative: pin to https rather than the page protocol — a
-    // Tauri webview's own scheme (tauri://localhost) would otherwise
-    // classify these as an unsupported protocol, and the desktop opener
-    // capability only allows concrete http(s) URLs.
-    try {
-      return new URL(`https:${trimmed}`)
-    } catch {
-      return null
-    }
-  }
-
-  if (!URL_SCHEME.test(trimmed) || WINDOWS_ABSOLUTE_PATH.test(trimmed)) {
-    return null
-  }
-
-  try {
-    return new URL(trimmed)
-  } catch {
-    return null
-  }
-}
-
-function getAllowedExternalProtocol(rawUrl: string): string | null {
-  const parsed = parseExternalUrl(rawUrl)
-  if (!parsed) return null
-  const protocol = parsed.protocol.toLowerCase()
-  return ALLOWED_EXTERNAL_PROTOCOLS.has(protocol) ? protocol : null
-}
-
-/**
- * True when the current window has no access to the Tauri opener plugin
- * (pure web, or a Tauri window bound to a remote codeg-server).
- */
-function isWebOpenerEnvironment(): boolean {
-  return !isDesktop() || getActiveRemoteConnectionId() !== null
+export function canOpenLinkOrFile(rawUrl: string): boolean {
+  return (
+    parseLocalFileTarget(rawUrl) !== null ||
+    getAllowedExternalProtocol(rawUrl) !== null
+  )
 }
 
 function shouldLetStreamdownOpenExternalUrl(rawUrl: string): boolean {
@@ -212,25 +58,75 @@ function shouldLetStreamdownOpenExternalUrl(rawUrl: string): boolean {
   // them via a synthetic anchor click — streamdown's `window.open(_, "_blank")`
   // would otherwise leave a blank tab behind.
   if (OS_HANDLER_PROTOCOLS.has(protocol)) return false
-  return isWebOpenerEnvironment()
+  // Streamdown opens what it is allowed to open with `window.open`, so hand it
+  // a link only where that reaches a browser.
+  return windowOpenReachesABrowser()
+}
+
+// `openExternalTab` moved to `@/lib/link-open`; re-exported for the transcript
+// components that import it from here.
+export { openExternalTab }
+
+// The modifier state of the most recent link gesture. Streamdown's link-safety
+// contract hands `useOpenLinkOrFile` only the URL (through its modal hook), so
+// the click handler parks the gesture here and the opener reads it back within
+// the same second. A stale record is ignored.
+let recentLinkGesture: { modifier: boolean; at: number } | null = null
+const LINK_GESTURE_WINDOW_MS = 1000
+
+export function rememberLinkGesture(event: {
+  metaKey?: boolean
+  ctrlKey?: boolean
+}): void {
+  recentLinkGesture = { modifier: isPrimaryModifier(event), at: Date.now() }
+}
+
+function consumeLinkGestureModifier(): boolean {
+  const gesture = recentLinkGesture
+  recentLinkGesture = null
+  return gesture !== null && Date.now() - gesture.at <= LINK_GESTURE_WINDOW_MS
+    ? gesture.modifier
+    : false
 }
 
 /**
- * Trigger an OS-registered protocol handler (mail client, dialer) from a
- * browser without leaving an empty tab. The synthetic anchor has no
- * `target`, so the browser hands the URL to the OS handler and stays on
- * the current page.
+ * Route a link click through the link-safety config. `decline` runs whenever
+ * the config wants its modal hook instead (local files, mailto/tel, and every
+ * link on local desktop, which routes to the Tauri opener).
+ *
+ * A synchronous verdict — the only kind `useStreamdownLinkSafety` returns —
+ * opens the tab inside the CALLER'S OWN CALL STACK. That is the whole point of
+ * this helper: WebKit's popup blocker keys off the user-gesture stack rather
+ * than the spec's transient activation, so a single microtask hop (an `await`
+ * on a plain boolean) is enough for Safari and WKWebView-backed webviews to
+ * swallow the popup with no error at all. See issue #410.
  */
-function dispatchOsHandlerUrl(url: string): void {
-  const anchor = document.createElement("a")
-  anchor.href = url
-  anchor.rel = "noreferrer noopener"
-  document.body.appendChild(anchor)
-  try {
-    anchor.click()
-  } finally {
-    anchor.remove()
+export function openLinkWithSafety(
+  url: string,
+  linkSafety: LinkSafetyConfig,
+  decline: () => void,
+  gesture?: { metaKey?: boolean; ctrlKey?: boolean }
+): void {
+  if (gesture) rememberLinkGesture(gesture)
+  const verdict = linkSafety.onLinkCheck?.(url)
+  if (verdict === true) {
+    openExternalTab(url)
+    return
   }
+  if (verdict === false || verdict === undefined) {
+    decline()
+    return
+  }
+  // Streamdown's contract also allows a promise. codeg's own config never
+  // returns one; if that ever changes, this branch must synchronously reserve
+  // a tab BEFORE awaiting and navigate it afterwards — by the time the promise
+  // settles the gesture is gone and this open will be blocked. A rejected check
+  // declines (second `then` argument, so it can't swallow errors thrown by the
+  // fulfilment path) rather than leaving the click with no outcome at all.
+  void verdict.then(
+    (allowed) => (allowed ? openExternalTab(url) : decline()),
+    decline
+  )
 }
 
 // True when the opener needs no folder context at all: absolute paths and
@@ -238,6 +134,27 @@ function dispatchOsHandlerUrl(url: string): void {
 // routes them by absolute path — inside a registered folder or not).
 function isSelfLocatingPath(path: string): boolean {
   return isAbsoluteFilePath(path) || isHomeRelativePath(path)
+}
+
+/**
+ * Where a relative path a transcript names is anchored: the transcript's own
+ * working directory (`useTranscriptRoot`, the root its local images resolve
+ * against too) when it has one — a task's worktree, an assistant's working
+ * directory — else the active folder, as before. `null` when there is
+ * neither and the path cannot be opened.
+ */
+function useRelativeFileAnchor(): (path: string) => string | null {
+  const root = useTranscriptRoot()
+  const { activeFolder } = useActiveFolder()
+  const hasFolder = Boolean(activeFolder?.path)
+  return useCallback(
+    (path: string) => {
+      if (isSelfLocatingPath(path)) return path
+      if (root) return joinRootRel(root, path)
+      return hasFolder ? path : null
+    },
+    [hasFolder, root]
+  )
 }
 
 /**
@@ -288,24 +205,27 @@ function DirectLinkOpen({
 
 /**
  * Hook returning an async opener for a link or local-file uri: `file://` (and
- * bare local paths) open in the workspace file panel; http(s)/mailto/tel route
- * to the browser / OS handler. Used by the Streamdown link-safety modal and by
- * standalone clickable file affordances (e.g. user-message resource badges).
+ * bare local paths) open in the workspace file panel — or, where that panel is
+ * covered by a full-page route, in the transcript's own file viewer (see
+ * `useOpenFileTarget`); http(s)/mailto/tel route to the browser / OS handler.
+ * Used by the Streamdown link-safety modal and by standalone clickable file
+ * affordances (e.g. user-message resource badges).
  */
 export function useOpenLinkOrFile() {
   const t = useTranslations("Folder.chat.linkSafety")
-  const { activeFolder: folder } = useActiveFolder()
-  const folderPath = folder?.path
-  const { openFilePreview } = useWorkspaceActions()
+  const anchor = useRelativeFileAnchor()
+  const openFileTarget = useOpenFileTarget()
+  const openUrlTarget = useOpenUrlTarget()
 
   return useCallback(
     async (url: string) => {
       const localTarget = parseLocalFileTarget(url)
       if (localTarget) {
         // Absolute and ~ paths open with no folder context (works in chat
-        // mode too); only folder-relative paths still need an active
-        // folder to resolve against.
-        if (!isSelfLocatingPath(localTarget.path) && !folderPath) {
+        // mode too); only relative paths still need somewhere to resolve
+        // against.
+        const path = anchor(localTarget.path.replace(/^\.\/+/, ""))
+        if (path == null) {
           toast.error(t("errorCannotOpen"), {
             description: t("errorNoWorkspace"),
           })
@@ -313,9 +233,7 @@ export function useOpenLinkOrFile() {
         }
 
         try {
-          await openFilePreview(localTarget.path.replace(/^\.\/+/, ""), {
-            line: localTarget.line ?? undefined,
-          })
+          await openFileTarget(path, { line: localTarget.line })
         } catch (error) {
           toast.error(t("errorFailedOpen"), {
             description: toErrorMessage(error),
@@ -332,19 +250,19 @@ export function useOpenLinkOrFile() {
         return
       }
 
-      // Dispatch the CANONICAL form: a protocol-relative "//host/…" must
-      // reach the desktop opener as a concrete https URL — the opener
-      // capability only allows http(s), and raw "//…" would resolve
-      // against the webview's own scheme.
-      const openTarget = url.trim().startsWith("//")
-        ? `https:${url.trim()}`
-        : url
-
+      // http(s) and mailto/tel: the link decision (built-in browser, system
+      // browser, OS handler) runs and executes synchronously; the canonical
+      // form of a protocol-relative "//host/…" is produced in there.
       try {
-        if (OS_HANDLER_PROTOCOLS.has(protocol) && isWebOpenerEnvironment()) {
-          dispatchOsHandlerUrl(openTarget)
-        } else {
-          await openUrl(openTarget)
+        const action = openUrlTarget(url, {
+          source: "transcript",
+          modifier: consumeLinkGestureModifier(),
+        })
+        // A host blocked by a site rule is reported by the hook itself.
+        if (action.kind === "reject" && action.reason !== "blocked-host") {
+          toast.error(t("errorFailedLink"), {
+            description: t("errorUnsupportedLinkProtocol"),
+          })
         }
       } catch (error) {
         toast.error(t("errorFailedLink"), {
@@ -352,7 +270,7 @@ export function useOpenLinkOrFile() {
         })
       }
     },
-    [folderPath, openFilePreview, t]
+    [anchor, openFileTarget, openUrlTarget, t]
   )
 }
 
@@ -394,7 +312,9 @@ function resolveToolFilePath(rawPath: string): string | null {
 }
 
 /**
- * Clickable file-path label that routes the file into the workspace file panel.
+ * Clickable file-path label that routes the file into the workspace file panel
+ * — or the transcript's own file viewer when that panel is covered by a
+ * full-page route (see `useOpenFileTarget`).
  */
 export function FilePathLink({
   filePath,
@@ -410,9 +330,8 @@ export function FilePathLink({
   children: ReactNode
 }) {
   const t = useTranslations("Folder.chat.linkSafety")
-  const { activeFolder: folder } = useActiveFolder()
-  const folderPath = folder?.path ?? null
-  const { openFilePreview } = useWorkspaceActions()
+  const anchor = useRelativeFileAnchor()
+  const openFileTarget = useOpenFileTarget()
   // `opening` drives the visual busy state. `openingRef` is the synchronous
   // gate that survives rapid double-fires within a single event tick —
   // React batches the `setOpening(true)` commit, so relying purely on the
@@ -423,11 +342,12 @@ export function FilePathLink({
 
   const handleOpen = useCallback(() => {
     if (openingRef.current) return
-    const target = resolveToolFilePath(filePath)
-    if (!target) return
-    // Only folder-relative paths need an active folder; absolute and ~
+    const resolved = resolveToolFilePath(filePath)
+    if (!resolved) return
+    // Only relative paths need somewhere to resolve against; absolute and ~
     // paths are self-locating.
-    if (!isSelfLocatingPath(target) && !folderPath) {
+    const target = anchor(resolved)
+    if (target == null) {
       toast.error(t("errorCannotOpen"), {
         description: t("errorNoWorkspace"),
       })
@@ -436,9 +356,7 @@ export function FilePathLink({
 
     openingRef.current = true
     setOpening(true)
-    void openFilePreview(target, {
-      line: line ?? undefined,
-    })
+    void openFileTarget(target, { line })
       .catch((error) => {
         toast.error(t("errorFailedOpen"), {
           description: toErrorMessage(error),
@@ -448,7 +366,7 @@ export function FilePathLink({
         openingRef.current = false
         setOpening(false)
       })
-  }, [filePath, folderPath, line, openFilePreview, t])
+  }, [anchor, filePath, line, openFileTarget, t])
 
   return (
     <span className={cn("block min-w-0", className)}>

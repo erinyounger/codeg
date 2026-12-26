@@ -37,13 +37,18 @@ pub const PET_SESSIONS_EVENT: &str = "pet://sessions";
 /// ACP events that can change the active-session set (membership, status, or a
 /// pending permission). High-volume content/tool/thinking deltas are ignored
 /// so the aggregator only wakes on lifecycle transitions.
-fn is_sessions_relevant(payload: &AcpEvent) -> bool {
+pub(crate) fn is_sessions_relevant(payload: &AcpEvent) -> bool {
     matches!(
         payload,
         AcpEvent::StatusChanged { .. }
             | AcpEvent::Error { .. }
             | AcpEvent::PermissionRequest { .. }
             | AcpEvent::PermissionResolved { .. }
+            // A question or plan approval waits on the user too (18 #2).
+            | AcpEvent::QuestionRequest { .. }
+            | AcpEvent::QuestionResolved { .. }
+            | AcpEvent::PlanApprovalRequest { .. }
+            | AcpEvent::PlanApprovalResolved { .. }
             | AcpEvent::TurnComplete { .. }
             | AcpEvent::ConversationLinked { .. }
             | AcpEvent::ConversationStatusChanged { .. }
@@ -153,20 +158,43 @@ mod tests {
                 message: "x".into(),
                 agent_type: "claude_code".into(),
                 code: None,
+                details: None,
                 terminal: true,
             },
             AcpEvent::PermissionRequest {
                 request_id: "r1".into(),
                 tool_call: serde_json::json!({}),
                 options: vec![],
+                queued: 0,
             },
             AcpEvent::PermissionResolved {
                 request_id: "r1".into(),
+                option_id: None,
+                origin: None,
             },
             AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
+            },
+            // A question or plan approval changes who waits (18 #2).
+            AcpEvent::QuestionRequest {
+                question_id: "q1".into(),
+                questions: vec![],
+            },
+            AcpEvent::QuestionResolved {
+                question_id: "q1".into(),
+                resolution: None,
+            },
+            AcpEvent::PlanApprovalRequest {
+                approval_id: "a1".into(),
+                tool_call_id: "t1".into(),
+                plan_markdown: "# Plan".into(),
+            },
+            AcpEvent::PlanApprovalResolved {
+                approval_id: "a1".into(),
+                resolution: None,
             },
         ];
         for ev in &accepted {

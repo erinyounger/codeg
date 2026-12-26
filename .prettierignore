@@ -7,3 +7,7 @@ src-tauri/resources/opencode/models-dev.json
 src-tauri/resources/codex/bundled-catalog.json
 docs/
 pnpm-lock.yaml
+browser-agent/vendor/
+src-tauri/crates/codeg-protocol/src/browser/js/
+src-tauri/apps/codeg-relay/shell/
+relay-shell/test-vectors/

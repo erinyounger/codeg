@@ -85,6 +85,8 @@ vi.mock("@/contexts/acp-connections-context", async () => {
         }
       },
       getConnection: () => mockChildConnection,
+      getConnectPending: () => undefined,
+      getConnectError: () => undefined,
       getActiveKey: () => null,
       subscribeActiveKey: () => () => {},
     }),
@@ -176,6 +178,12 @@ vi.mock("@/components/message/message-list-view", () => ({
           ? "null"
           : String(props.connStatus)
       }
+      data-agent-type={String(props.agentType)}
+      data-available-commands={
+        props.availableCommands === undefined
+          ? "undefined"
+          : JSON.stringify(props.availableCommands)
+      }
     />
   ),
 }))
@@ -197,32 +205,44 @@ function makeConnState(overrides: Partial<ConnectionState>): ConnectionState {
     status: "connected",
     promptCapabilities: { image: false, audio: false, embedded_context: false },
     supportsFork: false,
+    supportsRewind: false,
     selectorsReady: true,
     sessionId: null,
     modes: null,
     configOptions: null,
     availableCommands: null,
     usage: null,
+    promptSuggestion: null,
+    remoteControl: null,
     liveMessage: null,
     pendingPermission: null,
     pendingQuestion: null,
     pendingAskQuestion: null,
     pendingPlanApproval: null,
     claudeApiRetry: null,
+    sessionFailures: [],
+    toolApprovals: {},
+    asyncTasks: [],
     error: null,
+    errorLevel: "error",
     loadError: null,
+    loadErrorCommand: null,
     lastAppliedSeq: 0,
     isDelegationChild: true,
     parentToolUseId: "pt-1",
     parentConnectionId: "p1",
     isViewer: false,
     pendingUserMessage: null,
+    steeredMessageIds: [],
     configStale: false,
     configStaleKind: null,
     configStaleDismissed: false,
     backgroundOutstanding: 0,
-    backgroundSettleSyncingSince: null,
+    backgroundTasks: [],
+    delegatedChildren: [],
     outOfTurnToolCalls: null,
+    hasPrompted: false,
+    cancelledTurn: null,
     ...overrides,
   }
 }
@@ -259,7 +279,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     expect(screen.queryByTestId("message-list-view")).not.toBeInTheDocument()
@@ -281,7 +306,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     const dialog = screen.getByTestId("permission-dialog")
@@ -299,7 +329,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     expect(screen.queryByTestId("permission-dialog")).not.toBeInTheDocument()
@@ -319,7 +354,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     const card = screen.getByTestId("ask-question-card")
@@ -342,7 +382,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     expect(screen.queryByTestId("ask-question-card")).not.toBeInTheDocument()
@@ -362,7 +407,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     expect(screen.queryByTestId("ask-question-card")).not.toBeInTheDocument()
@@ -382,7 +432,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId={null}
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     expect(screen.queryByTestId("ask-question-card")).not.toBeInTheDocument()
@@ -396,7 +451,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     const list = screen.getByTestId("message-list-view")
@@ -409,6 +469,69 @@ describe("SubAgentSessionDialog", () => {
     // isActive=false marks this as a passive embed, not the live active panel.
     expect(list).toHaveAttribute("data-is-active", "false")
     expect(list).toHaveAttribute("data-conversation-id", "99")
+  })
+
+  it("names the viewed connection's agent to the transcript when the host does not know it", () => {
+    // Its commands, and what it last advertised in this folder, are that
+    // agent's: a Claude default would badge another agent's record.
+    mockChildConnection = makeConnState({ agentType: "codex" })
+    renderWithIntl(
+      <SubAgentSessionDialog
+        open
+        onOpenChange={() => {}}
+        childConversationId={99}
+        childConnectionId="c1"
+        identity={{
+          agentType: null,
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
+      />
+    )
+    const list = screen.getByTestId("message-list-view")
+    expect(list).toHaveAttribute("data-agent-type", "codex")
+    expect(list).toHaveAttribute("data-available-commands", "null")
+  })
+
+  it("badges no command at all when no agent is known, rather than a default's", () => {
+    renderWithIntl(
+      <SubAgentSessionDialog
+        open
+        onOpenChange={() => {}}
+        childConversationId={99}
+        childConnectionId={null}
+        identity={{
+          agentType: null,
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
+      />
+    )
+    const list = screen.getByTestId("message-list-view")
+    expect(list).toHaveAttribute("data-agent-type", "claude_code")
+    expect(list).toHaveAttribute("data-available-commands", "[]")
+  })
+
+  it("leaves a known agent's list unknown without a connection, so its remembered one stands in", () => {
+    renderWithIntl(
+      <SubAgentSessionDialog
+        open
+        onOpenChange={() => {}}
+        childConversationId={99}
+        childConnectionId={null}
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
+      />
+    )
+    const list = screen.getByTestId("message-list-view")
+    expect(list).toHaveAttribute("data-agent-type", "codex")
+    expect(list).toHaveAttribute("data-available-commands", "undefined")
   })
 
   it("bridges conn.liveMessage to setLiveMessage while open and clears the runtime session on close", () => {
@@ -428,7 +551,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     // First mount forwards the current liveMessage with isLive=true so the
@@ -450,7 +578,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     // The dialog always marks the session so the render-time projection can
@@ -467,7 +600,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
         kickoffTask="check the failing tests"
       />
     )
@@ -497,7 +635,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     // The mount-time fetch must use preserveLive:true so an in-flight or
@@ -522,7 +665,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     // Ignore the mount-time preserveLive fetch; this asserts the settle edge.
@@ -556,7 +704,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     expect(mockCompleteTurn).not.toHaveBeenCalled()
@@ -590,7 +743,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     // The retained reply is bridged as live (bypassing the reconnect-replay
@@ -613,7 +771,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     expect(mockCompleteTurn).not.toHaveBeenCalled()
@@ -633,7 +796,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     // No backfill while still streaming — only after the turn settles.
@@ -664,7 +832,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     // The adopt path promotes the retained reply, so its stats must backfill too.
@@ -685,7 +858,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     mockChildConnection = makeConnState({ status: "connected", liveMessage })
@@ -715,7 +893,12 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     expect(mockSetLiveMessage).not.toHaveBeenCalled()
@@ -729,13 +912,38 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={() => {}}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
     expect(
       screen.queryByText("check the failing tests")
     ).not.toBeInTheDocument()
     expect(screen.queryByText("Read-only")).not.toBeInTheDocument()
+  })
+
+  it("titles the drawer with the assistant the task ran as", () => {
+    renderWithIntl(
+      <SubAgentSessionDialog
+        open
+        onOpenChange={() => {}}
+        childConversationId={99}
+        childConnectionId="c1"
+        identity={{
+          agentType: "codex",
+          assistantId: 3,
+          assistantName: "Reviewer",
+          botUid: null,
+        }}
+      />
+    )
+    // Not in the store: the name the delegation carried, then its agent.
+    expect(screen.getByText("Reviewer")).toBeInTheDocument()
+    expect(screen.getByText("· Codex")).toBeInTheDocument()
   })
 
   it("forces a fresh refetchDetail on every settled open so an in-flight fetch from a previous (now-closed) dialog can't surface stale state", () => {
@@ -747,7 +955,12 @@ describe("SubAgentSessionDialog", () => {
       onOpenChange: () => {},
       childConversationId: 99,
       childConnectionId: "c1",
-      agentType: "codex" as const,
+      identity: {
+        agentType: "codex" as const,
+        assistantId: null,
+        assistantName: null,
+        botUid: null,
+      },
     }
     const { unmount } = renderWithIntl(<SubAgentSessionDialog {...props} />)
     expect(mockRefetchDetail).toHaveBeenCalledWith(99, { preserveLive: true })
@@ -771,7 +984,7 @@ describe("SubAgentSessionDialog", () => {
     })
   })
 
-  it("invokes onOpenChange when the user closes the dialog via the close button", () => {
+  it("invokes onOpenChange when the user closes the viewer via the close button", () => {
     const onOpenChange = vi.fn()
     renderWithIntl(
       <SubAgentSessionDialog
@@ -779,13 +992,65 @@ describe("SubAgentSessionDialog", () => {
         onOpenChange={onOpenChange}
         childConversationId={99}
         childConnectionId="c1"
-        agentType="codex"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
       />
     )
-    // Radix Dialog's built-in close button is rendered with an accessible
+    // The Drawer's built-in close button is rendered with an accessible
     // "Close" label; clicking it should drive onOpenChange(false).
     const closeButton = screen.getByRole("button", { name: /close/i })
     fireEvent.click(closeButton)
+    // Base UI hands the reason along as a second argument (Radix passed the
+    // bare boolean). Asserted rather than waved past with `anything()`: the
+    // drawer wrapper CANCELS ambient dismissals that were really meant for a
+    // layer above it, so "the close button closes" is only proven by a close
+    // that arrives as `close-press` — never as an outside press or Escape.
+    expect(onOpenChange).toHaveBeenCalledWith(
+      false,
+      expect.objectContaining({ reason: "close-press" })
+    )
+  })
+
+  it("closes on a browser back instead of letting it leave the page", async () => {
+    // Start on an unmarked entry: earlier cases leave the drawer's entries
+    // behind, and the open below would take a marked one over.
+    window.history.replaceState(null, "")
+    const onOpenChange = vi.fn()
+    renderWithIntl(
+      <SubAgentSessionDialog
+        open
+        onOpenChange={onOpenChange}
+        childConversationId={99}
+        childConnectionId="c1"
+        identity={{
+          agentType: "codex",
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
+        }}
+      />
+    )
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        // Bounded: without an entry of its own the back has nowhere to go
+        // and no popstate ever arrives.
+        const timer = setTimeout(resolve, 500)
+        window.addEventListener(
+          "popstate",
+          () => {
+            clearTimeout(timer)
+            resolve()
+          },
+          { once: true }
+        )
+        window.history.back()
+      })
+    })
+    expect(onOpenChange).toHaveBeenCalledTimes(1)
     expect(onOpenChange).toHaveBeenCalledWith(false)
   })
 })

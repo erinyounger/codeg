@@ -5,6 +5,7 @@ import {
   buildOwnerHeaderIndex,
   buildRows,
   computeStickyState,
+  conversationRowTimestamp,
   flatIndexOfConversation,
   folderHeaderFlatIndices,
   formatRelative,
@@ -13,11 +14,16 @@ import {
   mergeChildrenById,
   nextHeaderAfter,
   pointerYToTargetIndex,
+  RECENT_PAGE_SIZE,
   reuseSelected,
   reuseSet,
   selectChatConversationsWithReuse,
   selectPinnedWithReuse,
+  classifyRecentConversation,
+  selectRecentConversationsWithReuse,
   worktreeChildrenByParent,
+  worktreeHeaderAlias,
+  type ConversationRow,
   type SidebarRow,
 } from "./sidebar-conversation-grouping"
 
@@ -83,6 +89,142 @@ describe("formatRelative", () => {
     const iso = new Date(now - 59 * MINUTE).toISOString()
     expect(formatRelative(iso, now)).toBe("59m")
     expect(formatRelative(iso, now + MINUTE)).toBe("1h")
+  })
+})
+
+describe("conversationRowTimestamp", () => {
+  // Created long ago, touched recently: the two stamps disagree, so every
+  // assertion pins which one a row's label reads.
+  const created = new Date(1_000).toISOString()
+  const updated = new Date(9_000_000).toISOString()
+  const parent = conv(1, 10, {
+    child_count: 1,
+    created_at: created,
+    updated_at: updated,
+  })
+  const kid = conv(2, 10, {
+    parent_id: 1,
+    created_at: created,
+    updated_at: updated,
+  })
+  // The parent is listed under its folder and in Recent, expanded both times,
+  // so each conversation comes out twice: its canonical row, then its Recent
+  // copy.
+  const rows = buildRows({
+    pinned: [],
+    pinnedExpanded: true,
+    orderedFolderIds: [10],
+    byFolder: new Map([[10, [parent]]]),
+    folderExpanded: { 10: true },
+    folderTotalCounts: new Map([[10, 1]]),
+    foldersExpanded: true,
+    chatConversations: [],
+    chatsExpanded: true,
+    recentConversations: [parent],
+    showRecent: true,
+    conversationExpanded: new Set([1]),
+    childrenByParent: new Map([[1, [kid]]]),
+  }).filter((r): r is ConversationRow => r.kind === "conversation")
+  const parents = rows.filter((r) => r.conversation.id === 1)
+  const kids = rows.filter((r) => r.conversation.id === 2)
+
+  it("reads the last activity on Recent's own rows, whatever the sort mode", () => {
+    expect(parents.map((r) => r.recent ?? false)).toEqual([false, true])
+    expect(conversationRowTimestamp(parents[1], "created")).toBe(updated)
+    expect(conversationRowTimestamp(parents[1], "updated")).toBe(updated)
+  })
+
+  it("follows the sort mode under the folder", () => {
+    expect(conversationRowTimestamp(parents[0], "created")).toBe(created)
+    expect(conversationRowTimestamp(parents[0], "updated")).toBe(updated)
+  })
+
+  it("reads the creation time on sub-sessions, which are sorted by it", () => {
+    // Creation-ordered under every parent and in either sort mode, so neither
+    // the activity stamp a Recent parent reads nor an activity sort moves
+    // their label off it, and the Recent copy matches its twin.
+    // Under the folder the parent is one level in (depth 1), so its kid is at
+    // depth 2; Recent lists the parent at depth 0, its kid at depth 1.
+    expect(kids.map((r) => [r.depth, r.recent ?? false])).toEqual([
+      [2, false],
+      [1, true],
+    ])
+    expect(kids.map((r) => conversationRowTimestamp(r, "created"))).toEqual([
+      created,
+      created,
+    ])
+    expect(kids.map((r) => conversationRowTimestamp(r, "updated"))).toEqual([
+      created,
+      created,
+    ])
+  })
+
+  it("tells a sub-session apart by its parent, not by its indent", () => {
+    // Under Show worktrees a repo's own rows and its worktree's rows both sit
+    // at depth 2 (one under their depth-1 sub-group header), yet they are
+    // top-level conversations sorted by `sortMode`.
+    const rootConv = conv(5, 10, { created_at: created, updated_at: updated })
+    const wtConv = conv(6, 11, { created_at: created, updated_at: updated })
+    const nested = buildRows({
+      pinned: [],
+      pinnedExpanded: true,
+      orderedFolderIds: [10],
+      byFolder: new Map([
+        [10, [rootConv]],
+        [11, [wtConv]],
+      ]),
+      folderExpanded: {},
+      folderTotalCounts: new Map([
+        [10, 1],
+        [11, 1],
+      ]),
+      foldersExpanded: true,
+      chatConversations: [],
+      chatsExpanded: true,
+      containerChildren: new Map([[10, [11]]]),
+    }).filter((r): r is ConversationRow => r.kind === "conversation")
+    expect(nested.map((r) => [r.conversation.id, r.depth])).toEqual([
+      [5, 2],
+      [6, 2],
+    ])
+    expect(nested.map((r) => conversationRowTimestamp(r, "updated"))).toEqual([
+      updated,
+      updated,
+    ])
+  })
+
+  it("reads the last activity on Chat rows, which are sorted by it", () => {
+    const chat = conv(3, 99, {
+      kind: "chat",
+      created_at: created,
+      updated_at: updated,
+    })
+    // Pinned chats leave the Chat bucket for Pinned, which is ordered by pin
+    // time, so they keep the sort mode's stamp like every other pinned row.
+    const pinnedChat = conv(4, 99, {
+      kind: "chat",
+      created_at: created,
+      updated_at: updated,
+      pinned_at: updated,
+    })
+    const chatRows = buildRows({
+      pinned: [pinnedChat],
+      pinnedExpanded: true,
+      orderedFolderIds: [],
+      byFolder: new Map(),
+      folderExpanded: {},
+      folderTotalCounts: new Map(),
+      foldersExpanded: true,
+      chatConversations: [chat],
+      chatsExpanded: true,
+    }).filter((r): r is ConversationRow => r.kind === "conversation")
+    expect(chatRows.map((r) => r.conversation.id)).toEqual([4, 3])
+    expect(chatRows.map((r) => conversationRowTimestamp(r, "created"))).toEqual(
+      [created, updated]
+    )
+    expect(chatRows.map((r) => conversationRowTimestamp(r, "updated"))).toEqual(
+      [updated, updated]
+    )
   })
 })
 
@@ -244,6 +386,30 @@ describe("worktreeChildrenByParent", () => {
   })
 })
 
+describe("worktreeHeaderAlias", () => {
+  it("prefers the alias — where the seeded branch name lands", () => {
+    expect(worktreeHeaderAlias("task/49", "task/49")).toBe("task/49")
+  })
+
+  it("lets a renamed worktree win over its branch", () => {
+    expect(worktreeHeaderAlias("Payment rewrite", "task/49")).toBe(
+      "Payment rewrite"
+    )
+  })
+
+  it("falls back to the branch", () => {
+    expect(worktreeHeaderAlias(null, "task/49")).toBe("task/49")
+  })
+
+  it("gives up rather than inventing one, leaving the bare directory name", () => {
+    expect(worktreeHeaderAlias(null, null)).toBeNull()
+    // Blank-but-present values (a cleared alias round-tripping as "") must not
+    // win the chain and render `[ … ]` against an empty label.
+    expect(worktreeHeaderAlias("  ", "  ")).toBeNull()
+    expect(worktreeHeaderAlias(undefined, undefined)).toBeNull()
+  })
+})
+
 describe("reuseSet", () => {
   it("returns the previous set when membership is unchanged", () => {
     const prev = new Set(["a:1", "b:2"])
@@ -283,6 +449,11 @@ describe("reuseSelected", () => {
     expect(reuseSelected(null, prev)).toBe(prev)
   })
 })
+
+/** The section headers a row list emits, top to bottom. */
+function sectionSequence(rows: readonly SidebarRow[]): string[] {
+  return rows.flatMap((r) => (r.kind === "section" ? [r.section] : []))
+}
 
 describe("buildRows", () => {
   const foldersHeader = (count: number) =>
@@ -390,7 +561,8 @@ describe("buildRows", () => {
       foldersHeader(2),
       { kind: "folder", folderId: 20 },
       { kind: "folder", folderId: 10 },
-      { kind: "conversation", conversation: byFolder.get(10)![0], depth: 0 },
+      // One level under the folder header, like a delegation child.
+      { kind: "conversation", conversation: byFolder.get(10)![0], depth: 1 },
     ])
   })
 
@@ -527,7 +699,7 @@ describe("buildRows", () => {
     )
   })
 
-  it("places Chat above Folders when sectionOrder is chats-first, keeping Pinned on top", () => {
+  it("follows sectionOrder for Folders/Chat/Recent, keeping Pinned on top", () => {
     const p1 = conv(1, 10, { pinned_at: new Date(2000).toISOString() })
     const rows = buildRows({
       pinned: [p1],
@@ -539,24 +711,20 @@ describe("buildRows", () => {
       foldersExpanded: true,
       chatConversations: [conv(3, 99)],
       chatsExpanded: true,
-      sectionOrder: "chats-first",
+      recentConversations: [conv(2, 10)],
+      showRecent: true,
+      sectionOrder: ["recent", "chats", "folders"],
     })
-    const pinnedIdx = rows.findIndex(
-      (r) => r.kind === "section" && r.section === "pinned"
-    )
-    const chatsIdx = rows.findIndex(
-      (r) => r.kind === "section" && r.section === "chats"
-    )
-    const foldersIdx = rows.findIndex(
-      (r) => r.kind === "section" && r.section === "folders"
-    )
-    // Pinned stays at the very top; Folders and Chat are swapped.
-    expect(pinnedIdx).toBe(0)
-    expect(chatsIdx).toBeGreaterThan(pinnedIdx)
-    expect(foldersIdx).toBeGreaterThan(chatsIdx)
+    // Pinned stays at the very top; the other three follow the given order.
+    expect(sectionSequence(rows)).toEqual([
+      "pinned",
+      "recent",
+      "chats",
+      "folders",
+    ])
   })
 
-  it("places Folders above Chat when sectionOrder is folders-first (the default)", () => {
+  it("places Folders above Chat by default, with no Recent section at all", () => {
     const args = {
       pinned: [] as DbConversationSummary[],
       pinnedExpanded: true,
@@ -568,23 +736,34 @@ describe("buildRows", () => {
       chatConversations: [conv(2, 99)],
       chatsExpanded: true,
     }
-    const order = (rows: SidebarRow[]) => {
-      const f = rows.findIndex(
-        (r) => r.kind === "section" && r.section === "folders"
+    // The explicit default order and the omitted one agree — and neither emits
+    // a Recent section, since `showRecent` is off unless a caller opts in.
+    expect(sectionSequence(buildRows(args))).toEqual(["folders", "chats"])
+    expect(
+      sectionSequence(
+        buildRows({ ...args, sectionOrder: ["folders", "chats", "recent"] })
       )
-      const c = rows.findIndex(
-        (r) => r.kind === "section" && r.section === "chats"
-      )
-      return { f, c }
-    }
-    // Explicit folders-first and the omitted default agree: Folders before Chat.
-    const explicit = order(
-      buildRows({ ...args, sectionOrder: "folders-first" })
-    )
-    const omitted = order(buildRows(args))
-    expect(explicit.f).toBeGreaterThanOrEqual(0)
-    expect(explicit.c).toBeGreaterThan(explicit.f)
-    expect(omitted.c).toBeGreaterThan(omitted.f)
+    ).toEqual(["folders", "chats"])
+  })
+
+  it("normalizes a partial or repeated sectionOrder into a full permutation", () => {
+    const rows = buildRows({
+      pinned: [],
+      pinnedExpanded: true,
+      orderedFolderIds: [10],
+      byFolder: new Map([[10, [conv(1, 10)]]]),
+      folderExpanded: { 10: true },
+      folderTotalCounts: new Map([[10, 1]]),
+      foldersExpanded: true,
+      chatConversations: [],
+      chatsExpanded: true,
+      recentConversations: [conv(1, 10)],
+      showRecent: true,
+      // Repeated entry + a missing section: "recent" is emitted once, up front,
+      // and the omitted sections fall in behind it in default order.
+      sectionOrder: ["recent", "recent"],
+    })
+    expect(sectionSequence(rows)).toEqual(["recent", "folders", "chats"])
   })
 
   it("always emits the Chat section, with an empty hint when there are no chat conversations", () => {
@@ -699,9 +878,9 @@ describe("buildRows", () => {
       childrenByParent: new Map([[1, [childA, childB]]]),
     })
     expect(rows.filter((r) => r.kind === "conversation")).toEqual([
-      { kind: "conversation", conversation: parent, depth: 0 },
-      { kind: "conversation", conversation: childA, depth: 1 },
-      { kind: "conversation", conversation: childB, depth: 1 },
+      { kind: "conversation", conversation: parent, depth: 1 },
+      { kind: "conversation", conversation: childA, depth: 2 },
+      { kind: "conversation", conversation: childB, depth: 2 },
     ])
   })
 
@@ -722,7 +901,7 @@ describe("buildRows", () => {
       childrenByParent: new Map([[1, [childA]]]),
     })
     expect(rows.filter((r) => r.kind === "conversation")).toEqual([
-      { kind: "conversation", conversation: parent, depth: 0 },
+      { kind: "conversation", conversation: parent, depth: 1 },
     ])
   })
 
@@ -744,7 +923,7 @@ describe("buildRows", () => {
     expect(rows).toContainEqual({
       kind: "subsession-loading",
       parentId: 1,
-      depth: 1,
+      depth: 2,
     })
   })
 
@@ -765,7 +944,7 @@ describe("buildRows", () => {
     })
     expect(rows.some((r) => r.kind === "subsession-loading")).toBe(false)
     expect(rows.filter((r) => r.kind === "conversation")).toEqual([
-      { kind: "conversation", conversation: parent, depth: 0 },
+      { kind: "conversation", conversation: parent, depth: 1 },
     ])
   })
 
@@ -790,9 +969,9 @@ describe("buildRows", () => {
       ]),
     })
     expect(rows.filter((r) => r.kind === "conversation")).toEqual([
-      { kind: "conversation", conversation: parent, depth: 0 },
-      { kind: "conversation", conversation: child, depth: 1 },
-      { kind: "conversation", conversation: grandchild, depth: 2 },
+      { kind: "conversation", conversation: parent, depth: 1 },
+      { kind: "conversation", conversation: child, depth: 2 },
+      { kind: "conversation", conversation: grandchild, depth: 3 },
     ])
   })
 
@@ -837,7 +1016,292 @@ describe("buildRows", () => {
     expect(rows).toContainEqual({
       kind: "subsession-loading",
       parentId: 1,
-      depth: 1,
+      depth: 2,
+    })
+  })
+})
+
+describe("buildRows — the personal assistants", () => {
+  const base = {
+    pinned: [],
+    pinnedExpanded: true,
+    orderedFolderIds: [10],
+    byFolder: new Map([[10, [conv(1, 10)]]]),
+    folderExpanded: { 10: true },
+    folderTotalCounts: new Map([[10, 1]]),
+    foldersExpanded: true,
+    chatConversations: [],
+    chatsExpanded: true,
+  }
+
+  it("draws their section first, its one row of them under its header, above the folders", () => {
+    const rows = buildRows({
+      ...base,
+      assistants: { expanded: true, count: 3 },
+    })
+    expect(rows[0]).toEqual({
+      kind: "section",
+      section: "assistants",
+      expanded: true,
+      count: 3,
+    })
+    expect(rows[1]).toEqual({ kind: "assistants" })
+    expect(rows[2]).toMatchObject({ kind: "section", section: "folders" })
+  })
+
+  it("keeps only the header of a folded section, and follows the order the owner set", () => {
+    const rows = buildRows({
+      ...base,
+      assistants: { expanded: false, count: 3 },
+      sectionOrder: ["folders", "chats", "assistants", "recent"],
+    })
+    const heads = rows
+      .filter((r) => r.kind === "section")
+      .map((r) => (r.kind === "section" ? r.section : null))
+    expect(heads).toEqual(["folders", "chats", "assistants"])
+    expect(rows.some((r) => r.kind === "assistants")).toBe(false)
+  })
+
+  it("draws none without them (the row model from before)", () => {
+    const rows = buildRows(base)
+    expect(
+      rows.some(
+        (r) =>
+          r.kind === "assistants" ||
+          (r.kind === "section" && r.section === "assistants")
+      )
+    ).toBe(false)
+  })
+})
+
+describe("buildRows — Recent section", () => {
+  const baseArgs = {
+    pinned: [] as DbConversationSummary[],
+    pinnedExpanded: true,
+    orderedFolderIds: [10],
+    byFolder: new Map([[10, [conv(1, 10)]]]),
+    folderExpanded: { 10: true },
+    folderTotalCounts: new Map([[10, 1]]),
+    foldersExpanded: true,
+    chatConversations: [] as DbConversationSummary[],
+    chatsExpanded: true,
+  }
+
+  it("emits no rows at all — not even a header — when showRecent is off", () => {
+    const rows = buildRows({
+      ...baseArgs,
+      recentConversations: [conv(1, 10)],
+      showRecent: false,
+    })
+    expect(sectionSequence(rows)).toEqual(["folders", "chats"])
+    expect(rows.some((r) => r.kind === "recent-empty")).toBe(false)
+  })
+
+  it("tags its conversation rows `recent` so they don't collide with their twins", () => {
+    const c1 = conv(1, 10)
+    const rows = buildRows({
+      ...baseArgs,
+      recentConversations: [c1],
+      showRecent: true,
+    })
+    const matches = rows.filter(
+      (r) => r.kind === "conversation" && r.conversation.id === 1
+    )
+    // The same conversation appears twice: once under its folder (untagged),
+    // once in Recent (tagged).
+    expect(matches).toEqual([
+      { kind: "conversation", conversation: c1, depth: 1 },
+      { kind: "conversation", conversation: c1, depth: 0, recent: true },
+    ])
+  })
+
+  it("tags a Recent parent's lazy-load placeholder and subtree too", () => {
+    const parent = conv(1, 10, { child_count: 1 })
+    const kid = conv(2, 10)
+    const rows = buildRows({
+      ...baseArgs,
+      byFolder: new Map([[10, [parent]]]),
+      recentConversations: [parent],
+      showRecent: true,
+      conversationExpanded: new Set([1]),
+      childrenByParent: new Map([[1, [kid]]]),
+    })
+    // Child rows inherit the flag, otherwise the folder copy and the Recent
+    // copy of the same child would share a React key.
+    expect(
+      rows.filter((r) => r.kind === "conversation" && r.conversation.id === 2)
+    ).toEqual([
+      { kind: "conversation", conversation: kid, depth: 2 },
+      { kind: "conversation", conversation: kid, depth: 1, recent: true },
+    ])
+
+    const loadingRows = buildRows({
+      ...baseArgs,
+      byFolder: new Map([[10, [parent]]]),
+      recentConversations: [parent],
+      showRecent: true,
+      conversationExpanded: new Set([1]),
+      childrenByParent: new Map([[1, []]]),
+      childrenLoading: new Set([1]),
+    }).filter((r) => r.kind === "subsession-loading")
+    expect(loadingRows).toEqual([
+      { kind: "subsession-loading", parentId: 1, depth: 2 },
+      { kind: "subsession-loading", parentId: 1, depth: 1, recent: true },
+    ])
+  })
+
+  it("emits an empty hint when shown with nothing in it", () => {
+    const rows = buildRows({
+      ...baseArgs,
+      recentConversations: [],
+      showRecent: true,
+    })
+    expect(rows).toContainEqual({ kind: "recent-empty" })
+  })
+
+  it("emits only its header while collapsed", () => {
+    const rows = buildRows({
+      ...baseArgs,
+      recentConversations: [conv(1, 10)],
+      recentExpanded: false,
+      showRecent: true,
+    })
+    expect(rows).toContainEqual({
+      kind: "section",
+      section: "recent",
+      expanded: false,
+      count: 1,
+    })
+    expect(rows.filter((r) => r.kind === "conversation" && r.recent)).toEqual(
+      []
+    )
+  })
+
+  describe("paging", () => {
+    const many = Array.from({ length: 5 }, (_, i) => conv(i + 1, 10))
+
+    it("stops at recentLimit and appends a show-more row with the remainder", () => {
+      const rows = buildRows({
+        ...baseArgs,
+        byFolder: new Map([[10, many]]),
+        folderTotalCounts: new Map([[10, many.length]]),
+        recentConversations: many,
+        showRecent: true,
+        recentLimit: 2,
+      })
+      expect(
+        rows.filter((r) => r.kind === "conversation" && r.recent).length
+      ).toBe(2)
+      expect(rows).toContainEqual({ kind: "recent-more", remaining: 3 })
+      // The header keeps reporting the TOTAL, not the visible slice.
+      expect(rows).toContainEqual({
+        kind: "section",
+        section: "recent",
+        expanded: true,
+        count: 5,
+      })
+    })
+
+    it("omits the show-more row once the limit covers everything", () => {
+      const rows = buildRows({
+        ...baseArgs,
+        byFolder: new Map([[10, many]]),
+        folderTotalCounts: new Map([[10, many.length]]),
+        recentConversations: many,
+        showRecent: true,
+        recentLimit: 5,
+      })
+      expect(rows.some((r) => r.kind === "recent-more")).toBe(false)
+    })
+
+    it("emits every conversation when no limit is given", () => {
+      const rows = buildRows({
+        ...baseArgs,
+        byFolder: new Map([[10, many]]),
+        folderTotalCounts: new Map([[10, many.length]]),
+        recentConversations: many,
+        showRecent: true,
+      })
+      expect(
+        rows.filter((r) => r.kind === "conversation" && r.recent).length
+      ).toBe(5)
+      expect(rows.some((r) => r.kind === "recent-more")).toBe(false)
+    })
+
+    it("does not page a collapsed section", () => {
+      const rows = buildRows({
+        ...baseArgs,
+        byFolder: new Map([[10, many]]),
+        folderTotalCounts: new Map([[10, many.length]]),
+        recentConversations: many,
+        recentExpanded: false,
+        showRecent: true,
+        recentLimit: 2,
+      })
+      expect(rows.some((r) => r.kind === "recent-more")).toBe(false)
+    })
+
+    describe("resetting", () => {
+      // Enough to page twice over: one full first page, plus a second one.
+      const lots = Array.from({ length: RECENT_PAGE_SIZE + 4 }, (_, i) =>
+        conv(i + 1, 10)
+      )
+      const pagedArgs = {
+        ...baseArgs,
+        byFolder: new Map([[10, lots]]),
+        folderTotalCounts: new Map([[10, lots.length]]),
+        recentConversations: lots,
+        showRecent: true,
+      }
+
+      it("leaves the first page un-resettable", () => {
+        const rows = buildRows({ ...pagedArgs, recentLimit: RECENT_PAGE_SIZE })
+        // Exact equality: nothing to fold back yet, so no `canReset` at all.
+        expect(rows).toContainEqual({ kind: "recent-more", remaining: 4 })
+      })
+
+      it("marks the footer resettable once past the first page", () => {
+        const rows = buildRows({
+          ...pagedArgs,
+          recentLimit: RECENT_PAGE_SIZE + 2,
+        })
+        expect(rows).toContainEqual({
+          kind: "recent-more",
+          remaining: 2,
+          canReset: true,
+        })
+      })
+
+      it("keeps the footer alive after the last page, as a reset-only row", () => {
+        // The regression this guards: retiring the row at `remaining === 0`
+        // took the only way back to a short list away exactly when the list was
+        // longest.
+        const rows = buildRows({
+          ...pagedArgs,
+          recentLimit: RECENT_PAGE_SIZE * 2,
+        })
+        expect(
+          rows.filter((r) => r.kind === "conversation" && r.recent).length
+        ).toBe(lots.length)
+        expect(rows).toContainEqual({
+          kind: "recent-more",
+          remaining: 0,
+          canReset: true,
+        })
+      })
+
+      it("drops the reset once a raised limit outlives the rows it revealed", () => {
+        // Same raised limit, but the conversations are gone: collapsing back
+        // would hide nothing, so the row must not offer it.
+        const rows = buildRows({
+          ...pagedArgs,
+          byFolder: new Map([[10, many]]),
+          folderTotalCounts: new Map([[10, many.length]]),
+          recentConversations: many,
+          recentLimit: RECENT_PAGE_SIZE * 2,
+        })
+        expect(rows.some((r) => r.kind === "recent-more")).toBe(false)
+      })
     })
   })
 })
@@ -851,7 +1315,7 @@ describe("buildRows — Show worktrees container tree", () => {
     return i === -1 ? rows : rows.slice(0, i)
   }
 
-  it("nests a container repo's root sub-group + worktrees, both at depth 1", () => {
+  it("nests a container repo's root sub-group + worktrees, sub-groups at depth 1, sessions at 2", () => {
     const rootConv = conv(1, 10)
     const wtConv = conv(2, 11)
     const rows = buildRows({
@@ -876,9 +1340,9 @@ describe("buildRows — Show worktrees container tree", () => {
       { kind: "section", section: "folders", expanded: true, count: 1 },
       { kind: "folder", folderId: 10 }, // container
       { kind: "root-group", folderId: 10 }, // repo's own sessions
-      { kind: "conversation", conversation: rootConv, depth: 1 },
+      { kind: "conversation", conversation: rootConv, depth: 2 },
       { kind: "folder", folderId: 11 }, // worktree
-      { kind: "conversation", conversation: wtConv, depth: 1 },
+      { kind: "conversation", conversation: wtConv, depth: 2 },
     ])
   })
 
@@ -928,7 +1392,7 @@ describe("buildRows — Show worktrees container tree", () => {
       { kind: "folder", folderId: 10 },
       { kind: "root-group", folderId: 10 }, // header shown, sessions hidden
       { kind: "folder", folderId: 11 },
-      { kind: "conversation", conversation: wtConv, depth: 1 },
+      { kind: "conversation", conversation: wtConv, depth: 2 },
     ])
   })
 
@@ -958,7 +1422,7 @@ describe("buildRows — Show worktrees container tree", () => {
     ])
   })
 
-  it("renders a repo with no worktree children flat at depth 0 (no root-group)", () => {
+  it("renders a repo with no worktree children flat (no root-group), sessions at depth 1", () => {
     const c = conv(1, 20)
     const rows = buildRows({
       pinned: [],
@@ -977,12 +1441,12 @@ describe("buildRows — Show worktrees container tree", () => {
       containerChildren: new Map([[10, [11]]]),
     })
     const trimmed = trimChats(rows)
-    // Repo 20 (plain): header + its own session at depth 0 — no root-group.
+    // Repo 20 (plain): header + its own session one level in (depth 1) — no root-group.
     expect(trimmed).toContainEqual({ kind: "folder", folderId: 20 })
     expect(trimmed).toContainEqual({
       kind: "conversation",
       conversation: c,
-      depth: 0,
+      depth: 1,
     })
     expect(
       trimmed.some((r) => r.kind === "root-group" && r.folderId === 20)
@@ -1050,6 +1514,126 @@ describe("selectChatConversationsWithReuse", () => {
   })
 })
 
+describe("selectRecentConversationsWithReuse", () => {
+  const open = new Set([10])
+
+  it("narrows to chats or to folder sessions when a filter is set", () => {
+    const folderConv = conv(1, 10)
+    const chatConv = conv(2, 99, { kind: "chat" })
+    const pick = (filter: "all" | "chats" | "folders") =>
+      selectRecentConversationsWithReuse(
+        [folderConv, chatConv],
+        true,
+        open,
+        [],
+        filter
+      ).map((c) => c.id)
+    expect(pick("all")).toEqual([2, 1])
+    expect(pick("chats")).toEqual([2])
+    expect(pick("folders")).toEqual([1])
+  })
+
+  it("narrows to what codeg-cli started under the cli filter", () => {
+    const fromCli = conv(1, 10, { source: "cli" })
+    const fromWindow = conv(2, 10)
+    const chat = conv(3, 99, { kind: "chat" })
+    const closedCli = conv(4, 20, { source: "cli" })
+    expect(
+      selectRecentConversationsWithReuse(
+        [fromCli, fromWindow, chat, closedCli],
+        true,
+        open,
+        [],
+        "cli"
+      ).map((c) => c.id)
+    ).toEqual([1])
+  })
+
+  it("still drops closed-folder sessions under the folders filter", () => {
+    const out = selectRecentConversationsWithReuse(
+      [conv(2, 77)],
+      true,
+      open,
+      [],
+      "folders"
+    )
+    expect(out).toEqual([])
+  })
+
+  it("mixes folder and chat conversations, newest first, excluding pinned", () => {
+    const folderConv = conv(1, 10)
+    const chatConv = conv(2, 99, { kind: "chat" }) // higher id → later created_at
+    const pinned = conv(3, 10, { pinned_at: new Date(5000).toISOString() })
+    const out = selectRecentConversationsWithReuse(
+      [folderConv, chatConv, pinned],
+      true,
+      open,
+      []
+    )
+    // Pinned lives in its own section; the other two interleave by recency.
+    expect(out.map((c) => c.id)).toEqual([2, 1])
+  })
+
+  it("drops folder conversations whose folder is closed, but never chats", () => {
+    const inOpen = conv(1, 10)
+    const inClosed = conv(2, 77)
+    const chatConv = conv(3, 99, { kind: "chat" })
+    const out = selectRecentConversationsWithReuse(
+      [inOpen, inClosed, chatConv],
+      true,
+      open,
+      []
+    )
+    // `list_all_conversations` returns rows for closed folders too; Recent must
+    // apply the same reachability rule the Folders section does. Chat
+    // conversations live in a hidden folder that is never in the open set.
+    expect(out.map((c) => c.id)).toEqual([3, 1])
+  })
+
+  it("excludes completed conversations unless showCompleted", () => {
+    const done = conv(1, 10, { status: "completed" })
+    const active = conv(2, 10)
+    expect(
+      selectRecentConversationsWithReuse([done, active], false, open, []).map(
+        (c) => c.id
+      )
+    ).toEqual([2])
+    expect(
+      selectRecentConversationsWithReuse([done, active], true, open, []).map(
+        (c) => c.id
+      )
+    ).toEqual([2, 1])
+  })
+
+  it("orders by last activity, not by creation time", () => {
+    // A session created long ago but touched this morning must outrank one
+    // created moments ago and left alone: that is what "Recent" means.
+    const longRunning = conv(1, 10, {
+      created_at: new Date(1_000).toISOString(),
+      updated_at: new Date(9_000_000).toISOString(),
+    })
+    const brandNew = conv(2, 10, {
+      created_at: new Date(5_000_000).toISOString(),
+      updated_at: new Date(5_000_000).toISOString(),
+    })
+    expect(
+      selectRecentConversationsWithReuse(
+        [longRunning, brandNew],
+        true,
+        open,
+        []
+      ).map((c) => c.id)
+    ).toEqual([1, 2])
+  })
+
+  it("returns the prev array when membership is referentially unchanged", () => {
+    const a = conv(1, 10)
+    const first = selectRecentConversationsWithReuse([a], true, open, [])
+    const second = selectRecentConversationsWithReuse([a], true, open, first)
+    expect(second).toBe(first)
+  })
+})
+
 describe("selectPinnedWithReuse", () => {
   it("selects only pinned conversations, most-recently-pinned first", () => {
     const a = conv(1, 10, { pinned_at: new Date(1000).toISOString() })
@@ -1099,6 +1683,40 @@ describe("flatIndexOfConversation", () => {
   it("requires both id and agent_type to match", () => {
     expect(flatIndexOfConversation(rows, 2, "claude_code")).toBe(-1)
     expect(flatIndexOfConversation(rows, 99, "claude_code")).toBe(-1)
+  })
+
+  it("prefers the canonical row over a Recent duplicate above it", () => {
+    // Recent listed first, so the duplicate is the EARLIER match — "locate the
+    // active conversation" must still land on the folder row.
+    const withRecentFirst: SidebarRow[] = [
+      { kind: "section", section: "recent", expanded: true, count: 1 },
+      {
+        kind: "conversation",
+        conversation: conv(1, 10),
+        depth: 0,
+        recent: true,
+      },
+      { kind: "section", section: "folders", expanded: true, count: 1 },
+      { kind: "folder", folderId: 10 },
+      { kind: "conversation", conversation: conv(1, 10), depth: 0 },
+    ]
+    expect(flatIndexOfConversation(withRecentFirst, 1, "claude_code")).toBe(4)
+  })
+
+  it("falls back to the Recent row when it is the only occurrence", () => {
+    // The folder section is collapsed, so Recent is the one place the row
+    // exists — better to scroll there than to give up.
+    const recentOnly: SidebarRow[] = [
+      { kind: "section", section: "folders", expanded: false, count: 1 },
+      { kind: "section", section: "recent", expanded: true, count: 1 },
+      {
+        kind: "conversation",
+        conversation: conv(1, 10),
+        depth: 0,
+        recent: true,
+      },
+    ]
+    expect(flatIndexOfConversation(recentOnly, 1, "claude_code")).toBe(2)
   })
 })
 
@@ -1159,6 +1777,27 @@ describe("sticky overlay helpers", () => {
       ]
       expect(Array.from(buildOwnerHeaderIndex(withSections))).toEqual([
         -1, -1, -1, 3, 3,
+      ])
+    })
+
+    it("ends a folder's span at the next section header", () => {
+      // The Chat / Recent rows below the Folders section belong to no folder:
+      // without the reset they would inherit folder 10 and keep its sticky
+      // header pinned over a list it has nothing to do with.
+      const acrossSections: SidebarRow[] = [
+        { kind: "section", section: "folders", expanded: true, count: 1 }, // 0
+        { kind: "folder", folderId: 10 }, // 1
+        { kind: "conversation", conversation: conv(1, 10), depth: 0 }, // 2
+        { kind: "section", section: "recent", expanded: true, count: 1 }, // 3
+        {
+          kind: "conversation",
+          conversation: conv(1, 10),
+          depth: 0,
+          recent: true,
+        }, // 4
+      ]
+      expect(Array.from(buildOwnerHeaderIndex(acrossSections))).toEqual([
+        -1, 1, 1, -1, -1,
       ])
     })
   })
@@ -1285,5 +1924,305 @@ describe("applyReorder", () => {
   it("clamps the destination and ignores an out-of-range source", () => {
     expect(applyReorder([1, 2, 3], 0, 99)).toEqual([2, 3, 1])
     expect(applyReorder([1, 2, 3], 5, 0)).toEqual([1, 2, 3])
+  })
+})
+
+describe("buildRows under a tag filter (hideEmptyFolders)", () => {
+  // The caller narrows the buckets; buildRows only decides what an EMPTY one
+  // means. Unfiltered it is "this folder is empty" (a hint row); filtered it is
+  // "nothing here matches", and the folder is dropped.
+  function rowsFor(args: {
+    orderedFolderIds: number[]
+    byFolder: Map<number, DbConversationSummary[]>
+    hideEmptyFolders: boolean
+    containerChildren?: Map<number, number[]>
+    layout?: Parameters<typeof buildRows>[0]["layout"]
+  }): SidebarRow[] {
+    const rows = buildRows({
+      pinned: [],
+      pinnedExpanded: true,
+      orderedFolderIds: args.orderedFolderIds,
+      byFolder: args.byFolder,
+      folderExpanded: {},
+      folderTotalCounts: new Map(),
+      foldersExpanded: true,
+      chatConversations: [],
+      chatsExpanded: true,
+      containerChildren: args.containerChildren,
+      layout: args.layout,
+      hideEmptyFolders: args.hideEmptyFolders,
+    })
+    const chatsIdx = rows.findIndex(
+      (r) => r.kind === "section" && r.section === "chats"
+    )
+    return chatsIdx === -1 ? rows : rows.slice(0, chatsIdx)
+  }
+
+  const shape = (rows: SidebarRow[]) =>
+    rows.map((r) =>
+      r.kind === "section"
+        ? `section:${r.section}:${r.count}`
+        : r.kind === "folder" || r.kind === "root-group" || r.kind === "empty"
+          ? `${r.kind}:${r.folderId}`
+          : r.kind === "folder-group" || r.kind === "group-empty"
+            ? `${r.kind}:${r.groupId}`
+            : r.kind === "conversation"
+              ? `conv:${r.conversation.id}`
+              : r.kind
+    )
+
+  it("drops folders with no match and counts only the folders shown", () => {
+    const byFolder = new Map([
+      [10, [conv(1, 10)]],
+      [20, []],
+    ])
+    expect(
+      shape(
+        rowsFor({
+          orderedFolderIds: [10, 20, 30],
+          byFolder,
+          hideEmptyFolders: true,
+        })
+      )
+    ).toEqual(["section:folders:1", "folder:10", "conv:1"])
+    // Unfiltered, the same buckets keep every folder and hint the empty ones.
+    expect(
+      shape(
+        rowsFor({
+          orderedFolderIds: [10, 20, 30],
+          byFolder,
+          hideEmptyFolders: false,
+        })
+      )
+    ).toEqual([
+      "section:folders:3",
+      "folder:10",
+      "conv:1",
+      "folder:20",
+      "empty:20",
+      "folder:30",
+      "empty:30",
+    ])
+  })
+
+  it("says so when no folder has a match", () => {
+    expect(
+      shape(
+        rowsFor({
+          orderedFolderIds: [10, 20],
+          byFolder: new Map(),
+          hideEmptyFolders: true,
+        })
+      )
+    ).toEqual(["section:folders:0", "folders-empty"])
+  })
+
+  it("keeps a container for a match in one worktree, and only that worktree", () => {
+    const byFolder = new Map([
+      [10, []],
+      [11, [conv(5, 11)]],
+      [12, []],
+    ])
+    expect(
+      shape(
+        rowsFor({
+          orderedFolderIds: [10],
+          byFolder,
+          containerChildren: new Map([[10, [11, 12]]]),
+          hideEmptyFolders: true,
+        })
+      )
+    ).toEqual(["section:folders:1", "folder:10", "folder:11", "conv:5"])
+  })
+
+  it("keeps a container's own sessions sub-group only when they match", () => {
+    const byFolder = new Map([
+      [10, [conv(2, 10)]],
+      [11, []],
+    ])
+    expect(
+      shape(
+        rowsFor({
+          orderedFolderIds: [10],
+          byFolder,
+          containerChildren: new Map([[10, [11]]]),
+          hideEmptyFolders: true,
+        })
+      )
+    ).toEqual(["section:folders:1", "folder:10", "root-group:10", "conv:2"])
+  })
+
+  it("drops a group none of whose folders match, and the unmatched members", () => {
+    const layout = {
+      top: [
+        { kind: "group" as const, id: 1 },
+        { kind: "group" as const, id: 2 },
+        { kind: "folder" as const, id: 30 },
+      ],
+      membersByGroup: new Map([
+        [1, [10, 20]],
+        [2, [40]],
+      ]),
+    }
+    const byFolder = new Map([[20, [conv(7, 20)]]])
+    expect(
+      shape(
+        rowsFor({
+          orderedFolderIds: [10, 20, 40, 30],
+          byFolder,
+          layout,
+          hideEmptyFolders: true,
+        })
+      )
+    ).toEqual(["section:folders:1", "folder-group:1", "folder:20", "conv:7"])
+  })
+})
+
+describe("classifyRecentConversation", () => {
+  // Built from LOCAL calendar fields, like the boundaries under test, so the
+  // cases hold in every time zone the suite runs in.
+  const local = (day: number, hour = 12) =>
+    new Date(2026, 10, day, hour).getTime()
+  const at = (id: number, ms: number, status = "completed") =>
+    conv(id, 10, { status, updated_at: new Date(ms).toISOString() })
+  const now = local(21)
+
+  it("puts a running conversation in priorities whatever its stamp", () => {
+    expect(
+      classifyRecentConversation(at(1, local(1), "in_progress"), now)
+    ).toBe("priorities")
+    // Finished its turn: dated like any other.
+    expect(
+      classifyRecentConversation(at(2, local(21, 9), "pending_review"), now)
+    ).toBe("today")
+  })
+
+  it("dates by local calendar day", () => {
+    expect(classifyRecentConversation(at(1, local(21, 0)), now)).toBe("today")
+    expect(classifyRecentConversation(at(2, local(20, 23)), now)).toBe(
+      "yesterday"
+    )
+    expect(classifyRecentConversation(at(3, local(20, 0)), now)).toBe(
+      "yesterday"
+    )
+    expect(classifyRecentConversation(at(4, local(19, 23)), now)).toBe(
+      "previous7Days"
+    )
+    expect(classifyRecentConversation(at(5, local(15, 0)), now)).toBe(
+      "previous7Days"
+    )
+    expect(classifyRecentConversation(at(6, local(14, 23)), now)).toBe(
+      "previous30Days"
+    )
+    expect(
+      classifyRecentConversation(at(7, new Date(2026, 9, 23).getTime()), now)
+    ).toBe("previous30Days")
+    expect(
+      classifyRecentConversation(
+        at(8, new Date(2026, 9, 22, 23).getTime()),
+        now
+      )
+    ).toBe("older")
+  })
+
+  it("treats an unparseable stamp as older", () => {
+    const broken = conv(1, 10, { updated_at: "", created_at: "garbage" })
+    expect(classifyRecentConversation(broken, now)).toBe("older")
+  })
+})
+
+describe("buildRows Recent time grouping", () => {
+  const local = (day: number, hour = 12) =>
+    new Date(2026, 10, day, hour).toISOString()
+  const now = new Date(2026, 10, 21, 12).getTime()
+  const base = {
+    pinned: [],
+    pinnedExpanded: false,
+    orderedFolderIds: [],
+    byFolder: new Map(),
+    folderExpanded: {},
+    folderTotalCounts: new Map(),
+    foldersExpanded: false,
+    chatConversations: [],
+    chatsExpanded: false,
+    recentExpanded: true,
+    showRecent: true,
+    currentTime: now,
+  }
+  // Just the Recent section's rows, from its own header on.
+  const recentKeys = (rows: readonly SidebarRow[]) =>
+    rows
+      .slice(
+        rows.findIndex((r) => r.kind === "section" && r.section === "recent")
+      )
+      .map(key)
+  const key = (r: SidebarRow): string =>
+    r.kind === "recent-time-group"
+      ? `group:${r.groupId}:${r.count}`
+      : r.kind === "conversation"
+        ? `conv:${r.conversation.id}`
+        : r.kind
+  // Ordered by updated_at desc, as selectRecentConversationsWithReuse hands
+  // them over.
+  const recentConversations = [
+    conv(1, 10, { status: "completed", updated_at: local(21, 11) }),
+    conv(2, 10, { status: "in_progress", updated_at: local(21, 10) }),
+    conv(3, 10, { status: "completed", updated_at: local(21, 9) }),
+    conv(4, 10, { status: "completed", updated_at: local(17) }),
+    conv(5, 10, { status: "completed", updated_at: local(1) }),
+  ]
+
+  it("heads each non-empty group, running ones first, empty ones omitted", () => {
+    const rows = buildRows({
+      ...base,
+      recentConversations,
+      recentGroupingMode: "time",
+    })
+    expect(recentKeys(rows)).toEqual([
+      "section",
+      "group:priorities:1",
+      "conv:2",
+      "group:today:2",
+      "conv:1",
+      "conv:3",
+      "group:previous7Days:1",
+      "conv:4",
+      "group:previous30Days:1",
+      "conv:5",
+    ])
+  })
+
+  it("groups only the shown page and counts only its rows", () => {
+    const rows = buildRows({
+      ...base,
+      recentConversations,
+      recentLimit: 3,
+      recentGroupingMode: "time",
+    })
+    expect(recentKeys(rows)).toEqual([
+      "section",
+      "group:priorities:1",
+      "conv:2",
+      "group:today:2",
+      "conv:1",
+      "conv:3",
+      "recent-more",
+    ])
+  })
+
+  it("flat mode keeps the plain updated_at run with no headings", () => {
+    const rows = buildRows({
+      ...base,
+      recentConversations,
+      recentGroupingMode: "flat",
+    })
+    expect(recentKeys(rows)).toEqual([
+      "section",
+      "conv:1",
+      "conv:2",
+      "conv:3",
+      "conv:4",
+      "conv:5",
+    ])
   })
 })

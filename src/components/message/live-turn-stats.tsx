@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useState, type ReactNode } from "react"
 import { useLocale, useTranslations } from "next-intl"
 import type {
   LiveContentBlock,
@@ -12,14 +12,18 @@ import {
   countUnifiedDiffLineChanges,
   estimateChangedLineStats,
 } from "@/lib/line-change-stats"
-import { FilePenLine, Timer, Wrench } from "lucide-react"
-import type { AgentType } from "@/lib/types"
-import { AgentIcon } from "@/components/agent-icon"
+import { FilePenLine, Plane, Timer } from "lucide-react"
+import { useTokenOutputSpeed } from "@/hooks/use-token-output-speed"
 
 interface LiveTurnStatsProps {
-  message: LiveMessage
-  agentType: AgentType
-  isStreaming?: boolean
+  /** The running turn; `null` once it has ended while `trailing` still has
+   *  something to say (work the turn left running). */
+  message: LiveMessage | null
+  /** Drawn after the figures, at the row's end — the "N running" chip. */
+  trailing?: ReactNode
+  /** Suspend the elapsed clock and token-speed sampler while the surface is
+   *  hidden (background tab, covered workspace, or minimized window). */
+  paused?: boolean
 }
 
 interface LineChangeStats {
@@ -306,15 +310,54 @@ export function extractLiveEditStats(message: LiveMessage): LiveEditStats {
   return { files: files.size, additions, deletions }
 }
 
+/**
+ * The live activity row above the composer: the running turn's figures — how
+ * long the turn has run, the files it has changed and how fast it is writing —
+ * then whatever `trailing` adds (the "N running" chip), which can outlast the
+ * turn. That the agent is at work, and at what — thinking, running a step,
+ * writing — the transcript's own timeline says ("Working" on the reply's
+ * header, a shimmer on the step, a turning ring at the foot of its rail), so
+ * this row carries neither a word for it nor a pulsing mark.
+ *
+ * Narrow, the row sheds the edit figures first, then the speed; the time and
+ * the trailing chip stay.
+ */
 export function LiveTurnStats({
   message,
-  agentType,
-  isStreaming = true,
+  trailing,
+  paused = false,
 }: LiveTurnStatsProps) {
+  return (
+    <div className="@container/turnstats shrink-0">
+      <div className="flex min-h-8 flex-wrap items-center justify-center gap-x-3 gap-y-1 px-4 py-1 text-xs leading-none text-muted-foreground">
+        {/* Keyed by its turn: a turn that starts while the last one's figures
+            are still on screen gets figures of its own, its clock from zero. */}
+        {message && (
+          <LiveTurnFigures key={message.id} message={message} paused={paused} />
+        )}
+        {message && trailing ? (
+          <span className="text-border leading-none">|</span>
+        ) : null}
+        {trailing}
+      </div>
+    </div>
+  )
+}
+
+function LiveTurnFigures({
+  message,
+  paused,
+}: {
+  message: LiveMessage
+  paused: boolean
+}) {
   const locale = useLocale()
   const t = useTranslations("Folder.chat.liveTurnStats")
-  const [elapsed, setElapsed] = useState(() => Date.now() - message.startedAt)
+  const [elapsedSeconds, setElapsedSeconds] = useState(() =>
+    Math.max(0, Math.floor((Date.now() - message.startedAt) / 1_000))
+  )
   const editStats = useMemo(() => extractLiveEditStats(message), [message])
+  const tps = useTokenOutputSpeed(message, paused)
   const compactNumberFormatter = useMemo(
     () =>
       new Intl.NumberFormat(locale, {
@@ -325,76 +368,62 @@ export function LiveTurnStats({
   )
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      setElapsed(Date.now() - message.startedAt)
-    }, 1_000)
-    return () => clearInterval(timer)
-  }, [message.startedAt])
-
-  // Count tool calls from live content
-  let toolCallCount = 0
-  let hasThinkingBlock = false
-
-  for (const block of message.content) {
-    if (block.type === "tool_call") {
-      toolCallCount++
-    } else if (block.type === "thinking") {
-      hasThinkingBlock = true
+    if (paused) return
+    const tick = () => {
+      setElapsedSeconds(
+        Math.max(0, Math.floor((Date.now() - message.startedAt) / 1_000))
+      )
     }
-  }
+    const resumeTimer = setTimeout(tick, 0)
+    const timer = setInterval(tick, 1_000)
+    return () => {
+      clearTimeout(resumeTimer)
+      clearInterval(timer)
+    }
+  }, [message.startedAt, paused])
 
-  // Only active streams should show thinking/streaming state.
-  const lastBlock = message.content[message.content.length - 1]
-  const isThinking =
-    isStreaming &&
-    hasThinkingBlock &&
-    message.content.length <= 1 &&
-    lastBlock?.type === "thinking"
-
-  const elapsedLabel = formatElapsedLabel(elapsed, t)
+  const elapsedLabel = formatElapsedLabel(elapsedSeconds * 1_000, t)
 
   return (
-    <div className="@container/turnstats shrink-0">
-      <div className="flex min-h-8 flex-wrap items-center justify-center gap-x-3 gap-y-1 px-4 py-1 text-xs leading-none text-muted-foreground">
-        <AgentIcon
-          agentType={agentType}
-          className="h-3.5 w-3.5 animate-pulse"
-        />
-        {isThinking ? (
-          <span>{t("thinking")}</span>
-        ) : (
-          <span>{t("streaming")}</span>
-        )}
-        <span className="text-border leading-none">|</span>
-        <span className="inline-flex items-center gap-1 leading-none">
-          <Timer className="h-3 w-3 shrink-0" />
-          {elapsedLabel}
-        </span>
-        {editStats.files > 0 && (
-          <>
-            <span className="hidden text-border leading-none @[24rem]/turnstats:inline">
-              |
-            </span>
-            <span className="hidden items-center gap-1 leading-none @[24rem]/turnstats:inline-flex">
-              <FilePenLine className="h-3 w-3 shrink-0" />
-              {editStats.files}F +
-              {formatCompactInt(editStats.additions, compactNumberFormatter)}/-
-              {formatCompactInt(editStats.deletions, compactNumberFormatter)}
-            </span>
-          </>
-        )}
-        {toolCallCount > 0 && (
-          <>
-            <span className="hidden text-border leading-none @[30rem]/turnstats:inline">
-              |
-            </span>
-            <span className="hidden items-center gap-1 leading-none @[30rem]/turnstats:inline-flex">
-              <Wrench className="h-3 w-3 shrink-0" />
-              {t("toolUseCount", { count: toolCallCount })}
-            </span>
-          </>
-        )}
-      </div>
-    </div>
+    <>
+      <span className="inline-flex items-center gap-1 leading-none">
+        <Timer className="h-3 w-3 shrink-0" />
+        {elapsedLabel}
+      </span>
+      {editStats.files > 0 && (
+        <>
+          <span className="hidden text-border leading-none @[24rem]/turnstats:inline">
+            |
+          </span>
+          <span className="hidden items-center gap-1 leading-none @[24rem]/turnstats:inline-flex">
+            <FilePenLine className="h-3 w-3 shrink-0" />
+            {editStats.files}F +
+            {formatCompactInt(editStats.additions, compactNumberFormatter)}/-
+            {formatCompactInt(editStats.deletions, compactNumberFormatter)}
+          </span>
+        </>
+      )}
+      {tps != null && (
+        <>
+          <span className="hidden text-border leading-none @[30rem]/turnstats:inline">
+            |
+          </span>
+          {/* `tabular-nums` so the digits stop shimmering as the rate moves. */}
+          <span
+            className="hidden items-center gap-1 leading-none tabular-nums @[30rem]/turnstats:inline-flex"
+            title={t("outputSpeedTooltip")}
+          >
+            {/* Name hangs off the icon, matching `ComposerContextUsage` —
+                  `aria-label` on the bare wrapper span carries no role and
+                  isn't reliably exposed. */}
+            <Plane
+              aria-label={t("outputSpeedAria")}
+              className="h-3 w-3 shrink-0"
+            />
+            {tps.toFixed(1)} tok/s
+          </span>
+        </>
+      )}
+    </>
   )
 }

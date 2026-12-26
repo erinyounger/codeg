@@ -1,7 +1,7 @@
 /**
  * Shared geometry for the desktop window-chrome corner overlays.
  *
- * The sidebar toggle / remote (top-left) and terminal / aux / settings
+ * The sidebar toggle / search (top-left) and terminal / aux / settings
  * (top-right) clusters are pinned to fixed overlays at the window's corners so
  * they never move — and never re-mount — when the side panels open or close
  * (that re-parenting is what used to make them flicker). Because the overlays
@@ -24,10 +24,14 @@ export const MAC_TRAFFIC_LIGHT_INSET = 76
  */
 export const WINDOW_CAPTION_WIDTH = 138
 
-/** Left cluster: sidebar toggle + remote (two icon buttons + padding). */
+/** Left cluster: sidebar toggle + search (two icon buttons + padding). */
 export const LEFT_CHROME_CLUSTER = 80
 
-/** Right cluster: terminal + aux + settings (three icon buttons + padding). */
+/**
+ * Right cluster: terminal + aux + settings (three icon buttons + padding).
+ * A full-page workbench route swaps the first two for its own controls (see
+ * `WorkbenchRouteChromeActions`), so the count — and this reservation — holds.
+ */
 export const RIGHT_CHROME_CLUSTER = 116
 
 /**
@@ -63,14 +67,18 @@ export function leftChromeReserve(macInset: boolean, zoom = 100): number {
  * Width the window's right-edge column reserves for the right overlay.
  * `winLinuxCaption` adds the native caption-button strip (desktop Win/Linux);
  * `zoom` (a percent, default 100) scales the rem-sized button cluster, while the
- * fixed native caption strip stays constant.
+ * fixed native caption strip stays constant. `extensionActions` is the width
+ * (px at 100%) the extensions' workspace buttons add to the cluster
+ * (`useExtensionWorkspaceActionsWidth`, extensions plan §8.5); 0 while
+ * extensions are off.
  */
 export function rightChromeReserve(
   winLinuxCaption: boolean,
-  zoom = 100
+  zoom = 100,
+  extensionActions = 0
 ): number {
   return (
-    scaleCluster(RIGHT_CHROME_CLUSTER, zoom) +
+    scaleCluster(RIGHT_CHROME_CLUSTER + extensionActions, zoom) +
     (winLinuxCaption ? WINDOW_CAPTION_WIDTH : 0)
   )
 }
@@ -80,6 +88,9 @@ export function rightChromeReserve(
  * The native caption strip isn't part of this box; it's cleared by the overlay's
  * `right` offset (see `FolderLayoutShell`), so only the cluster is measured here.
  */
-export function rightChromeClusterWidth(zoom = 100): number {
-  return scaleCluster(RIGHT_CHROME_CLUSTER, zoom)
+export function rightChromeClusterWidth(
+  zoom = 100,
+  extensionActions = 0
+): number {
+  return scaleCluster(RIGHT_CHROME_CLUSTER + extensionActions, zoom)
 }

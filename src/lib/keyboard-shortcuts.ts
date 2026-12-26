@@ -9,11 +9,38 @@ export type ShortcutActionId =
   | "open_folder"
   | "open_settings"
   | "close_current_tab"
+  | "reopen_last_closed_tab"
   | "close_all_file_tabs"
   | "next_tab"
   | "prev_tab"
+  | "switch_tab_1"
+  | "switch_tab_2"
+  | "switch_tab_3"
+  | "switch_tab_4"
+  | "switch_tab_5"
+  | "switch_tab_6"
+  | "switch_tab_7"
+  | "switch_tab_8"
+  | "switch_tab_9"
+  | "switch_assistant_1"
+  | "switch_assistant_2"
+  | "switch_assistant_3"
+  | "switch_assistant_4"
+  | "switch_assistant_5"
+  | "switch_assistant_6"
+  | "switch_assistant_7"
+  | "switch_assistant_8"
+  | "switch_assistant_9"
+  | "prev_assistant"
+  | "next_assistant"
+  | "cycle_assistant"
   | "send_message"
   | "newline_in_message"
+  | "voice_input"
+  | "toggle_custom_style"
+  | "zoom_in"
+  | "zoom_out"
+  | "zoom_reset"
 
 export interface ShortcutDefinition {
   id: ShortcutActionId
@@ -51,6 +78,9 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
     id: "close_current_tab",
   },
   {
+    id: "reopen_last_closed_tab",
+  },
+  {
     id: "close_all_file_tabs",
   },
   {
@@ -59,11 +89,47 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
   {
     id: "prev_tab",
   },
+  { id: "switch_tab_1" },
+  { id: "switch_tab_2" },
+  { id: "switch_tab_3" },
+  { id: "switch_tab_4" },
+  { id: "switch_tab_5" },
+  { id: "switch_tab_6" },
+  { id: "switch_tab_7" },
+  { id: "switch_tab_8" },
+  { id: "switch_tab_9" },
+  { id: "switch_assistant_1" },
+  { id: "switch_assistant_2" },
+  { id: "switch_assistant_3" },
+  { id: "switch_assistant_4" },
+  { id: "switch_assistant_5" },
+  { id: "switch_assistant_6" },
+  { id: "switch_assistant_7" },
+  { id: "switch_assistant_8" },
+  { id: "switch_assistant_9" },
+  { id: "prev_assistant" },
+  { id: "next_assistant" },
+  { id: "cycle_assistant" },
   {
     id: "send_message",
   },
   {
     id: "newline_in_message",
+  },
+  {
+    id: "voice_input",
+  },
+  {
+    id: "toggle_custom_style",
+  },
+  {
+    id: "zoom_in",
+  },
+  {
+    id: "zoom_out",
+  },
+  {
+    id: "zoom_reset",
   },
 ]
 
@@ -72,6 +138,70 @@ export const INPUT_SHORTCUT_IDS = new Set<ShortcutActionId>([
   "send_message",
   "newline_in_message",
 ])
+
+/**
+ * Pairs that are meant to share a chord: the two actions never apply to the
+ * same surface, so one key can serve both.
+ */
+const SHARED_SHORTCUT_PAIRS: Array<[ShortcutActionId, ShortcutActionId]> = [
+  ["new_terminal_tab", "new_conversation"],
+  ["close_current_terminal_tab", "close_current_tab"],
+]
+
+/** The assistants page's own keys (10.9): they act only while that page is
+ *  the current page. */
+export const ASSISTANT_SHORTCUT_IDS = [
+  "switch_assistant_1",
+  "switch_assistant_2",
+  "switch_assistant_3",
+  "switch_assistant_4",
+  "switch_assistant_5",
+  "switch_assistant_6",
+  "switch_assistant_7",
+  "switch_assistant_8",
+  "switch_assistant_9",
+  "prev_assistant",
+  "next_assistant",
+  "cycle_assistant",
+] as const satisfies readonly ShortcutActionId[]
+
+/** The workspace's tab keys. Under the assistants page the tabs are not
+ *  shown, and there the assistant keys win (the workspace's listener
+ *  stands down), so any of these can share a chord with any assistant key:
+ *  ⌘1–⌘9 switch tabs everywhere else and assistants there, and Ctrl+Tab —
+ *  `mod+tab`, the next tab — cycles the assistants there. */
+const TAB_NAVIGATION_IDS: ReadonlySet<ShortcutActionId> = new Set([
+  "switch_tab_1",
+  "switch_tab_2",
+  "switch_tab_3",
+  "switch_tab_4",
+  "switch_tab_5",
+  "switch_tab_6",
+  "switch_tab_7",
+  "switch_tab_8",
+  "switch_tab_9",
+  "next_tab",
+  "prev_tab",
+])
+const ASSISTANT_SHORTCUTS: ReadonlySet<ShortcutActionId> = new Set(
+  ASSISTANT_SHORTCUT_IDS
+)
+
+export function canShareShortcut(
+  a: ShortcutActionId,
+  b: ShortcutActionId
+): boolean {
+  if (
+    (TAB_NAVIGATION_IDS.has(a) && ASSISTANT_SHORTCUTS.has(b)) ||
+    (ASSISTANT_SHORTCUTS.has(a) && TAB_NAVIGATION_IDS.has(b))
+  ) {
+    return true
+  }
+  return SHARED_SHORTCUT_PAIRS.some(
+    ([left, right]) =>
+      (left === a && right === b) || (left === b && right === a)
+  )
+}
 
 export type ShortcutSettings = Record<ShortcutActionId, string>
 
@@ -86,17 +216,53 @@ export const DEFAULT_SHORTCUTS: ShortcutSettings = {
   open_folder: "mod+o",
   open_settings: "mod+,",
   close_current_tab: "mod+w",
+  reopen_last_closed_tab: "mod+shift+t",
   close_all_file_tabs: "mod+shift+w",
   next_tab: "mod+tab",
   prev_tab: "mod+shift+tab",
+  switch_tab_1: "mod+1",
+  switch_tab_2: "mod+2",
+  switch_tab_3: "mod+3",
+  switch_tab_4: "mod+4",
+  switch_tab_5: "mod+5",
+  switch_tab_6: "mod+6",
+  switch_tab_7: "mod+7",
+  switch_tab_8: "mod+8",
+  switch_tab_9: "mod+9",
+  // The assistants page's (10.9). The same chords as the tab keys, which
+  // stand down there.
+  switch_assistant_1: "mod+1",
+  switch_assistant_2: "mod+2",
+  switch_assistant_3: "mod+3",
+  switch_assistant_4: "mod+4",
+  switch_assistant_5: "mod+5",
+  switch_assistant_6: "mod+6",
+  switch_assistant_7: "mod+7",
+  switch_assistant_8: "mod+8",
+  switch_assistant_9: "mod+9",
+  prev_assistant: "alt+arrowup",
+  next_assistant: "alt+arrowdown",
+  // Ctrl+Tab. `mod` is Ctrl or ⌘ alike (⌘Tab never reaches the page on
+  // macOS), so this is the chord the next tab has.
+  cycle_assistant: "mod+tab",
   send_message: "enter",
   newline_in_message: "shift+enter",
+  voice_input: "mod+shift+d",
+  // 自定义样式的逃生舱：用户把界面改到不可用时，这一路必须仍然按得动，所以选一个
+  // 三修饰键组合（不会与任何常用操作撞车），并在捕获阶段监听。
+  toggle_custom_style: "mod+alt+shift+s",
+  // Same rungs as Settings → Window zoom. `=` is what US keyboards fire for
+  // Ctrl/+ without Shift; `+` is Shift+= and the numpad.
+  zoom_in: "mod+=",
+  zoom_out: "mod+-",
+  zoom_reset: "mod+0",
 }
 
 export const SHORTCUTS_STORAGE_KEY = "settings:shortcuts:v1"
 export const SHORTCUTS_UPDATED_EVENT = "codeg:shortcuts-updated"
 
 const FUNCTION_KEY_PATTERN = /^f\d{1,2}$/
+const DIGIT_KEY_PATTERN = /^[0-9]$/
 const MODIFIER_KEY_SET = new Set(["shift", "meta", "control", "alt"])
 
 const SPECIAL_KEY_ALIASES: Record<string, string> = {
@@ -108,6 +274,40 @@ const SPECIAL_KEY_ALIASES: Record<string, string> = {
   down: "arrowdown",
   left: "arrowleft",
   right: "arrowright",
+}
+
+/**
+ * `=`/`+` and `-`/`_` are the same physical key (unshifted vs shifted).
+ * Bindings on one should also fire for the other; extra Shift is ignored
+ * only for these pairs, because Shift is how you type the sibling.
+ */
+const PHYSICAL_KEY_SIBLINGS: Record<string, string> = {
+  "=": "+",
+  "+": "=",
+  "-": "_",
+  _: "-",
+}
+
+export interface ParsedShortcut {
+  mod: boolean
+  alt: boolean
+  shift: boolean
+  key: string
+}
+
+/**
+ * Recording a shortcut in Settings and the global zoom listener are both
+ * capture handlers on `window`. `stopPropagation()` does not stop a sibling
+ * listener on the same target, so the recorder arms this flag instead.
+ */
+let shortcutRecorderArmed = false
+
+export function setShortcutRecorderArmed(armed: boolean): void {
+  shortcutRecorderArmed = armed
+}
+
+export function isShortcutRecorderArmed(): boolean {
+  return shortcutRecorderArmed
 }
 
 const KEY_LABELS: Record<string, string> = {
@@ -156,71 +356,147 @@ function normalizeSettings(input: unknown): ShortcutSettings {
   if (!input || typeof input !== "object") return next
 
   const record = input as Record<string, unknown>
+  const stored = new Set<ShortcutActionId>()
   for (const definition of SHORTCUT_DEFINITIONS) {
     const rawValue = record[definition.id]
     if (typeof rawValue !== "string") continue
 
+    // An empty string is a real state, not a missing key: it is what an action
+    // holds once its default lost to a stored binding below. Reseeding the
+    // default here would put the collision straight back on the next write.
+    if (!rawValue.trim()) {
+      next[definition.id] = ""
+      stored.add(definition.id)
+      continue
+    }
+
     const normalized = normalizeShortcut(rawValue)
-    if (normalized) next[definition.id] = normalized
+    if (!normalized) continue
+    next[definition.id] = normalized
+    stored.add(definition.id)
+  }
+
+  // A default added after this profile was written can land on a chord the user
+  // already assigned. Both actions would then fire, with nothing on screen to
+  // say so, so the stored binding keeps the chord and the new action arrives
+  // unbound for the user to place.
+  for (const definition of SHORTCUT_DEFINITIONS) {
+    if (stored.has(definition.id)) continue
+
+    const seeded = next[definition.id]
+    if (!seeded) continue
+
+    const taken = SHORTCUT_DEFINITIONS.some(
+      (other) =>
+        other.id !== definition.id &&
+        stored.has(other.id) &&
+        !canShareShortcut(other.id, definition.id) &&
+        shortcutsConflict(next[other.id], seeded)
+    )
+    if (taken) next[definition.id] = ""
   }
 
   return next
 }
 
-export function normalizeShortcut(rawShortcut: string): string | null {
-  const parts = rawShortcut
-    .toLowerCase()
-    .split("+")
-    .map((part) => part.trim())
-    .filter(Boolean)
+/**
+ * Split a shortcut string without treating a trailing `+` key as a delimiter.
+ * `mod++` and `mod+shift++` are how Ctrl/Cmd+Shift+= serializes.
+ */
+export function parseShortcut(rawShortcut: string): ParsedShortcut | null {
+  const lowered = rawShortcut.toLowerCase().trim()
+  if (!lowered) return null
 
-  if (parts.length === 0) return null
+  let keyRaw: string
+  let prefix: string
+  if (lowered === "+" || lowered.endsWith("++")) {
+    keyRaw = "+"
+    prefix = lowered === "+" ? "" : lowered.slice(0, -2)
+  } else {
+    const lastPlus = lowered.lastIndexOf("+")
+    if (lastPlus === -1) {
+      keyRaw = lowered
+      prefix = ""
+    } else {
+      keyRaw = lowered.slice(lastPlus + 1)
+      prefix = lowered.slice(0, lastPlus)
+    }
+  }
+
+  const keyToken = normalizeKeyToken(keyRaw.trim())
+  if (!keyToken || MODIFIER_KEY_SET.has(keyToken)) return null
 
   let mod = false
   let alt = false
   let shift = false
-  let keyToken: string | null = null
-
-  for (const part of parts) {
-    if (
-      part === "mod" ||
-      part === "cmd" ||
-      part === "command" ||
-      part === "meta" ||
-      part === "ctrl" ||
-      part === "control"
-    ) {
-      mod = true
-      continue
+  if (prefix) {
+    const parts = prefix
+      .split("+")
+      .map((part) => part.trim())
+      .filter(Boolean)
+    for (const part of parts) {
+      if (
+        part === "mod" ||
+        part === "cmd" ||
+        part === "command" ||
+        part === "meta" ||
+        part === "ctrl" ||
+        part === "control"
+      ) {
+        mod = true
+        continue
+      }
+      if (part === "alt" || part === "option") {
+        alt = true
+        continue
+      }
+      if (part === "shift") {
+        shift = true
+        continue
+      }
+      return null
     }
-
-    if (part === "alt" || part === "option") {
-      alt = true
-      continue
-    }
-
-    if (part === "shift") {
-      shift = true
-      continue
-    }
-
-    if (keyToken) return null
-
-    const normalizedKey = normalizeKeyToken(part)
-    if (!normalizedKey || MODIFIER_KEY_SET.has(normalizedKey)) return null
-
-    keyToken = normalizedKey
   }
 
-  if (!keyToken) return null
+  return { mod, alt, shift, key: keyToken }
+}
+
+export function normalizeShortcut(rawShortcut: string): string | null {
+  const parsed = parseShortcut(rawShortcut)
+  if (!parsed) return null
 
   const normalizedParts: string[] = []
-  if (mod) normalizedParts.push("mod")
-  if (alt) normalizedParts.push("alt")
-  if (shift) normalizedParts.push("shift")
-  normalizedParts.push(keyToken)
-
+  if (parsed.mod) normalizedParts.push("mod")
+  if (parsed.alt) normalizedParts.push("alt")
+  if (parsed.shift) normalizedParts.push("shift")
+  normalizedParts.push(parsed.key)
   return normalizedParts.join("+")
+}
+
+/**
+ * 键盘事件里我们真正读的那几个字段。`code` 是可选的，因为部分调用点（含测试）
+ * 构造的是精简对象。
+ */
+type ShortcutEventLike = Pick<
+  KeyboardEvent,
+  "key" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey"
+> & { code?: string }
+
+/**
+ * Alt/Option 会改写 `event.key`：macOS 上 ⌥S 报的是 "ß" 而不是 "s"（其它布局同理）。
+ * 按住 Alt 时改用与键盘布局无关的 `event.code`，否则**任何含 alt 的组合在 macOS 上
+ * 都按不出来**，录制时记下的也会是那个变音字符。
+ *
+ * 只在 altKey 为真时改道，所以不含 alt 的既有快捷键行为完全不变。
+ */
+function eventKeyToken(event: ShortcutEventLike): string | null {
+  if (event.altKey && typeof event.code === "string") {
+    const letter = /^Key([A-Z])$/.exec(event.code)
+    if (letter) return letter[1].toLowerCase()
+    const digit = /^Digit([0-9])$/.exec(event.code)
+    if (digit) return digit[1]
+  }
+  return normalizeKeyToken(event.key)
 }
 
 export function readShortcutSettings(): ShortcutSettings {
@@ -253,14 +529,11 @@ export function writeShortcutSettings(settings: ShortcutSettings): void {
 }
 
 export function shortcutFromKeyboardEvent(
-  event: Pick<
-    KeyboardEvent,
-    "key" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey"
-  >,
+  event: ShortcutEventLike,
   /** When true, allow shortcuts without modifier keys (e.g. plain Enter). */
   allowNoModifier = false
 ): string | null {
-  const keyToken = normalizeKeyToken(event.key)
+  const keyToken = eventKeyToken(event)
   if (!keyToken || MODIFIER_KEY_SET.has(keyToken)) return null
 
   if (!allowNoModifier && !event.metaKey && !event.ctrlKey && !event.altKey) {
@@ -276,32 +549,201 @@ export function shortcutFromKeyboardEvent(
   return parts.join("+")
 }
 
+function siblingKeys(keyToken: string): Set<string> {
+  const sibling = PHYSICAL_KEY_SIBLINGS[keyToken]
+  return sibling ? new Set([keyToken, sibling]) : new Set([keyToken])
+}
+
+function matchesNumpadCode(
+  event: ShortcutEventLike,
+  boundKey: string
+): boolean {
+  if (boundKey === "=" || boundKey === "+") {
+    return event.code === "NumpadAdd"
+  }
+  if (boundKey === "-" || boundKey === "_") {
+    return event.code === "NumpadSubtract"
+  }
+  return false
+}
+
+/**
+ * A digit binding must also fire from its own digit-row key on layouts that
+ * shift that row. On AZERTY unshifted `Digit0` types `à` and the digit needs
+ * Shift, so `mod+0` matches neither spelling on `event.key` alone.
+ *
+ * `Digit<N>` names one physical key, so this cannot mis-fire the way a bare
+ * `Minus`/`Equal` fallback would.
+ */
+function matchesDigitRowCode(
+  event: ShortcutEventLike,
+  boundKey: string
+): boolean {
+  if (!DIGIT_KEY_PATTERN.test(boundKey)) return false
+  // Unshifted only: with Shift the digit row yields a character that belongs to
+  // someone else — ")" on US, "=" on QWERTZ — and claiming it by position makes
+  // one press satisfy two bindings.
+  if (event.shiftKey) return false
+  // Same reason, for the unshifted half: AZERTY puts `-` on Digit6 and `_` on
+  // Digit8, so a bare positional match would let one `Ctrl+-` press satisfy
+  // both `mod+-` (by key) and `mod+6` (by code) — and `shortcutsConflict`
+  // cannot warn about it, because the recorder serialises from `key` while
+  // this matches by `code`. The zoom listener preventDefaults but does not
+  // stopPropagation, so both handlers really would run. Decline the position
+  // whenever the key typed a character some binding owns by name; `mod+6` is
+  // still reachable there as Shift + the digit row, which the surplus-Shift
+  // tolerance for digits in `matchShortcutEvent` already accepts.
+  const typed = eventKeyToken(event)
+  if (typed !== null && typed in PHYSICAL_KEY_SIBLINGS) return false
+  return event.code === `Digit${boundKey}`
+}
+
+export const NUMBERED_TAB_ACTION_IDS = [
+  "switch_tab_1",
+  "switch_tab_2",
+  "switch_tab_3",
+  "switch_tab_4",
+  "switch_tab_5",
+  "switch_tab_6",
+  "switch_tab_7",
+  "switch_tab_8",
+  "switch_tab_9",
+] as const satisfies readonly ShortcutActionId[]
+
+/** 0-based index into the visible tab strip, or null when that tab does not exist. */
+export function pickNumberedTabId(
+  tabIds: readonly string[],
+  index: number
+): string | null {
+  if (!Number.isInteger(index) || index < 0 || index >= tabIds.length) {
+    return null
+  }
+  return tabIds[index] ?? null
+}
+
+export function numberedTabIndexFromEvent(
+  event: ShortcutEventLike,
+  shortcuts: ShortcutSettings
+): number | null {
+  for (let index = 0; index < NUMBERED_TAB_ACTION_IDS.length; index += 1) {
+    const actionId = NUMBERED_TAB_ACTION_IDS[index]
+    if (matchShortcutEvent(event, shortcuts[actionId])) {
+      return index
+    }
+  }
+  return null
+}
+
+/** An assistants page key (10.9) an event is. */
+export type AssistantShortcut =
+  /** The `index`th assistant in the roster's order (0: the primary). */
+  | { kind: "switch"; index: number }
+  | { kind: "prev" }
+  | { kind: "next" }
+  /** The assistants in the order they were last opened. */
+  | { kind: "cycle" }
+
+export function assistantShortcutFromEvent(
+  event: ShortcutEventLike,
+  shortcuts: ShortcutSettings
+): AssistantShortcut | null {
+  for (let index = 0; index < 9; index += 1) {
+    const id = ASSISTANT_SHORTCUT_IDS[index]
+    if (matchShortcutEvent(event, shortcuts[id])) {
+      return { kind: "switch", index }
+    }
+  }
+  if (matchShortcutEvent(event, shortcuts.prev_assistant)) {
+    return { kind: "prev" }
+  }
+  if (matchShortcutEvent(event, shortcuts.next_assistant)) {
+    return { kind: "next" }
+  }
+  if (matchShortcutEvent(event, shortcuts.cycle_assistant)) {
+    return { kind: "cycle" }
+  }
+  return null
+}
+
 export function matchShortcutEvent(
-  event: Pick<
-    KeyboardEvent,
-    "key" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey"
-  >,
+  event: ShortcutEventLike,
   shortcut: string
 ): boolean {
-  const normalized = normalizeShortcut(shortcut)
-  if (!normalized) return false
+  const parsed = parseShortcut(shortcut)
+  if (!parsed) return false
 
-  const parts = normalized.split("+")
-  const keyToken = parts[parts.length - 1]
-  const needsMod = parts.includes("mod")
-  const needsAlt = parts.includes("alt")
-  const needsShift = parts.includes("shift")
-
-  const actualKey = normalizeKeyToken(event.key)
-  if (!actualKey) return false
-  if (actualKey !== keyToken) return false
+  const keys = siblingKeys(parsed.key)
+  const actualKey = eventKeyToken(event)
+  const matchesKey = actualKey !== null && keys.has(actualKey)
+  const matchesDigitRow = matchesDigitRowCode(event, parsed.key)
+  if (
+    !matchesKey &&
+    !matchesDigitRow &&
+    !matchesNumpadCode(event, parsed.key)
+  ) {
+    return false
+  }
 
   const hasMod = event.metaKey || event.ctrlKey
-  if (hasMod !== needsMod) return false
-  if (event.altKey !== needsAlt) return false
-  if (event.shiftKey !== needsShift) return false
+  if (hasMod !== parsed.mod) return false
+  if (event.altKey !== parsed.alt) return false
+
+  // Extra Shift is how `=` becomes `+` (and `-` becomes `_`), and on a shifted
+  // digit row it is how you type the digit at all. Require Shift when the
+  // binding asked for it; ignore a surplus Shift only in those cases.
+  if (parsed.shift) {
+    if (!event.shiftKey) return false
+  } else if (
+    event.shiftKey &&
+    keys.size === 1 &&
+    !DIGIT_KEY_PATTERN.test(parsed.key)
+  ) {
+    return false
+  }
 
   return true
+}
+
+/**
+ * Two bindings collide when some event matches both. String equality misses
+ * that: `mod+=` and `mod+shift++` are different strings that both fire on
+ * Ctrl/Cmd+Shift+=. Round-trip each side through the real matcher instead.
+ */
+export function shortcutsConflict(a: string, b: string): boolean {
+  const parsedA = parseShortcut(a)
+  const parsedB = parseShortcut(b)
+  if (!parsedA || !parsedB) return false
+
+  return (
+    matchShortcutEvent(syntheticEvent(parsedA), b) ||
+    matchShortcutEvent(syntheticEvent(parsedB), a)
+  )
+}
+
+/** The canonical event a binding describes, as the matcher would see it. */
+function syntheticEvent(parsed: ParsedShortcut): ShortcutEventLike {
+  return {
+    key: parsed.key,
+    metaKey: parsed.mod,
+    ctrlKey: false,
+    altKey: parsed.alt,
+    shiftKey: parsed.shift,
+    // Carry the physical key for digits so the shifted-digit-row tolerance
+    // above is visible to conflict checks too.
+    ...(DIGIT_KEY_PATTERN.test(parsed.key)
+      ? { code: `Digit${parsed.key}` }
+      : {}),
+  }
+}
+
+export function resolveWindowZoomAction(
+  event: ShortcutEventLike,
+  shortcuts: Pick<ShortcutSettings, "zoom_in" | "zoom_out" | "zoom_reset">
+): "in" | "out" | "reset" | null {
+  if (matchShortcutEvent(event, shortcuts.zoom_in)) return "in"
+  if (matchShortcutEvent(event, shortcuts.zoom_out)) return "out"
+  if (matchShortcutEvent(event, shortcuts.zoom_reset)) return "reset"
+  return null
 }
 
 function toKeyLabel(keyToken: string): string {
@@ -315,18 +757,15 @@ function toKeyLabel(keyToken: string): string {
 }
 
 export function formatShortcutLabel(shortcut: string, isMac: boolean): string {
-  const normalized = normalizeShortcut(shortcut)
-  if (!normalized) return shortcut
-
-  const parts = normalized.split("+")
-  const keyToken = parts[parts.length - 1]
+  const parsed = parseShortcut(shortcut)
+  if (!parsed) return shortcut
 
   const modifiers: string[] = []
-  if (parts.includes("mod")) modifiers.push(isMac ? "⌘" : "Ctrl")
-  if (parts.includes("alt")) modifiers.push(isMac ? "⌥" : "Alt")
-  if (parts.includes("shift")) modifiers.push(isMac ? "⇧" : "Shift")
+  if (parsed.mod) modifiers.push(isMac ? "⌘" : "Ctrl")
+  if (parsed.alt) modifiers.push(isMac ? "⌥" : "Alt")
+  if (parsed.shift) modifiers.push(isMac ? "⇧" : "Shift")
 
-  const keyLabel = toKeyLabel(keyToken)
+  const keyLabel = toKeyLabel(parsed.key)
 
   if (isMac) {
     return `${modifiers.join("")}${keyLabel}`
@@ -334,4 +773,65 @@ export function formatShortcutLabel(shortcut: string, isMac: boolean): string {
 
   if (modifiers.length === 0) return keyLabel
   return `${modifiers.join("+")}+${keyLabel}`
+}
+
+// ── Dynamic entries ──
+//
+// Shortcuts registered while the app runs rather than declared above: an
+// extension command's keybinding (plan §8.2, deltas D47). They are not part
+// of `ShortcutSettings` — never stored, never shown as rebindable — and a
+// built-in binding always wins over them: whoever registers one checks it
+// with `findBuiltInShortcutConflict` first and leaves out what clashes.
+// One table per window; the owner replaces it whole.
+
+/** One shortcut registered at run time. */
+export interface DynamicShortcut {
+  /** Unique across the table, e.g. `ext:<instance>:<command>`. */
+  key: string
+  /** In the registry's syntax (`parseShortcut` reads it). */
+  shortcut: string
+}
+
+/** Opens the command palette. Fixed, not rebindable; counts as built-in. */
+export const COMMAND_PALETTE_SHORTCUT = "mod+shift+p"
+
+const NO_DYNAMIC_SHORTCUTS: readonly DynamicShortcut[] = []
+let dynamicShortcuts: readonly DynamicShortcut[] = NO_DYNAMIC_SHORTCUTS
+const dynamicShortcutListeners = new Set<() => void>()
+
+/** Replace the table (`[]` clears it). */
+export function setDynamicShortcuts(entries: readonly DynamicShortcut[]): void {
+  const next = entries.length === 0 ? NO_DYNAMIC_SHORTCUTS : entries
+  if (next === dynamicShortcuts) return
+  dynamicShortcuts = next
+  for (const listener of [...dynamicShortcutListeners]) listener()
+}
+
+/** The table as of now; its identity only changes when it is replaced. */
+export function getDynamicShortcuts(): readonly DynamicShortcut[] {
+  return dynamicShortcuts
+}
+
+/** Hear every replacement of the table. Returns the unsubscribe. */
+export function subscribeDynamicShortcuts(listener: () => void): () => void {
+  dynamicShortcutListeners.add(listener)
+  return () => {
+    dynamicShortcutListeners.delete(listener)
+  }
+}
+
+/**
+ * The built-in action whose current binding collides with `shortcut`
+ * (matcher semantics, see `shortcutsConflict`), or `null`. An unbound action
+ * (`""`) collides with nothing.
+ */
+export function findBuiltInShortcutConflict(
+  shortcut: string,
+  settings: ShortcutSettings
+): ShortcutActionId | null {
+  for (const { id } of SHORTCUT_DEFINITIONS) {
+    const bound = settings[id]
+    if (bound && shortcutsConflict(bound, shortcut)) return id
+  }
+  return null
 }

@@ -1,25 +1,148 @@
 import {
   getActiveRemoteConnectionId,
   getShellTransport,
+  getServerBaseUrl,
   getTransport,
   isDesktop,
   isRemoteDesktopMode,
   notifyRemoteDesktopUnauthorized,
 } from "./transport"
-import { getCodegToken } from "./transport/web-auth"
+import {
+  codegAuthHeaders,
+  getCodegToken,
+  unauthorizedSource,
+} from "./transport/web-auth"
+import type { CallOptions } from "./transport/types"
 import { notifyWebUnauthorized } from "./transport/web-connection-store"
+import { isRelayEmbedded } from "./relay/embedded"
+import { shellUpload, type ShellUploadRequest } from "./relay/shell-upload"
+import { openAppPath, opensAppPagesInPlace } from "./relay/open-app-path"
+import { randomUUID } from "./utils"
 import { getCurrentEffectiveAppLocale } from "./i18n"
+import { openInMobileSettings } from "./mobile-settings-opener"
+import {
+  DEFAULT_FORGE_COMMENT_PAGE_SIZE,
+  DEFAULT_FORGE_FILES_PAGE_SIZE,
+  DEFAULT_FORGE_PAGE_SIZE,
+} from "./forge-list-prefs"
 import { TurnBusyError, isTurnInProgressRejection } from "./turn-busy"
+import { asRewindRefusedError } from "./rewind-refused"
+import { asConversationMovedError } from "./conversation-moved"
+import {
+  admittedOrThrow,
+  feedbackItemOrThrow,
+  permissionAnswerOrThrow,
+  readFeedbackOutcome,
+  readPermissionSettlement,
+  readPromptOutcome,
+} from "./extensions/acp-compat"
 import type { FolderThemeColor } from "./theme-presets"
+import type { FollowUpIntent } from "./task-follow-up"
 import type {
+  SrnAccountState,
+  SrnAccountSummary,
+  SrnCheckTrigger,
+  SrnSignOutResult,
+} from "./srn-account/types"
+import type {
+  CardClick,
+  MessageCheck,
   AgentType,
+  CliAccessStatus,
+  CliToolStatus,
   AgentDelegationDefaults,
   AgentOptionsSnapshot,
+  AssistantInfo,
+  AskAnswerOutcome,
+  AskPlanDecision,
+  ConversationTarget,
+  DispatchInfo,
+  DispatchMode,
+  ItemActResult,
+  ItemInfo,
+  PersonalAgentDraft,
+  PersonalAgentFile,
+  PersonalAgentInfo,
+  PersonalAgentSnapshot,
+  PersonalAgentApplied,
+  PersonalAgentOutputDoc,
+  RosterAct,
+  RosterEntry,
+  StepLine,
+  BotCreateDraft,
+  BotDeleteOptions,
+  BotImpact,
+  BotMade,
+  PersonalAgentSettingChange,
+  PersonalAgentPresence,
+  ProposalRule,
+  ProposalRuleView,
+  PersonalAgentHistoryResults,
+  PersonalAgentHistoryScope,
+  PersonalAgentGrades,
+  PersonalAgentHistoryStatus,
+  PersonalAgentProfile,
+  PersonalAgentProfileOp,
+  PersonalAgentToday,
+  PersonalAgentActivity,
+  Routine,
+  RoutineAction,
+  RoutineDraft,
+  RoutineRun,
+  PersonalAgentMeetProject,
+  PersonalAgentChoicePick,
+  PersonalAgentStats,
+  TimelineChanges,
+  TimelineCursor,
+  TimelinePage,
+  ThreadView,
+  TimelineRow,
   Automation,
   AutomationRun,
   AutomationDraft,
+  DeepSeekCatalogModel,
+  DeepSeekModelCatalog,
+  DeepSeekProviderRoute,
+  DeepSeekProviderRoutes,
+  ForgeAutoScanReport,
+  ForgeAutoStatus,
+  ForgeApproveResult,
+  ForgeChangeDetail,
+  ForgeCheckSummaryList,
+  ForgeChangedFileList,
+  ForgeComment,
+  ForgeCreateResult,
+  ForgeCommentList,
+  ForgeIdentity,
+  ForgeIssueList,
+  ForgeIssueRow,
+  ForgeIssuesCreateResult,
+  ForgeIssuesTaskDraftInput,
+  ForgeLabelList,
+  ForgeMergeMethod,
+  ForgeMergeOptions,
+  ForgePanelSettings,
+  ForgeRemote,
+  ForgeImage,
+  ForgeSettingsStore,
+  ForgeSort,
+  ForgeStateAction,
+  ForgeTab,
+  ForgeTaskDraftInput,
+  ForgeTaskLink,
+  WorkTask,
+  WorkTaskChangedFile,
+  WorkTaskConfig,
+  WorkTaskDraft,
+  WorkTaskEvent,
+  WorkTaskFolderSettings,
+  WorkTaskGuideDelivery,
+  WorkTaskTemplate,
+  WorkTaskUncommittedFile,
   ConversationSummary,
   ConversationDetail,
+  ConversationOutline,
+  ConversationTurnsPage,
   DbConversationDetail,
   FolderInfo,
   AgentStats,
@@ -28,17 +151,32 @@ import type {
   ConversationConnectionInfo,
   LiveSessionSnapshot,
   FeedbackItem,
+  FeedbackSubmitOutcome,
+  PermissionSettlement,
+  PromptHandle,
+  PromptOriginal,
+  PromptReroute,
+  PromptSendOutcome,
   QuestionAnswer,
   PlanApprovalAnswer,
   AcpAgentInfo,
   AcpAgentStatus,
+  AgentLatestRelease,
   AgentDiagnosticsReport,
   GrokStructuredConfig,
   CodexSandboxStructuredConfig,
   CursorStructuredConfig,
   CursorAuthStatus,
   CursorModelsResult,
+  QoderAuthStatus,
   CodexModelInfo,
+  CodexCatalogLookup,
+  CodexCatalogRequest,
+  CodexPlanPreview,
+  ProviderModelList,
+  ProviderModelsRequest,
+  CodexCatalogStatus,
+  CodexEndpointCatalogView,
   AgentSkillScope,
   AgentSkillLayout,
   AgentSkillItem,
@@ -54,10 +192,27 @@ import type {
   CustomImportResult,
   FolderHistoryEntry,
   FolderDetail,
+  FolderGroupDetail,
+  ConversationBranchTag,
+  ConversationTagDetail,
+  SidebarLayoutEntry,
+  FolderLinkDetail,
+  FolderLinkPlan,
+  FolderLinkRequestItem,
+  CanvasBoard,
+  CanvasBoardSummary,
+  CanvasMutation,
+  CanvasNode,
+  CanvasNodeKind,
+  CanvasNodeMovePayload,
+  CanvasSnapshot,
   CreateChatConversationResult,
   CreateChatDirResult,
   WorktreeResolution,
+  GitWorktreeRemoval,
   DbConversationSummary,
+  InboxSummary,
+  MoveConversationsResult,
   ImportResult,
   ImportSelectedResult,
   ScanResult,
@@ -65,6 +220,7 @@ import type {
   OpenedTab,
   OpenedTabsSnapshot,
   SaveTabsOutcome,
+  GitBlobBase64,
   GitStatusEntry,
   GitBranchList,
   GitHeadInfo,
@@ -76,11 +232,16 @@ import type {
   GitResetMode,
   GitConflictFileVersions,
   GitCommitResult,
+  CommitMessageSettings,
+  GeneratedCommitMessage,
+  GeneratedPrText,
+  PrTextSettings,
   GitRemote,
   GitStashEntry,
   PreflightResult,
   FolderCommand,
   TerminalInfo,
+  TerminalSnapshot,
   PromptInputBlock,
   FileTreeNode,
   WorkspaceFileEntry,
@@ -96,7 +257,11 @@ import type {
   AvailableTerminalShells,
   SystemLanguageSettings,
   SystemProxySettings,
+  CloseRequestPayload,
+  CloseWindowBehavior,
+  SystemCloseBehaviorSettingsView,
   SystemRenderingSettings,
+  SystemAutostartSettings,
   SystemTerminalSettings,
   LogSettings,
   LogSettingsView,
@@ -110,6 +275,7 @@ import type {
   GitHubAccountsSettings,
   GitHubTokenValidation,
   McpAppType,
+  LocalMcpScan,
   LocalMcpServer,
   McpMarketplaceProvider,
   McpMarketplaceItem,
@@ -119,13 +285,27 @@ import type {
   ChatChannelMessageLog,
   WebhookConfig,
   ModelProviderInfo,
+  ProviderEndpoint,
+  ProviderModelEntry,
+  ProviderProtocol,
   UpdateModelProviderResult,
-  PluginCheckSummary,
+  OpencodePluginList,
   OpenCodeCatalogProvider,
+  OpenCodeConnectKeyRequest,
+  OpenCodeCredentialChange,
+  OpenCodeIntegration,
   QuickMessage,
   OfficecliInfo,
   OfficecliSkill,
   SkillSyncReport,
+  StopReply,
+  TokenUsageFacets,
+  TokenUsageFilter,
+  TokenUsageReport,
+  TokenUsageSyncResult,
+  TokenUsageSyncStatus,
+  UsageLimitsSettings,
+  UsageLimitsSnapshot,
 } from "./types"
 
 export async function listConversations(params?: {
@@ -168,7 +348,11 @@ export async function acpConnect(
   workingDir?: string,
   sessionId?: string,
   preferredModeId?: string | null,
-  preferredConfigValues?: Record<string, string> | null
+  preferredConfigValues?: Record<string, string> | null,
+  /** The existing conversation this connect opens (a real row id). Its own
+   *  stored selection then wins over the preferences above, which are only
+   *  the new-conversation default (codeg#1179). */
+  conversationId?: number | null
 ): Promise<string> {
   return getTransport().call("acp_connect", {
     agentType,
@@ -176,6 +360,25 @@ export async function acpConnect(
     sessionId: sessionId ?? null,
     preferredModeId: preferredModeId ?? null,
     preferredConfigValues: preferredConfigValues ?? null,
+    conversationId: conversationId ?? null,
+  })
+}
+
+/**
+ * Record the composer's pending mode pick on a connection — never sent to the
+ * agent; the tab applies it at its next send. `initial` = a draft's one-time
+ * hand-over at its first send: applied only while no pick was made on the
+ * connection. Resolves to whether it applied.
+ */
+export async function acpSetComposerMode(
+  connectionId: string,
+  modeId: string | null,
+  initial = false
+): Promise<boolean> {
+  return getTransport().call("acp_set_composer_mode", {
+    connectionId,
+    modeId,
+    initial,
   })
 }
 
@@ -191,8 +394,8 @@ export async function acpConnect(
  * would blow axum's 2 MiB `DefaultBodyLimit` and 413 the send.
  *
  * `shouldStrip` is false on a local desktop workspace (Tauri IPC has no body
- * limit and there is no uploads dir to hydrate from), so those blocks pass
- * through byte-identical. Under `shouldStrip`, a `file://` uri on an image
+ * limit, and an image there is never uploaded to be hydrated back), so those
+ * blocks pass through byte-identical. Under `shouldStrip`, a `file://` uri on an image
  * block can only have come from an upload — every web/remote attach path
  * routes through `/upload_attachment` first — so uri presence is the marker.
  * Pure; exported for tests.
@@ -225,15 +428,36 @@ export function stripUploadedImagePayloads(
   })
 }
 
-export async function acpPrompt(
+/** An edited message's rewind target, riding on its own prompt: the backend
+ *  cuts the agent's session back to just before the message it replaces and
+ *  admits the prompt in the same step ("edit and resend", claude-agent-acp
+ *  0.112.0 / codex-acp 2.12.0; see `crate::acp::rewind`). The message is
+ *  named by the agent's id for it and checked by its text. */
+export interface PromptRewindTarget {
+  agentMessageId: string
+  text: string
+}
+
+/**
+ * Send a prompt and read what the backend did with it (`PromptSendOutcome`):
+ * `admitted`, `rerouted` (admitted but not consumed — queue the handle) or
+ * `denied` (an extension refused; nothing changed). The rejections are the
+ * ones `acpPrompt` documents. `promptHandle` sends a queued admission instead
+ * of `blocks`; it cannot ride with `rewind`.
+ */
+export async function acpPromptOutcome(
   connectionId: string,
   blocks: PromptInputBlock[],
-  folderId: number | null = null,
-  conversationId: number | null = null,
-  clientMessageId: string | null = null
-): Promise<void> {
+  opts: {
+    folderId?: number | null
+    conversationId?: number | null
+    clientMessageId?: string | null
+    rewind?: PromptRewindTarget | null
+    promptHandle?: PromptHandle | null
+  } = {}
+): Promise<PromptSendOutcome> {
   try {
-    await getTransport().call("acp_prompt", {
+    const raw = await getTransport().call<unknown>("acp_prompt", {
       connectionId,
       // Strip in every mode where the prompt leaves through an HTTP body:
       // pure web (`!isDesktop`) and desktop-attached-to-remote-workspace.
@@ -241,14 +465,41 @@ export async function acpPrompt(
         blocks,
         !isDesktop() || getActiveRemoteConnectionId() !== null
       ),
-      folderId,
-      conversationId,
-      clientMessageId,
+      folderId: opts.folderId ?? null,
+      conversationId: opts.conversationId ?? null,
+      clientMessageId: opts.clientMessageId ?? null,
+      ...(opts.rewind ? { rewind: opts.rewind } : {}),
+      ...(opts.promptHandle ? { promptHandle: opts.promptHandle } : {}),
     })
+    return readPromptOutcome(raw)
   } catch (e) {
     if (isTurnInProgressRejection(e)) throw new TurnBusyError()
-    throw e
+    throw asConversationMovedError(e) ?? asRewindRefusedError(e) ?? e
   }
+}
+
+/**
+ * Send a prompt; resolves once it went out. Rejects with `TurnBusyError`
+ * (a turn is in flight: queue the draft), `ConversationMovedError`,
+ * `RewindRefusedError`, `PromptDeniedError` (an extension refused it), or the
+ * backend's error. A rerouted prompt rejects as `TurnBusyError` until the
+ * composer queues handles (see `admittedOrThrow`).
+ */
+export async function acpPrompt(
+  connectionId: string,
+  blocks: PromptInputBlock[],
+  folderId: number | null = null,
+  conversationId: number | null = null,
+  clientMessageId: string | null = null,
+  rewind: PromptRewindTarget | null = null
+): Promise<void> {
+  const outcome = await acpPromptOutcome(connectionId, blocks, {
+    folderId,
+    conversationId,
+    clientMessageId,
+    rewind,
+  })
+  admittedOrThrow(outcome)
 }
 
 export async function acpSetMode(
@@ -294,18 +545,23 @@ export async function acpFork(
   connectionId: string,
   // Linkage for a conversation opened from history: its connection resumed via
   // session_id but the row isn't bound to the connection until the first prompt
-  // fires, and a fork-send forks BEFORE that prompt. Passing these lets the
-  // backend adopt the row so the fork doesn't reject as unlinked. Ignored once
-  // the connection is already linked (a new-conversation-then-fork). See
-  // `ConnectionManager::fork_session`.
+  // fires, and forking from a rendered turn needs no prompt at all. Passing
+  // these lets the backend adopt the row so the fork doesn't reject as
+  // unlinked. Ignored once the connection is already linked (a
+  // new-conversation-then-fork). See `ConnectionManager::fork_session`.
   conversationId?: number | null,
-  folderId?: number | null
+  folderId?: number | null,
+  // "Fork from here": the rendered turn to fork at. The UI always passes one;
+  // omitting it forks at the tail, which the backend also falls back to for a
+  // turn the agent cannot name — its call, see `resolve_fork_point`.
+  forkFromTurnId?: string | null
 ): Promise<ForkResult> {
   try {
     return await getTransport().call("acp_fork", {
       connectionId,
       conversationId: conversationId ?? null,
       folderId: folderId ?? null,
+      forkFromTurnId: forkFromTurnId ?? null,
     })
   } catch (e) {
     // A fork is serialized with prompts on the backend: it returns
@@ -316,16 +572,54 @@ export async function acpFork(
   }
 }
 
+/**
+ * Stop one AIR async task (`_session/async_task/stop`).
+ *
+ * Resolves to the adapter's own verdict, NOT "the request went through": it
+ * answers `false` for a task it declines to stop (unknown, already finished, or
+ * a stop already in flight). The visible result — the task's terminal state and
+ * the agent's acknowledgement — arrives on the session channel either way, so
+ * callers use this only to avoid claiming they stopped something they didn't.
+ */
+export async function acpStopAsyncTask(
+  connectionId: string,
+  taskId: string
+): Promise<boolean> {
+  return getTransport().call("acp_stop_async_task", { connectionId, taskId })
+}
+
+/**
+ * Answer a permission request and read whether the answer took effect
+ * (`PermissionSettlement`): `settled`, `notFound` (the request is gone), or
+ * `invalidState` (refused; the request stays open).
+ */
+export async function acpRespondPermissionSettlement(
+  connectionId: string,
+  requestId: string,
+  optionId: string
+): Promise<PermissionSettlement> {
+  const raw = await getTransport().call<unknown>("acp_respond_permission", {
+    connectionId,
+    requestId,
+    optionId,
+  })
+  return readPermissionSettlement(raw)
+}
+
+/**
+ * Answer a permission request. Resolves when the card may go: the answer
+ * took effect, or the request is already gone. Rejects with
+ * `PermissionAnswerRefusedError` when the answer was refused and the request
+ * is still open (the card stays), or with the backend's error.
+ */
 export async function acpRespondPermission(
   connectionId: string,
   requestId: string,
   optionId: string
 ): Promise<void> {
-  return getTransport().call("acp_respond_permission", {
-    connectionId,
-    requestId,
-    optionId,
-  })
+  return permissionAnswerOrThrow(
+    await acpRespondPermissionSettlement(connectionId, requestId, optionId)
+  )
 }
 
 /**
@@ -365,8 +659,19 @@ export async function acpAnswerPlanApproval(
   })
 }
 
-export async function acpDisconnect(connectionId: string): Promise<void> {
-  return getTransport().call("acp_disconnect", { connectionId })
+export function acpDisconnect(connectionId: string): Promise<void>
+export function acpDisconnect(
+  connectionId: string,
+  onlyIfIdle: true
+): Promise<boolean>
+export function acpDisconnect(
+  connectionId: string,
+  onlyIfIdle?: true
+): Promise<void | boolean> {
+  return getTransport().call(
+    "acp_disconnect",
+    onlyIfIdle ? { connectionId, onlyIfIdle } : { connectionId }
+  )
 }
 
 export async function acpTouchConnection(
@@ -438,6 +743,27 @@ export async function acpDownloadAgentBinary(
   })
 }
 
+/**
+ * Upgrade an agent codeg launches but does not install (Kiro CLI) through the
+ * vendor's own updater, streaming its output on the install topic. Resolves to
+ * the version found afterwards — the same one when nothing newer existed.
+ */
+export async function acpUpdateSystemAgent(
+  agentType: AgentType,
+  taskId: string
+): Promise<string | null> {
+  // The updater downloads a whole build (Kiro's are 150–360 MB), and the
+  // backend gives it up to 15 minutes (`SYSTEM_UPDATE_TIMEOUT`). Outlast that,
+  // so a slow update ends with the backend's own answer instead of the default
+  // 60 s web-call timeout — which would report a failure and free the Upgrade
+  // button while the updater is still running.
+  return getTransport().call(
+    "acp_update_system_agent",
+    { agentType, taskId },
+    { timeoutMs: 16 * 60_000 }
+  )
+}
+
 export async function acpInstallUvTool(taskId: string): Promise<void> {
   // uv install downloads + extracts the toolchain from GitHub; allow well
   // beyond the default 60s web-call timeout so slow networks don't surface a
@@ -453,6 +779,17 @@ export async function acpDetectAgentLocalVersion(
   agentType: AgentType
 ): Promise<string | null> {
   return getTransport().call("acp_detect_agent_local_version", { agentType })
+}
+
+/**
+ * The newest upstream release of an agent that is newer than codeg's pinned
+ * version and that Custom install can fetch; `null` when there is none. Hits
+ * npm or the ACP registry, so callers ask once per visit, not per render.
+ */
+export async function acpFetchAgentLatestRelease(
+  agentType: AgentType
+): Promise<AgentLatestRelease | null> {
+  return getTransport().call("acp_fetch_agent_latest_release", { agentType })
 }
 
 export async function acpPrepareNpxAgent(
@@ -484,7 +821,6 @@ export async function acpUpdateAgentPreferences(
     enabled: boolean
     env: Record<string, string>
     config_json?: string | null
-    opencode_auth_json?: string | null
     codex_auth_json?: string | null
     codex_config_toml?: string | null
   }
@@ -494,7 +830,6 @@ export async function acpUpdateAgentPreferences(
     enabled: params.enabled,
     env: params.env,
     configJson: params.config_json ?? null,
-    opencodeAuthJson: params.opencode_auth_json ?? null,
     codexAuthJson: params.codex_auth_json ?? null,
     codexConfigToml: params.codex_config_toml ?? null,
   })
@@ -507,15 +842,27 @@ export async function acpUpdateAgentEnv(
   params: {
     enabled: boolean
     env: Record<string, string>
-    modelProviderId?: number | null
+    /** The provider to bind; absent or null unbinds. */
+    binding?: ProviderBindingArgs | null
   }
 ): Promise<number> {
   return getTransport().call("acp_update_agent_env", {
     agentType,
     enabled: params.enabled,
     env: params.env,
-    modelProviderId: params.modelProviderId ?? null,
+    modelProviderId: params.binding?.modelProviderId ?? null,
+    modelProviderProtocol: params.binding?.modelProviderProtocol ?? null,
+    modelProviderModel: params.binding?.modelProviderModel ?? null,
   })
+}
+
+/** A provider binding as `acp_update_agent_env` takes it: the provider, the
+ *  format to talk it in (the agent's first one it serves when null), and the
+ *  agent's own model value for it. */
+export interface ProviderBindingArgs {
+  modelProviderId: number
+  modelProviderProtocol: ProviderProtocol | null
+  modelProviderModel: string | null
 }
 
 /** Returns the number of running sessions left on stale config by this save
@@ -524,12 +871,19 @@ export async function acpUpdateAgentConfig(
   agentType: AgentType,
   params: {
     config_json?: string | null
-    opencode_auth_json?: string | null
+    system_instructions_content?: string | null
+    /** The instructions file the editor showed: the content is written there
+     *  (the agent's own file only), not to a fresh resolution. */
+    system_instructions_file_path?: string | null
     codex_auth_json?: string | null
     codex_config_toml?: string | null
-    /** Compact structured codex model list; backend regenerates the
-     * `model_catalog_json` catalog files from it (config.toml keys are patched
-     * into `codex_config_toml` text by the caller). */
+    /** The config.toml text the draft was loaded from: a key codeg manages
+     * (`model_catalog_json`, root `model` while a catalog is published) that
+     * differs from it was edited by hand, and the save is refused. */
+    codex_config_toml_baseline?: string | null
+    /** Compact structured codex model list. The backend publishes what it
+     * makes (catalog file, `model_catalog_json`, root `model`) through one
+     * commit; callers send config.toml without patching those keys. */
     codex_model_catalog?: string | null
     /** Codex sandbox / approval controls; merged onto the on-disk config.toml
      * server-side. Governs the turns codex starts itself (/goal, /review,
@@ -549,9 +903,11 @@ export async function acpUpdateAgentConfig(
   return getTransport().call("acp_update_agent_config", {
     agentType,
     configJson: params.config_json ?? null,
-    opencodeAuthJson: params.opencode_auth_json ?? null,
+    systemInstructionsContent: params.system_instructions_content ?? null,
+    systemInstructionsFilePath: params.system_instructions_file_path ?? null,
     codexAuthJson: params.codex_auth_json ?? null,
     codexConfigToml: params.codex_config_toml ?? null,
+    codexConfigTomlBaseline: params.codex_config_toml_baseline ?? null,
     codexModelCatalog: params.codex_model_catalog ?? null,
     codexSandbox: params.codex_sandbox ?? null,
     grokConfigToml: params.grok_config_toml ?? null,
@@ -559,6 +915,17 @@ export async function acpUpdateAgentConfig(
     cursorCliConfigJson: params.cursor_cli_config_json ?? null,
     cursorStructured: params.cursor_structured ?? null,
   })
+}
+
+/**
+ * Probe `qoder status -o json` for the Qoder auth card. The optional live
+ * personal access token lets the probe report on the credential that is on
+ * screen rather than a stale saved one.
+ */
+export async function acpQoderAuthStatus(
+  personalAccessToken?: string
+): Promise<QoderAuthStatus> {
+  return getTransport().call("acp_qoder_auth_status", { personalAccessToken })
 }
 
 /**
@@ -650,21 +1017,6 @@ export async function acpUpdateKimiCodeConfig(params: {
 }
 
 /**
- * List the models an API key + endpoint can access (GET `<baseUrl>/models`).
- * Validates the key and powers the Kimi settings model picker; throws with the
- * provider's error message on failure.
- */
-export async function acpFetchKimiModels(params: {
-  baseUrl: string
-  apiKey: string
-}): Promise<string[]> {
-  return getTransport().call("acp_fetch_kimi_models", {
-    baseUrl: params.baseUrl,
-    apiKey: params.apiKey,
-  })
-}
-
-/**
  * Apply a structured Pi config update. Merge-writes pi's native
  * `~/.pi/agent/settings.json` (`defaultProvider` / `defaultModel` /
  * `defaultThinkingLevel`) and, when an API key is supplied,
@@ -680,6 +1032,16 @@ export async function acpUpdatePiConfig(params: {
    * `models.json` (with `customApi` as the wire protocol). Omit for built-ins. */
   customBaseUrl?: string
   customApi?: string
+  /** Reasoning declaration for `model` inside the custom provider — pi refuses every
+   * thinking level for a model that doesn't declare one. Omit to leave whatever the
+   * entry already says untouched (built-in providers carry pi's own declaration). */
+  modelReasoning?: {
+    reasoning: boolean
+    thinkingLevelMap: Record<string, string | null>
+  }
+  /** The custom provider's whole model list (the chosen model always kept);
+   * omit to add the model to whatever the list holds. */
+  customModels?: string[]
 }): Promise<void> {
   return getTransport().call("acp_update_pi_config", {
     provider: params.provider,
@@ -688,6 +1050,8 @@ export async function acpUpdatePiConfig(params: {
     apiKey: params.apiKey ?? null,
     customBaseUrl: params.customBaseUrl ?? null,
     customApi: params.customApi ?? null,
+    modelReasoning: params.modelReasoning ?? null,
+    customModels: params.customModels ?? null,
   })
 }
 
@@ -703,9 +1067,107 @@ export async function loadPiConfig(): Promise<{
   authProviders: string[]
   /** Custom/self-hosted providers defined in `models.json`, sorted by id. Used
    * to rehydrate the custom-provider form and detect a custom `defaultProvider`. */
-  customProviders: { id: string; baseUrl: string; api: string }[]
+  customProviders: {
+    id: string
+    baseUrl: string
+    api: string
+    /** Models the provider defines, sorted by id. `reasoning: null` means the
+     * entry never declared one — distinct from an explicit `false`. */
+    models: {
+      id: string
+      reasoning: boolean | null
+      thinkingLevelMap: Record<string, string | null>
+    }[]
+  }[]
 }> {
   return getTransport().call("acp_load_pi_config", {})
+}
+
+/** One built-in model's thinking capability, as pi's own registry reports it. */
+export interface PiModelCapability {
+  provider: string
+  id: string
+  reasoning: boolean
+  thinkingLevelMap: Record<string, string | null>
+}
+
+/**
+ * Whether pi answered the catalog query, and if not, why — `models` is empty
+ * unless this is `ok`. An `ok` list covers only providers pi has credentials for.
+ */
+export type PiCatalogStatus =
+  | "ok"
+  | "not_found"
+  | "relative_path"
+  | "failed"
+  | "timed_out"
+
+export interface PiModelCatalog {
+  status: PiCatalogStatus
+  models: PiModelCapability[]
+}
+
+/**
+ * pi's built-in model catalog, asked of the configured pi runtime (offline — no
+ * session, no prompt, no network).
+ */
+export async function listPiModelCapabilities(): Promise<PiModelCatalog> {
+  return getTransport().call("acp_list_pi_model_capabilities", {})
+}
+
+/**
+ * Read the DeepSeek Harness model catalog — `llm-deepseek.models` in
+ * `$DSH_HOME/settings.yaml` — for the settings panel. A missing document is
+ * "inheriting the agent's built-in list", not an error; an unreadable one
+ * arrives as `error` so the panel can refuse to edit it.
+ */
+export async function loadDeepSeekModelCatalog(
+  version?: string | null
+): Promise<DeepSeekModelCatalog> {
+  return getTransport().call("acp_load_deepseek_model_catalog", {
+    version: version ?? null,
+  })
+}
+
+/**
+ * Store the DeepSeek Harness model catalog, replacing `llm-deepseek.models`
+ * and leaving every other key (and every comment) in the document alone.
+ *
+ * `null` — and an empty list — REMOVE the key, so the agent's built-in catalog
+ * is inherited again. Invalid entries are rejected before anything is written.
+ * The agent reads the document at launch, so a save reaches sessions started
+ * after it, not the ones already running.
+ */
+export async function updateDeepSeekModelCatalog(
+  models: DeepSeekCatalogModel[] | null,
+  version?: string | null
+): Promise<void> {
+  return getTransport().call("acp_update_deepseek_model_catalog", {
+    models,
+    version: version ?? null,
+  })
+}
+
+/**
+ * Read the DeepSeek Harness provider routes — `llm-pi-ai.providers` in the
+ * bridge's own `$DSH_HOME/deepseek-acp/settings.yaml`. While that document does
+ * not exist the routes come from the legacy harness documents the bridge
+ * imports, and `source` says which one.
+ */
+export async function loadDeepSeekProviderRoutes(): Promise<DeepSeekProviderRoutes> {
+  return getTransport().call("acp_load_deepseek_provider_routes", {})
+}
+
+/**
+ * Store the DeepSeek Harness provider routes, replacing `llm-pi-ai.providers`
+ * in the bridge's own document and leaving every other key (and every other
+ * section) alone. `null` — and an empty list — REMOVE the routes, so only the
+ * official DeepSeek route remains.
+ */
+export async function updateDeepSeekProviderRoutes(
+  routes: DeepSeekProviderRoute[] | null
+): Promise<void> {
+  return getTransport().call("acp_update_deepseek_provider_routes", { routes })
 }
 
 /**
@@ -719,6 +1181,188 @@ export async function acpValidatePiCommand(command: string): Promise<{
   version: string | null
 }> {
   return getTransport().call("acp_validate_pi_command", { command })
+}
+
+/** One repo-shipped pi resource that only loads once the workspace is trusted. */
+export type PiProjectResource = {
+  path: string
+  /** Display kind, e.g. `.pi/extensions`, `.agents/skills`. */
+  kind: string
+  /**
+   * True when loading it means running repo-controlled code at pi startup
+   * (`.pi/extensions` modules, `.pi/settings.json` project packages) rather than
+   * just feeding pi repo-controlled text.
+   */
+  executesCode: boolean
+}
+
+export type PiProjectTrustState = {
+  workspace: string
+  resources: PiProjectResource[]
+  /** `null` ⇒ nobody has decided, so pi leaves the resources unloaded. */
+  decision: boolean | null
+  /** Deciding directory — may be an ancestor of `workspace`. */
+  decidedAt: string | null
+  trustFile: string
+  /**
+   * Whether the user has confirmed this folder's grant in codeg. A trusted but
+   * unacknowledged folder is one an older build auto-trusted without asking, so
+   * the backend refuses to launch pi there until it is answered.
+   */
+  acknowledged: boolean
+}
+
+/**
+ * Step one of a browser-free Antigravity sign-in. Mirrors
+ * `AntigravityLoginStart` in src-tauri/src/acp/antigravity_login.rs.
+ * `agy acp --login` always asks for consent, so there is always a link.
+ */
+export type AntigravityLoginStart = {
+  /** Opaque id for this attempt; pass it back to finish/cancel. */
+  handle: string
+  /** The Google consent URL — open it in any browser, on any machine. */
+  authUrl: string
+  /**
+   * Where the browser lands after consent. The CLI asks the user to paste
+   * that address (or the code) back, so the panel shows it as the expected
+   * next step.
+   */
+  redirectUri: string
+  methodId: string
+  /** codeg ends the waiting sign-in after this many seconds. */
+  expiresInSecs: number
+}
+
+/** Step two's answer. Mirrors `AntigravityLoginOutcome` in the same file. */
+export type AntigravityLoginOutcome = {
+  signedIn: boolean
+  /** The agent's own words when it refused; `null` on success. */
+  message: string | null
+  /**
+   * Whether the same link still works. True only when codeg rejected the paste
+   * itself — the CLI never saw it, so the consent already given is still good
+   * and only the paste needs fixing. False once the code went out:
+   * `agy acp --login` consumes it and exits.
+   */
+  retryable: boolean
+}
+
+/**
+ * Begin signing in to Antigravity on a machine with no browser.
+ *
+ * `agy acp --login` prints a Google consent URL and waits on stdin for the
+ * authorization code. The backend spawns that child, scrapes the link, and
+ * hands it back so the consent can happen in whatever browser the user has.
+ */
+export async function acpAntigravityLoginStart(
+  methodId: string
+): Promise<AntigravityLoginStart> {
+  // The backend spawns `agy acp --login` and waits up to 20s for the printed
+  // link. The remote-desktop proxy's 30s default leaves little margin on a
+  // loaded machine, so the ceiling clears the backend's own generously.
+  return getTransport().call(
+    "acp_antigravity_login_start",
+    { methodId },
+    { timeoutMs: 180_000 }
+  )
+}
+
+/**
+ * Finish that sign-in with the authorization code (or the full address the
+ * browser landed on). The backend writes it to the `agy acp --login` child's
+ * stdin and waits for the CLI to exchange it and store the credential.
+ */
+export async function acpAntigravityLoginFinish(
+  handle: string,
+  redirect: string
+): Promise<AntigravityLoginOutcome> {
+  // Up to 180s for the CLI's token exchange. Timing out under that would be the
+  // worst case available: the attempt is already spent, so the sign-in cannot
+  // be retried, and its result would be lost with it.
+  return getTransport().call(
+    "acp_antigravity_login_finish",
+    { handle, redirect },
+    { timeoutMs: 240_000 }
+  )
+}
+
+/** Abandon a pending browser-free sign-in and stop its agent process. */
+export async function acpAntigravityLoginCancel(handle: string): Promise<void> {
+  return getTransport().call("acp_antigravity_login_cancel", { handle })
+}
+
+/**
+ * Clear the credential Antigravity is holding (through the CLI's ACP
+ * `logout`), so the next sign-in can reach a different Google account.
+ * Running Antigravity sessions end first, since they would write it back.
+ */
+export async function acpAntigravitySignOut(): Promise<void> {
+  // The backend spawns `agy acp` and puts two requests to it, 30s each, after
+  // ending any sign-in still exchanging a code. The transport defaults — 60s
+  // on web, 30s through the remote-desktop proxy — could abort mid-way.
+  return getTransport().call(
+    "acp_antigravity_sign_out",
+    {},
+    { timeoutMs: 180_000 }
+  )
+}
+
+/**
+ * Which repo-shipped pi resources a workspace ships, and whether any trust
+ * decision already covers it. Read-only.
+ */
+export async function acpPiProjectTrustState(
+  workspace: string
+): Promise<PiProjectTrustState> {
+  return getTransport().call("acp_pi_project_trust_state", { workspace })
+}
+
+/**
+ * Record (`true`/`false`) or clear (`null`) a project-trust decision in pi's
+ * `trust.json`. The only path that writes trust — call it from an explicit user
+ * action, never automatically: a `true` here lets the repo's `.pi/extensions`
+ * execute at pi startup, is inherited by every subdirectory, and also applies to
+ * the user's standalone `pi` CLI.
+ */
+export async function acpPiSetProjectTrust(
+  workspace: string,
+  trusted: boolean | null
+): Promise<void> {
+  return getTransport().call("acp_pi_set_project_trust", { workspace, trusted })
+}
+
+/** One decision recorded in pi's `trust.json`. */
+export type PiTrustEntry = {
+  path: string
+  trusted: boolean
+}
+
+/**
+ * Record that the user reviewed an existing grant and chose to keep it, which
+ * clears the launch gate for that folder. Leaves pi's `trust.json` alone — the
+ * grant itself isn't changing, only codeg's record that it was confirmed.
+ */
+export async function acpPiAcknowledgeProjectTrust(
+  workspace: string
+): Promise<void> {
+  return getTransport().call("acp_pi_acknowledge_project_trust", { workspace })
+}
+
+/** Every decision in pi's `trust.json`, for review and revocation. */
+export async function acpPiListTrustEntries(): Promise<PiTrustEntry[]> {
+  return getTransport().call("acp_pi_list_trust_entries", {})
+}
+
+/**
+ * Trust `path` for Cursor, which refuses to open a session in a folder it does
+ * not trust (`cursor_workspace_trust_required`): writes the marker Cursor's own
+ * interactive trust prompt writes. Pass the folder exactly as Cursor named it.
+ * Call it from an explicit user action only — trusting lets Cursor load the
+ * folder's own `.cursor` configuration, and the standalone `cursor-agent`
+ * honours it too. Resolves with the path now trusted.
+ */
+export async function acpCursorTrustWorkspace(path: string): Promise<string> {
+  return getTransport().call("acp_cursor_trust_workspace", { path })
 }
 
 /**
@@ -822,6 +1466,13 @@ export interface CustomAgentInfo {
   source: string
   /** Optional command that prints the locally installed version. */
   versionProbe: string | null
+  /**
+   * User declaration that the agent accepts MCP servers on the ACP wire —
+   * for a custom agent, codeg's built-in codeg-mcp companion. Off means the
+   * connection is made without it, for agents that fail `session/new` when
+   * any server is sent.
+   */
+  supportsMcp: boolean
   /** False when the definition cannot launch here (e.g. no build for this OS). */
   launchable: boolean
   problem: string | null
@@ -867,8 +1518,64 @@ export async function acpSaveCustomAgent(params: {
   source?: string
   /** Optional version-probe command; full-replace like the skills fields. */
   versionProbe?: string | null
+  /**
+   * MCP declaration. Omitted = the backend keeps the stored row's value (or
+   * on, for a new row) — the safe default here is what is already stored.
+   */
+  supportsMcp?: boolean
 }): Promise<void> {
   return getTransport().call("acp_save_custom_agent", { params })
+}
+
+/**
+ * Change ONE declaration on a stored custom-agent definition.
+ *
+ * `acp_save_custom_agent` is a full replace: a declaration the payload leaves
+ * out is cleared, not kept — so a caller that edits one field has to send every
+ * other field back. That makes the payload only as fresh as whatever the caller
+ * is holding, and the settings page renders several independent cards over the
+ * SAME definition, each loaded once on mount. Sending a card's own snapshot
+ * therefore lets it revert a save another card made after it mounted (turn MCP
+ * off in one card, flip a skills switch in the other, and MCP comes back on).
+ *
+ * So the definition is re-read here, immediately before the write, and the
+ * patch is applied to THAT. Callers pass only what they are actually changing,
+ * and a stale card cannot resurrect a value it never showed. The remaining
+ * window is read-to-write, which is as narrow as this gets without a
+ * compare-and-swap on the backend.
+ */
+export async function acpPatchCustomAgent(
+  registryId: string,
+  patch: Partial<
+    Pick<
+      CustomAgentInfo,
+      "skillsSharedStore" | "skillsDir" | "supportsMcp" | "versionProbe"
+    >
+  >
+): Promise<void> {
+  const current = (await acpListCustomAgents()).find(
+    (a) => a.registryId === registryId
+  )
+  if (!current) {
+    // Deleted from another window while this card was open. Failing is right:
+    // saving would re-create the definition the user just removed.
+    throw new Error(`Custom agent ${registryId} no longer exists`)
+  }
+  return acpSaveCustomAgent({
+    registryId: current.registryId,
+    name: current.name,
+    description: current.description,
+    version: current.version,
+    distributionKind: current.distributionKind as CustomDistributionKind,
+    spec: current.spec,
+    iconUrl: current.iconUrl,
+    source: current.source,
+    skillsSharedStore: current.skillsSharedStore,
+    skillsDir: current.skillsDir,
+    supportsMcp: current.supportsMcp,
+    versionProbe: current.versionProbe,
+    ...patch,
+  })
 }
 
 export async function acpDeleteCustomAgent(
@@ -943,7 +1650,7 @@ export async function acpPreflight(
   })
 }
 
-export async function opencodeListPlugins(): Promise<PluginCheckSummary> {
+export async function opencodeListPlugins(): Promise<OpencodePluginList> {
   return getTransport().call("opencode_list_plugins", {})
 }
 
@@ -967,27 +1674,118 @@ export async function codexBundledCatalog(
   })
 }
 
-export async function opencodeInstallPlugins(
-  taskId: string,
-  names?: string[] | null
-): Promise<void> {
-  return getTransport().call("opencode_install_plugins", {
-    names: names ?? null,
-    taskId,
+/** Every integration OpenCode 2 knows (providers, mostly), with how each is
+ *  connected. Asked of OpenCode itself, with the environment a session would
+ *  launch it with; never carries a secret. Needs OpenCode 2 installed. */
+export async function opencodeListIntegrations(): Promise<
+  OpenCodeIntegration[]
+> {
+  return getTransport().call("opencode_list_integrations", {})
+}
+
+/** Store an API key for an OpenCode integration in OpenCode's own credential
+ *  store. Returns the integrations as that leaves them, and how many running
+ *  OpenCode sessions need a restart to use it. */
+export async function opencodeConnectKey(
+  request: OpenCodeConnectKeyRequest
+): Promise<OpenCodeCredentialChange> {
+  return getTransport().call("opencode_connect_key", { request })
+}
+
+/** Remove every credential OpenCode stores for an integration. */
+export async function opencodeDisconnectProvider(
+  integrationId: string
+): Promise<OpenCodeCredentialChange> {
+  return getTransport().call("opencode_disconnect_provider", {
+    integrationId,
   })
 }
 
-export async function opencodeUninstallPlugin(
-  name: string
-): Promise<PluginCheckSummary> {
-  return getTransport().call("opencode_uninstall_plugin", { name })
+/** Fetch a provider's model list for the settings page, without publishing
+ *  it (the next save does). A native catalog is checked by the codex that
+ *  would run; the answer is cached for that save. */
+export async function codexFetchEndpointCatalog(
+  params: CodexCatalogRequest
+): Promise<CodexEndpointCatalogView> {
+  return getTransport().call("codex_fetch_endpoint_catalog", { params })
+}
+
+/** What saving this Codex draft would make of the keys codeg manages. Never
+ *  fetches, checks or writes. */
+export async function codexCatalogPlanPreview(params: {
+  configToml: string
+  authJson?: string | null
+  modelList?: string | null
+}): Promise<CodexPlanPreview> {
+  return getTransport().call("codex_catalog_plan_preview", { params })
+}
+
+/** The published provider list, when it answers this request. */
+export async function codexEndpointCatalogPublished(
+  params: CodexCatalogRequest
+): Promise<CodexCatalogLookup> {
+  return getTransport().call("codex_endpoint_catalog_published", { params })
+}
+
+/** The cached answer to exactly this request. Never fetches. */
+export async function codexEndpointCatalogCached(
+  params: CodexCatalogRequest
+): Promise<CodexCatalogLookup> {
+  return getTransport().call("codex_endpoint_catalog_cached", { params })
+}
+
+/** What is published under codeg's CODEX_HOME, and how refreshing it goes. */
+export async function codexEndpointCatalogStatus(): Promise<CodexCatalogStatus> {
+  return getTransport().call("codex_endpoint_catalog_status", {})
+}
+
+/** "Refresh now": fetch the provider list whatever its age and publish what
+ *  the current settings make of it. */
+export async function codexRefreshEndpointCatalog(): Promise<CodexCatalogStatus> {
+  return getTransport().call("codex_refresh_endpoint_catalog", {})
+}
+
+/** Declare `spec` in OpenCode's `plugins`; OpenCode installs a package plugin
+ *  itself the next time a session starts. */
+export async function opencodeAddPlugin(
+  spec: string
+): Promise<OpencodePluginList> {
+  return getTransport().call("opencode_add_plugin", { spec })
+}
+
+/** Remove every declaration of `spec` from OpenCode's plugin lists. */
+export async function opencodeRemovePlugin(
+  spec: string
+): Promise<OpencodePluginList> {
+  return getTransport().call("opencode_remove_plugin", { spec })
 }
 
 export async function acpListAgentSkills(params: {
   agentType: AgentType
   workspacePath?: string | null
+  /** Also list the dangling links under a skill's name (owner `broken`), so
+   *  they can be repaired or removed. Only the Harness page asks: an older
+   *  backend ignores it. */
+  includeBroken?: boolean
 }): Promise<AgentSkillsListResult> {
   return getTransport().call("acp_list_agent_skills", {
+    agentType: params.agentType,
+    workspacePath: params.workspacePath ?? null,
+    ...(params.includeBroken ? { includeBroken: true } : {}),
+  })
+}
+
+/**
+ * The skills an agent's sessions can load, for the composer menus. For
+ * OpenCode that is every skill it reads (`.claude` folders and the folders
+ * above the workspace included), more than the Skills settings page manages
+ * through {@link acpListAgentSkills}; for every other agent the two agree.
+ */
+export async function acpListAgentRuntimeSkills(params: {
+  agentType: AgentType
+  workspacePath?: string | null
+}): Promise<AgentSkillsListResult> {
+  return getTransport().call("acp_list_agent_runtime_skills", {
     agentType: params.agentType,
     workspacePath: params.workspacePath ?? null,
   })
@@ -1014,6 +1812,12 @@ export async function acpSaveAgentSkill(params: {
   content: string
   workspacePath?: string | null
   layout?: AgentSkillLayout | null
+  /**
+   * A new skill: refused (`id_taken`) when the id is already used in any
+   * directory of the scope or in Codeg's store. Without it an existing skill
+   * of that id is updated.
+   */
+  create?: boolean
 }): Promise<AgentSkillItem> {
   return getTransport().call("acp_save_agent_skill", {
     agentType: params.agentType,
@@ -1022,6 +1826,7 @@ export async function acpSaveAgentSkill(params: {
     content: params.content,
     workspacePath: params.workspacePath ?? null,
     layout: params.layout ?? null,
+    ...(params.create ? { create: true } : {}),
   })
 }
 
@@ -1045,12 +1850,6 @@ export async function expertsList(): Promise<ExpertListItem[]> {
   return getTransport().call("experts_list")
 }
 
-export async function expertsGetInstallStatus(
-  expertId: string
-): Promise<ExpertInstallStatus[]> {
-  return getTransport().call("experts_get_install_status", { expertId })
-}
-
 /** One round-trip snapshot of every (expert, agent) link state for the matrix. */
 export async function expertsListAllInstallStatuses(): Promise<
   ExpertInstallStatus[]
@@ -1063,26 +1862,6 @@ export async function expertsApplyLinks(
   ops: LinkOp[]
 ): Promise<LinkOpResult[]> {
   return getTransport().call("experts_apply_links", { ops })
-}
-
-export async function expertsLinkToAgent(params: {
-  expertId: string
-  agentType: AgentType
-}): Promise<ExpertInstallStatus> {
-  return getTransport().call("experts_link_to_agent", {
-    expertId: params.expertId,
-    agentType: params.agentType,
-  })
-}
-
-export async function expertsUnlinkFromAgent(params: {
-  expertId: string
-  agentType: AgentType
-}): Promise<void> {
-  return getTransport().call("experts_unlink_from_agent", {
-    expertId: params.expertId,
-    agentType: params.agentType,
-  })
 }
 
 export async function expertsReadContent(expertId: string): Promise<string> {
@@ -1101,12 +1880,6 @@ export async function scienceList(): Promise<ScienceListItem[]> {
   return getTransport().call("science_list")
 }
 
-export async function scienceGetInstallStatus(
-  skillId: string
-): Promise<ExpertInstallStatus[]> {
-  return getTransport().call("science_get_install_status", { skillId })
-}
-
 /** One round-trip snapshot of every (science skill, agent) link state. */
 export async function scienceListAllInstallStatuses(): Promise<
   ExpertInstallStatus[]
@@ -1121,32 +1894,8 @@ export async function scienceApplyLinks(
   return getTransport().call("science_apply_links", { ops })
 }
 
-export async function scienceLinkToAgent(params: {
-  skillId: string
-  agentType: AgentType
-}): Promise<ExpertInstallStatus> {
-  return getTransport().call("science_link_to_agent", {
-    skillId: params.skillId,
-    agentType: params.agentType,
-  })
-}
-
-export async function scienceUnlinkFromAgent(params: {
-  skillId: string
-  agentType: AgentType
-}): Promise<void> {
-  return getTransport().call("science_unlink_from_agent", {
-    skillId: params.skillId,
-    agentType: params.agentType,
-  })
-}
-
 export async function scienceReadContent(skillId: string): Promise<string> {
   return getTransport().call("science_read_content", { skillId })
-}
-
-export async function scienceOpenCentralDir(): Promise<string> {
-  return getTransport().call("science_open_central_dir")
 }
 
 // ─── Custom (user-authored) skills ──────────────────────────────────────
@@ -1268,26 +2017,6 @@ export async function officecliSyncSkills(): Promise<SkillSyncReport> {
   return getTransport().call("officecli_sync_skills")
 }
 
-export async function officecliSkillLinkToAgent(params: {
-  skillId: string
-  agentType: AgentType
-}): Promise<ExpertInstallStatus> {
-  return getTransport().call("officecli_skill_link_to_agent", params)
-}
-
-export async function officecliSkillUnlinkFromAgent(params: {
-  skillId: string
-  agentType: AgentType
-}): Promise<void> {
-  return getTransport().call("officecli_skill_unlink_from_agent", params)
-}
-
-export async function officecliSkillGetInstallStatus(
-  skillId: string
-): Promise<ExpertInstallStatus[]> {
-  return getTransport().call("officecli_skill_get_install_status", { skillId })
-}
-
 /** One round-trip snapshot of every (skill, agent) link state for the matrix. */
 export async function officecliSkillListAllInstallStatuses(): Promise<
   ExpertInstallStatus[]
@@ -1326,23 +2055,67 @@ export async function officecliRenderHtml(
  * officecli's own SSE channel, so the preview no longer re-reads (and locks)
  * the file the way the one-shot {@link officecliRenderHtml} did.
  *
- * `cap` is only used by web/server mode, where the iframe loads the preview
- * through the `/api/office-watch-proxy/{port}` reverse proxy and authenticates
- * with `?cap=` (the master token never enters the iframe). Desktop ignores it.
+ * `cap` names this watch: a new one mints a new `cap`. Web/server mode also
+ * authenticates the iframe with it, loading the preview through the
+ * `/api/office-watch-proxy/{port}` reverse proxy with `?cap=` (the master
+ * token never enters the iframe); desktop loads the loopback port directly.
+ *
+ * `hold` (web/server mode only) names the hold this start took on the watch,
+ * which the page renews and releases by name.
  */
 export async function startOfficeWatch(
   rootPath: string,
   path: string
-): Promise<{ port: number; cap: string }> {
-  return getTransport().call("start_office_watch", { rootPath, path })
+): Promise<{ port: number; cap: string; hold?: string }> {
+  // Allow the backend's 120s cold-start budget plus cleanup/response overhead.
+  return getTransport().call(
+    "start_office_watch",
+    { rootPath, path },
+    { timeoutMs: 150_000 }
+  )
 }
 
-/** Release one reference to an office file's watch preview server. */
+/**
+ * Release one reference to an office file's watch preview server. `cap` and
+ * `hold` are what {@link startOfficeWatch} returned: when that watch is gone
+ * (stopped with its folder, say) the release is a no-op instead of taking a
+ * reference from whatever watch serves the file now, and a web page's release
+ * takes only its own hold.
+ */
 export async function stopOfficeWatch(
   rootPath: string,
-  path: string
+  path: string,
+  cap?: string,
+  hold?: string
 ): Promise<void> {
-  return getTransport().call("stop_office_watch", { rootPath, path })
+  return getTransport().call("stop_office_watch", {
+    rootPath,
+    path,
+    cap,
+    hold,
+  })
+}
+
+/**
+ * Renew this window's hold on the watch named by `cap`, and say whether it is
+ * still the live one serving the file — false once it was stopped, crashed,
+ * or replaced by a new one. A web page's hold lapses when the page goes quiet
+ * (the server can't tell a closed browser from one that just isn't talking),
+ * so a preview renews on a timer, naming its `hold`; one that lapsed meanwhile
+ * comes back. A desktop window's never lapses, and for it this only asks.
+ */
+export async function renewOfficeWatch(
+  rootPath: string,
+  path: string,
+  cap: string,
+  hold?: string
+): Promise<boolean> {
+  return getTransport().call("renew_office_watch", {
+    rootPath,
+    path,
+    cap,
+    hold,
+  })
 }
 
 export async function getSystemProxySettings(): Promise<SystemProxySettings> {
@@ -1391,6 +2164,59 @@ export async function updateSystemRenderingSettings(
   settings: SystemRenderingSettings
 ): Promise<SystemRenderingSettings> {
   return getTransport().call("update_system_rendering_settings", { settings })
+}
+
+export async function getSystemAutostartSettings(): Promise<SystemAutostartSettings> {
+  return getTransport().call("get_system_autostart_settings")
+}
+
+export async function updateSystemAutostartSettings(
+  settings: SystemAutostartSettings
+): Promise<SystemAutostartSettings> {
+  return getTransport().call("update_system_autostart_settings", { settings })
+}
+
+// --- Close window behavior ---
+
+/**
+ * Emitted when a close press needs an answer. Addressed to `main`, but the
+ * Tauri transport subscribes with `EventTarget::Any`, so every webview sharing
+ * the root layout still receives it — `CloseRequestDialog` gates on the window
+ * label rather than trusting the target.
+ */
+export const CLOSE_REQUEST_EVENT = "app://close-request"
+
+export async function getSystemCloseBehaviorSettings(): Promise<SystemCloseBehaviorSettingsView> {
+  return getTransport().call("get_system_close_behavior_settings")
+}
+
+export async function updateSystemCloseBehaviorSettings(
+  behavior: CloseWindowBehavior
+): Promise<SystemCloseBehaviorSettingsView> {
+  return getTransport().call("update_system_close_behavior_settings", {
+    behavior,
+  })
+}
+
+/**
+ * Answer an open close prompt. The backend holds a "a prompt is up" flag that
+ * only this call clears, so every dismissal path — including Cancel and the
+ * Esc key — has to reach it or the close button goes dead for the session.
+ */
+export async function resolveCloseRequest(
+  action: "minimize" | "exit" | "cancel",
+  remember: boolean
+): Promise<void> {
+  return getTransport().call("resolve_close_request", { action, remember })
+}
+
+export async function listenCloseRequest(
+  handler: (payload: CloseRequestPayload) => void
+): Promise<() => void> {
+  return getTransport().subscribe<CloseRequestPayload>(
+    CLOSE_REQUEST_EVENT,
+    handler
+  )
 }
 
 // --- Logging ---
@@ -1486,6 +2312,33 @@ export async function validateGitHubToken(
   return getTransport().call("validate_github_token", { serverUrl, token })
 }
 
+/** Same answer shape as GitHub's, from `GET /api/v4/user` (+ the token's own
+ *  scopes, which GitLab reports on a separate endpoint). */
+export async function validateGitLabToken(
+  serverUrl: string,
+  token: string
+): Promise<GitHubTokenValidation> {
+  return getTransport().call("validate_gitlab_token", { serverUrl, token })
+}
+
+/** Same answer shape again, from Gitea's `GET /api/v1/user`. `scopes` always
+ *  comes back empty: Gitea reports a token's scopes only on an endpoint that
+ *  wants the account password and refuses the token being checked. */
+export async function validateGiteaToken(
+  serverUrl: string,
+  token: string
+): Promise<GitHubTokenValidation> {
+  return getTransport().call("validate_gitea_token", { serverUrl, token })
+}
+
+/** CNB is its own API dialect: `https://api.cnb.cool` with a `Bearer` token. */
+export async function validateCnbToken(
+  serverUrl: string,
+  token: string
+): Promise<GitHubTokenValidation> {
+  return getTransport().call("validate_cnb_token", { serverUrl, token })
+}
+
 export async function updateGitHubAccounts(
   settings: GitHubAccountsSettings
 ): Promise<GitHubAccountsSettings> {
@@ -1509,7 +2362,7 @@ export async function deleteAccountToken(accountId: string): Promise<void> {
   return getTransport().call("delete_account_token", { accountId })
 }
 
-export async function mcpScanLocal(): Promise<LocalMcpServer[]> {
+export async function mcpScanLocal(): Promise<LocalMcpScan> {
   return getTransport().call("mcp_scan_local")
 }
 
@@ -1563,11 +2416,16 @@ export async function mcpUpsertLocalServer(params: {
   serverId: string
   spec: Record<string, unknown>
   apps: McpAppType[]
+  /** The spec the editor loaded before the edit (omit for a new server): an
+   * agent that keeps per-server settings of its own (Kiro) keeps them for
+   * every field the edit left alone. */
+  shownSpec?: Record<string, unknown> | null
 }): Promise<LocalMcpServer> {
   return getTransport().call("mcp_upsert_local_server", {
     serverId: params.serverId,
     spec: params.spec,
     apps: params.apps,
+    shownSpec: params.shownSpec ?? null,
   })
 }
 
@@ -1658,8 +2516,1073 @@ export async function removeFolderFromWorkspace(
   return getTransport().call("remove_folder_from_workspace", { folderId })
 }
 
-export async function reorderFolders(ids: number[]): Promise<void> {
-  return getTransport().call("reorder_folders", { ids })
+export async function listFolderGroups(): Promise<FolderGroupDetail[]> {
+  return getTransport().call("list_folder_groups", {})
+}
+
+export async function createFolderGroup(
+  name: string,
+  color?: FolderThemeColor
+): Promise<FolderGroupDetail> {
+  return getTransport().call("create_folder_group", { name, color })
+}
+
+/** Patch a group's name and/or color. An omitted field is left alone, so the
+ *  rename dialog and the color picker never clobber each other. */
+export async function updateFolderGroup(
+  groupId: number,
+  patch: { name?: string; color?: FolderThemeColor }
+): Promise<FolderGroupDetail> {
+  return getTransport().call("update_folder_group", { groupId, ...patch })
+}
+
+/** Delete a group. Member folders are NOT removed from the workspace — they
+ *  return to the top level. */
+export async function deleteFolderGroup(groupId: number): Promise<void> {
+  return getTransport().call("delete_folder_group", { groupId })
+}
+
+/** Persist the whole sidebar layout after a drag. See {@link SidebarLayoutEntry}. */
+export async function applySidebarLayout(
+  entries: SidebarLayoutEntry[]
+): Promise<void> {
+  return getTransport().call("apply_sidebar_layout", { entries })
+}
+
+/** Move one folder into (`groupId`) or out of (`null`) a group, appending it to
+ *  the target container. The context-menu path, which has no drop position. */
+export async function setFolderGroup(
+  folderId: number,
+  groupId: number | null
+): Promise<void> {
+  return getTransport().call("set_folder_group", { folderId, groupId })
+}
+
+/** Every assistant, tombstones included, in display order. */
+export async function assistantList(): Promise<AssistantInfo[]> {
+  return getTransport().call("assistant_list", {})
+}
+
+// ─── Personal agent ────────────────────────────────────────────────────────
+// Reads work in every process; actions go to the process running the agent
+// and fail elsewhere with `errors.engineElsewhere`.
+
+export async function personalAgentGet(
+  bot?: number | null
+): Promise<PersonalAgentSnapshot> {
+  return getTransport().call("personal_agent_get", { botId: bot ?? null })
+}
+
+export async function personalAgentSave(
+  draft: PersonalAgentDraft,
+  bot?: number | null
+): Promise<PersonalAgentInfo> {
+  return getTransport().call("personal_agent_save", {
+    draft,
+    botId: bot ?? null,
+  })
+}
+
+/** A page older than `beforeId` (the newest without), never cutting a turn
+ *  — or, with `sinceId`, every row from `sinceId` up to `beforeId` (none and
+ *  `too_far` when that is more than one read returns). */
+export async function personalAgentTimeline(
+  beforeId?: number | null,
+  limit?: number,
+  sinceId?: number | null,
+  bot?: number | null
+): Promise<TimelinePage> {
+  return getTransport().call("personal_agent_timeline", {
+    beforeId: beforeId ?? null,
+    limit: limit ?? null,
+    sinceId: sinceId ?? null,
+    botId: bot ?? null,
+  })
+}
+
+/** Rows by id (at most 100). */
+export async function personalAgentTimelineRows(
+  ids: number[],
+  bot?: number | null
+): Promise<TimelineRow[]> {
+  return getTransport().call("personal_agent_timeline_rows", {
+    ids,
+    botId: bot ?? null,
+  })
+}
+
+/** Rows changed since `since` (inclusive), or past `after`, from `minId` up. */
+export async function personalAgentTimelineUpdatedSince(
+  since: string | null,
+  after: TimelineCursor | null,
+  minId: number | null,
+  bot?: number | null
+): Promise<TimelineChanges> {
+  return getTransport().call("personal_agent_timeline_updated_since", {
+    since,
+    after,
+    minId,
+    botId: bot ?? null,
+  })
+}
+
+export async function personalAgentSend(
+  text: string,
+  blocks?: unknown[] | null,
+  replyTo?: number | null,
+  bot?: number | null,
+  /** The button of the quoted reply's card it came from (9.2). */
+  card?: CardClick | null,
+  /** The assistant's question it answers (`ItemInfo.id`). */
+  answersItem?: number | null
+): Promise<TimelineRow> {
+  return getTransport().call("personal_agent_send", {
+    text,
+    blocks: blocks && blocks.length > 0 ? blocks : null,
+    replyTo: replyTo ?? null,
+    botId: bot ?? null,
+    card: card ?? null,
+    answersItem: answersItem ?? null,
+  })
+}
+
+/** Record what a button of a card in an assistant's reply did (9.2): the
+ *  reply row, as it now is. */
+export async function personalAgentCardAct(
+  bot: number | null | undefined,
+  rowId: number,
+  element: string,
+  act: { action: "pa.item"; label?: string | null; op?: string | null }
+): Promise<TimelineRow> {
+  return getTransport().call("personal_agent_card_act", {
+    botId: bot ?? null,
+    rowId,
+    element,
+    action: act.action,
+    label: act.label ?? null,
+    op: act.op ?? null,
+  })
+}
+
+export async function personalAgentCancel(bot?: number | null): Promise<void> {
+  return getTransport().call("personal_agent_cancel", { botId: bot ?? null })
+}
+
+/** [Retry] on a failed row of the activity: the work again, or — no
+ *  assistant handed it out — the board's failed task; as the row read it
+ *  (`expectUpdatedAt`), refused when it changed since. */
+export async function personalAgentWorkRetry(
+  bot: number | null,
+  target: { dispatchId: number } | { taskId: number },
+  expectUpdatedAt: string,
+  /** Work that is a board task's: the task's version as the row read it. */
+  expectTaskUpdatedAt?: string | null
+): Promise<{ dispatch_id?: number; task_id?: number; retry_of?: number }> {
+  return getTransport().call("personal_agent_work_retry", {
+    botId: bot ?? null,
+    dispatchId: "dispatchId" in target ? target.dispatchId : null,
+    taskId: "taskId" in target ? target.taskId : null,
+    expectUpdatedAt,
+    expectTaskUpdatedAt: expectTaskUpdatedAt ?? null,
+  })
+}
+
+/** [Hand to {name}] on a failed row: the work's assistant asked to look
+ *  into it, as the row read it. */
+export async function personalAgentDispatchHand(
+  bot: number | null,
+  dispatchId: number,
+  expectUpdatedAt: string
+): Promise<void> {
+  return getTransport().call("personal_agent_dispatch_hand", {
+    botId: bot ?? null,
+    dispatchId,
+    expectUpdatedAt,
+  })
+}
+
+/** What merging a watched pull request from the activity came to. */
+export interface PrMergeOutcome {
+  outcome:
+    | "merging"
+    | "merged"
+    | "failed"
+    | "asked"
+    | "refused"
+    | "unread"
+    | "changed"
+  notice_id?: number
+  why?: string
+}
+
+/** [Merge PR] on the activity: the watched pull request merged at the head
+ *  the row read. */
+export async function personalAgentPrMerge(
+  bot: number | null,
+  watchId: number,
+  headSha: string
+): Promise<PrMergeOutcome> {
+  return getTransport().call("personal_agent_pr_merge", {
+    botId: bot ?? null,
+    watchId,
+    headSha,
+  })
+}
+
+/** [Ask again] on the activity: the message matter `itemId` waits on, its
+ *  receiver's turn over without an answer, asked again. Whether this press
+ *  asked (`false`: asked a moment ago). */
+export async function personalAgentMessageNudge(
+  bot: number | null,
+  itemId: number
+): Promise<boolean> {
+  return getTransport().call("personal_agent_message_nudge", {
+    botId: bot ?? null,
+    itemId,
+  })
+}
+
+/** Stop the assistant's turn of batch `batchId` only — the one a row of the
+ *  activity read: one over already, or another begun since, is left.
+ *  Whether it was stopped. */
+export async function personalAgentCancelTurn(
+  bot: number | null,
+  batchId: number
+): Promise<boolean> {
+  return getTransport().call("personal_agent_cancel_turn", {
+    botId: bot ?? null,
+    batchId,
+  })
+}
+
+/** "Stop everything": all the assistant has going — its turn, the work it
+ *  dispatched, the messages nobody started on. */
+export async function personalAgentStopAll(bot?: number | null): Promise<void> {
+  return getTransport().call("personal_agent_stop_all", { botId: bot ?? null })
+}
+
+/** Change settings item by item: the account's preferences and team, or
+ *  assistant `bot`'s own. Returns what changed. */
+export async function personalAgentSettingsPatch(
+  changes: PersonalAgentSettingChange[],
+  bot?: number | null
+): Promise<PersonalAgentApplied[]> {
+  return getTransport().call("personal_agent_settings_patch", {
+    changes,
+    botId: bot ?? null,
+  })
+}
+
+/** The owner's assistants, primary first. */
+/** The roster: every assistant with how the owner arranged it and its
+ *  live state (8.3). */
+export async function personalAgentBots(): Promise<RosterEntry[]> {
+  return getTransport().call("personal_agent_bots", {})
+}
+
+/** The documents an assistant wrote in its working directory, newest
+ *  first. */
+export async function personalAgentOutputs(
+  botId?: number | null
+): Promise<PersonalAgentOutputDoc[]> {
+  return getTransport().call("personal_agent_outputs", { botId })
+}
+
+/** One of those documents, as text. */
+export async function personalAgentOutputRead(
+  botId: number | null | undefined,
+  path: string
+): Promise<string> {
+  return getTransport().call("personal_agent_output_read", { botId, path })
+}
+
+/** Arrange an assistant on the roster (4.14). */
+export async function personalAgentRosterAct(
+  botId: number,
+  act: RosterAct
+): Promise<void> {
+  return getTransport().call("personal_agent_roster_act", { botId, act })
+}
+
+/** The steps the brain's turn in flight went through. */
+export async function personalAgentTurnSteps(
+  botId?: number | null
+): Promise<StepLine[]> {
+  return getTransport().call("personal_agent_turn_steps", { botId })
+}
+
+/** Settle one of an assistant's open matters: done, dropped, later (it
+ *  waits on time, no due), or snoozed until `until` — `15m`, `1h`,
+ *  `tomorrow` (tomorrow morning) or an ISO 8601 time with its offset. A
+ *  snooze without `until` is `later`. */
+export async function personalAgentItemAct(
+  botId: number | null | undefined,
+  itemId: number,
+  act: "done" | "skip" | "drop" | "later" | "snooze",
+  until?: "15m" | "1h" | "tomorrow" | (string & {}),
+  /** Where the owner did it: the activity panel (taken back with the
+   *  result's `undo`) or a card the assistant drew. */
+  from: "panel" | "card" = "panel",
+  /** The matter's `updated_at` as the button read it: refused
+   *  (`matterErrors.changed`) when it was written since. */
+  expectUpdatedAt: string | null = null
+): Promise<ItemActResult> {
+  return getTransport().call("personal_agent_item_act", {
+    botId,
+    itemId,
+    act,
+    until: until ?? null,
+    from,
+    expectUpdatedAt,
+  })
+}
+
+/** Take back the owner's act on a matter from the panel (`undo`, the token
+ *  the act gave): within ten minutes, while nothing changed since. */
+export async function personalAgentItemUndo(
+  botId: number | null | undefined,
+  itemId: number,
+  undo: number
+): Promise<ItemInfo> {
+  return getTransport().call("personal_agent_item_undo", {
+    botId,
+    itemId,
+    undo,
+  })
+}
+
+/** One codeg window's beat (6.2, 1.12): whether it has the focus, and how
+ *  long since the last key or pointer input in it (`null`: none yet).
+ *  Whether the owner is in codeg after it. */
+export async function personalAgentPresence(
+  window: string,
+  focused: boolean,
+  idleMs: number | null,
+  typedMs: number | null = null,
+  viewing: number | null = null,
+  /** The session (conversation) this window's workspace has in front. */
+  viewingConversation: number | null = null
+): Promise<PersonalAgentPresence> {
+  return getTransport().call("personal_agent_presence", {
+    window,
+    focused,
+    idleMs,
+    typedMs,
+    viewing,
+    viewingConversation,
+  })
+}
+
+/** Hand this device's notification switch and "hide contents" to the
+ *  desktop backend, which posts the assistants' notifications itself
+ *  (1.13). The local shell's: they are this screen's settings. */
+export async function notificationPrefsSync(
+  enabled: boolean,
+  hideBody: boolean
+): Promise<void> {
+  return getShellTransport().call("notification_prefs_sync", {
+    enabled,
+    hideBody,
+  })
+}
+
+/** An assistant's avatar as PNGs (base64, no `data:` prefix): the icon of
+ *  the notifications the desktop backend posts (1.13), and the strip of
+ *  frames its menu bar shows (10.10). `null`: it has none — an old one
+ *  goes. */
+export async function personalAgentAvatarPng(
+  botId: number,
+  png: string | null,
+  tray: string | null
+): Promise<void> {
+  return getTransport().call("personal_agent_avatar_png", {
+    botId,
+    png,
+    tray,
+  })
+}
+
+/** The "about you" page (1.12): the owner's time zone, the record's switch,
+ *  whether they are in codeg, and the hours codeg sees. */
+/** "Today" (6.3): what waits on the owner anywhere in codeg, what the
+ *  assistants keep an eye on, the rest of the day, what was done today. */
+export async function personalAgentToday(): Promise<PersonalAgentToday> {
+  return getTransport().call("personal_agent_today", {})
+}
+
+/** The activity tab's one list (C1): "today", the assistant's open
+ *  matters and its routines, merged into four groups by the server, read
+ *  from one snapshot. A part that could not be read fails it all. */
+export async function personalAgentActivity(
+  bot?: number | null
+): Promise<PersonalAgentActivity> {
+  return getTransport().call("personal_agent_activity", { botId: bot ?? null })
+}
+
+/** The work an ignored row is of: its dispatch — or, a watched pull
+ *  request's row, its watch — and its board task's `updated_at` as the row
+ *  read it (`at` null: as it is now). */
+export interface WorkIgnoreHand {
+  dispatchId: number | null
+  watchId?: number | null
+  at: string | null
+}
+
+/** [Ignore] on a row waiting on the owner: `mark` (`ActivityRow.dismiss`),
+ *  the row as it stood, out of every list until it moves on. `hand`: the
+ *  row is of a piece of the assistant's work, ignored with it as its board
+ *  task stands — as the row read it (`RowTask.updated_at`), or `at` null:
+ *  as it is now — so its assistant's roster line lets it go too. */
+export async function personalAgentActivityDismiss(
+  mark: string,
+  hand?: WorkIgnoreHand | null
+): Promise<void> {
+  return getTransport().call("personal_agent_activity_dismiss", {
+    mark,
+    hand: hand ?? null,
+  })
+}
+
+/** [Ignore] on a card waiting on the owner — in the conversation, or its
+ *  activity row: the card as it stands waits on nobody until it moves on
+ *  (out of the face, the roster and the activity), still answerable. */
+export async function personalAgentNoticeIgnore(
+  noticeId: number,
+  /** What it answers to, as the owner saw it — refused when the card has
+   *  moved on since, so what it is now is never hidden by mistake: where it
+   *  stood (`phase`), its notice as the row read it (`updatedAt`); and the
+   *  row's own mark kept with the card's in one write (`rowMark`), for a
+   *  row that waits on more than the card. */
+  expect: {
+    phase?: string | null
+    updatedAt?: string | null
+    rowMark?: string | null
+    /** The work the row is of, ignored with the card as it stands. */
+    hand?: WorkIgnoreHand | null
+  }
+): Promise<void> {
+  return getTransport().call("personal_agent_notice_ignore", {
+    noticeId,
+    expect,
+  })
+}
+
+/** An assistant's routines, with their latest runs (6.9). */
+export async function personalAgentRoutines(
+  bot?: number | null
+): Promise<Routine[]> {
+  return getTransport().call("personal_agent_routines", { botId: bot ?? null })
+}
+
+/** A routine's runs, newest first. */
+export async function personalAgentRoutineRuns(
+  routineId: number,
+  limit?: number
+): Promise<RoutineRun[]> {
+  return getTransport().call("personal_agent_routine_runs", {
+    routineId,
+    limit: limit ?? null,
+  })
+}
+
+/** Save a routine from the editor: made (and run once as a trial) when
+ *  `routineId` is null, else changed. `noticeId`: the card it came from. */
+export async function personalAgentRoutineSave(
+  bot: number | null | undefined,
+  routineId: number | null,
+  draft: RoutineDraft,
+  noticeId?: number | null
+): Promise<Routine> {
+  return getTransport().call("personal_agent_routine_save", {
+    botId: bot ?? null,
+    routineId,
+    draft,
+    noticeId: noticeId ?? null,
+  })
+}
+
+/** Run a routine now, pause, resume or delete it. */
+/** codeg's proposal rules (6.7): muted from a card, lowered after the
+ *  owner kept dismissing their cards, and how their cards fared. */
+export async function personalAgentRules(): Promise<ProposalRuleView[]> {
+  return getTransport().call("personal_agent_rules", {})
+}
+
+/** Put a rule codeg lowered back where it was. */
+export async function personalAgentRuleReset(
+  rule: ProposalRule
+): Promise<ProposalRuleView[]> {
+  return getTransport().call("personal_agent_rule_reset", { rule })
+}
+
+export async function personalAgentRoutineAct(
+  bot: number | null | undefined,
+  routineId: number,
+  action: RoutineAction
+): Promise<Routine> {
+  return getTransport().call("personal_agent_routine_act", {
+    botId: bot ?? null,
+    routineId,
+    action,
+  })
+}
+
+export async function personalAgentProfile(): Promise<PersonalAgentProfile> {
+  return getTransport().call("personal_agent_profile", {})
+}
+
+/** The owner changes their profile (5.3): their hours, a project codeg is
+ *  not to mind, or clearing what codeg learned. The page comes back anew. */
+export async function personalAgentProfileUpdate(
+  op: PersonalAgentProfileOp
+): Promise<PersonalAgentProfile> {
+  return getTransport().call("personal_agent_profile_update", { op })
+}
+
+/** Each assistant's grade over the last 30 days. */
+export async function personalAgentGrades(): Promise<PersonalAgentGrades> {
+  return getTransport().call("personal_agent_grades", {})
+}
+
+/** The time machine (8.2): what was said and done before, as the
+ *  assistants' `history_search` finds it. `since` is `YYYY-MM-DD` or `7d`. */
+export async function personalAgentHistorySearch(params: {
+  query: string
+  scope?: PersonalAgentHistoryScope
+  since?: string
+  projectId?: number
+  limit?: number
+}): Promise<PersonalAgentHistoryResults> {
+  return getTransport().call("personal_agent_history_search", {
+    query: params.query,
+    scope: params.scope ?? null,
+    since: params.since ?? null,
+    projectId: params.projectId ?? null,
+    limit: params.limit ?? null,
+  })
+}
+
+/** How far the time machine's index is. */
+export async function personalAgentHistoryStatus(): Promise<PersonalAgentHistoryStatus> {
+  return getTransport().call("personal_agent_history_status", {})
+}
+
+/** Build the time machine's index again, from nothing, at once. */
+export async function personalAgentHistoryRebuild(): Promise<PersonalAgentHistoryStatus> {
+  return getTransport().call("personal_agent_history_rebuild", {})
+}
+
+/** Stop one piece of handed-out work from its card (8.5), with what the
+ *  card read: the dispatch's version and, for a board task's, the task's
+ *  run and version — a card that read it before it changed is told
+ *  `changed`, and nothing is stopped. */
+export async function personalAgentDispatchStop(
+  botId: number | null | undefined,
+  dispatchId: number,
+  expect: {
+    updatedAt?: string | null
+    runSeq?: number | null
+    taskUpdatedAt?: string | null
+  } = {}
+): Promise<StopReply> {
+  return getTransport().call("personal_agent_dispatch_stop", {
+    botId,
+    dispatchId,
+    expectUpdatedAt: expect.updatedAt ?? null,
+    expectRunSeq: expect.runSeq ?? null,
+    expectTaskUpdatedAt: expect.taskUpdatedAt ?? null,
+  })
+}
+
+/** The owner answers a piece of work's question or plan approval on an ask
+ *  card (7.3.1): the card of the assistant answering it, or its mirror.
+ *  The first answer wins; a late one is told whose did. */
+export async function personalAgentAskAnswer(params: {
+  askId: number
+  answer?: QuestionAnswer
+  decision?: AskPlanDecision
+  feedback?: string | null
+}): Promise<AskAnswerOutcome> {
+  return getTransport().call("personal_agent_ask_answer", {
+    askId: params.askId,
+    answer: params.answer,
+    decision: params.decision,
+    feedback: params.feedback ?? undefined,
+  })
+}
+
+/** Where a conversation opens: its project and agent (a session link in a
+ *  reply). */
+export async function personalAgentConversationTarget(
+  conversationId: number
+): Promise<ConversationTarget> {
+  return getTransport().call("personal_agent_conversation_target", {
+    conversationId,
+  })
+}
+
+/** Make a work assistant from a name (4.12). */
+export async function personalAgentBotCreate(
+  draft: BotCreateDraft
+): Promise<BotMade> {
+  return getTransport().call("personal_agent_bot_create", { draft })
+}
+
+/** Copy a work assistant (4.14). */
+export async function personalAgentBotCopy(
+  botId: number,
+  name: string,
+  locale: string
+): Promise<BotMade> {
+  return getTransport().call("personal_agent_bot_copy", {
+    botId,
+    name,
+    locale,
+  })
+}
+
+/** What deleting a work assistant touches. */
+export async function personalAgentBotImpact(
+  botId: number
+): Promise<BotImpact> {
+  return getTransport().call("personal_agent_bot_impact", { botId })
+}
+
+export async function personalAgentBotDelete(
+  botId: number,
+  options: BotDeleteOptions
+): Promise<void> {
+  return getTransport().call("personal_agent_bot_delete", { botId, options })
+}
+
+/** An answer on a choice card: a choice's key (with `projectId` when it asks
+ *  for one), or the owner's own words. */
+export async function personalAgentChoiceAnswer(
+  noticeId: number,
+  answer: {
+    key?: string
+    text?: string
+    projectId?: number | null
+    /** A card of several questions, answered whole (none: skipped). */
+    answers?: PersonalAgentChoicePick[]
+  },
+  bot?: number | null
+): Promise<TimelineRow> {
+  return getTransport().call("personal_agent_choice_answer", {
+    noticeId,
+    key: answer.key ?? null,
+    text: answer.text ?? null,
+    projectId: answer.projectId ?? null,
+    answers: answer.answers ?? null,
+    botId: bot ?? null,
+  })
+}
+
+/** The projects the assistants may keep an eye on (`prefs.projects`):
+ *  each open project and its forge as this machine knows it — nothing
+ *  asked of a forge. */
+export async function personalAgentMeetProjects(): Promise<
+  PersonalAgentMeetProject[]
+> {
+  return getTransport().call("personal_agent_meet_projects", {})
+}
+
+/** [Find one] on the card asking to find one thing: codeg looks in the
+ *  projects watched for one thing to help with at once (5.4). */
+export async function personalAgentStarter(
+  noticeId: number,
+  bot?: number | null
+): Promise<TimelineRow> {
+  return getTransport().call("personal_agent_starter", {
+    noticeId,
+    botId: bot ?? null,
+  })
+}
+
+/** A thread between assistants, as assistant `bot` sees it. */
+export async function personalAgentThread(
+  threadId: number,
+  bot?: number | null
+): Promise<ThreadView> {
+  return getTransport().call("personal_agent_thread", {
+    threadId,
+    botId: bot ?? null,
+  })
+}
+
+export async function personalAgentCompact(bot?: number | null): Promise<void> {
+  return getTransport().call("personal_agent_compact", { botId: bot ?? null })
+}
+
+export async function personalAgentNewSession(
+  bot?: number | null
+): Promise<void> {
+  return getTransport().call("personal_agent_new_session", {
+    botId: bot ?? null,
+  })
+}
+
+export async function personalAgentResumeAutoCompact(
+  bot?: number | null
+): Promise<void> {
+  return getTransport().call("personal_agent_resume_auto_compact", {
+    botId: bot ?? null,
+  })
+}
+
+export async function personalAgentKeepalive(
+  bot?: number | null
+): Promise<void> {
+  return getTransport().call("personal_agent_keepalive", { botId: bot ?? null })
+}
+
+export async function personalAgentResend(
+  rowId: number,
+  bot?: number | null
+): Promise<TimelineRow> {
+  return getTransport().call("personal_agent_resend", {
+    rowId,
+    botId: bot ?? null,
+  })
+}
+
+/** The owner has seen the timeline up to row `upTo`. */
+export async function personalAgentMarkSeen(
+  upTo: number,
+  bot?: number | null
+): Promise<void> {
+  return getTransport().call("personal_agent_mark_seen", {
+    upTo,
+    botId: bot ?? null,
+  })
+}
+
+/** The owner's answer on a native card: `accept` runs what it holds as the
+ *  card shows it (a proposal; an uncertain step, again), `dismiss` closes it.
+ *  Resolves to the card's row as it now stands — `acting` while what it runs
+ *  is still on its way. */
+export async function personalAgentNoticeAct(
+  noticeId: number,
+  /** `accept` / `dismiss`; a stop card's `stop:<message id>`; a changed
+   *  card's `undo`, or `undo:<assistant id>` for one assistant it made, and
+   *  a suggested team's `accept:<templates>`; a reminder card's `done`,
+   *  `snooze:<15m|1h|tomorrow>` or `hand_over`; getting to know the owner:
+   *  the projects card's `skip`, the first-thing card's `hand` (with its
+   *  words), `next` and `dismiss`, and `done` or `team` on what the
+   *  assistants do on their own; an acceptance card's `revise` (send it
+   *  back with the card's words), `accept` or `recheck` (7.5). */
+  action: NoticeAction,
+  bot?: number | null,
+  /** `hand_over` and `hand`: the owner's words, posted as their message
+   *  quoting the card. */
+  text?: string,
+  /** `hand_over` from a matter's row: the matter's `updated_at` as the
+   *  button read it — refused (`matterErrors.changed`), nothing handed
+   *  over, when it was written since. */
+  expectUpdatedAt: string | null = null
+): Promise<TimelineRow> {
+  return getTransport().call("personal_agent_notice_act", {
+    noticeId,
+    action,
+    botId: bot ?? null,
+    text: text ?? null,
+    expectUpdatedAt,
+  })
+}
+
+/** What the owner can answer on a native card. */
+export type NoticeAction =
+  | "accept"
+  | "dismiss"
+  | "undo"
+  | `undo:${number}`
+  | `stop:${number}`
+  | "unwatch"
+  | "done"
+  | "snooze:15m"
+  | "snooze:1h"
+  | "snooze:tomorrow"
+  | "hand_over"
+  // [Hand again] on the activity (6.5): a reminder handed over before,
+  // whose assistant's turn on it is over.
+  | "hand_again"
+  | `accept:${string}`
+  | "skip"
+  | "hand"
+  | "next"
+  | "revise"
+  | "recheck"
+  | "retry"
+  | "resume"
+  // codeg's proposal rule cards (6.7): their next steps, and "don't suggest
+  // these" on any suggestion.
+  | "mute"
+  | "check"
+  | "remind"
+  | "open"
+  | "summary"
+  | "close"
+  // A watched pull request's card (7.4): have its task fix it, hand it the
+  // feedback.
+  | "fix"
+  | "forward"
+  | "rebase"
+  // The weekly review's questions (6.6): show changes first; hide or (once
+  // the page deleted it) delete an idle work assistant.
+  | "ask_first"
+  | "hide"
+  | "delete"
+  // A plan's card (7.6): start (or go on), stop, end; a step confirmed or
+  // canceled; a change taken back (`undo:<change>`).
+  | "start"
+  | "stop"
+  | "cancel"
+  | `confirm:${number}`
+  | `cancel_step:${number}`
+  // A tidy-up's or a process skill's card (7.7, 7.8): a draft applied (or
+  // let go with "dismiss"), a skill turned off or on (and "delete").
+  | "apply"
+  | "disable"
+  | "enable"
+
+export async function personalAgentAnswerQuestion(
+  questionId: string,
+  answer: QuestionAnswer,
+  bot?: number | null
+): Promise<void> {
+  return getTransport().call("personal_agent_answer_question", {
+    questionId,
+    answer,
+    botId: bot ?? null,
+  })
+}
+
+export async function personalAgentAnswerPlan(
+  approvalId: string,
+  answer: PlanApprovalAnswer,
+  bot?: number | null
+): Promise<void> {
+  return getTransport().call("personal_agent_answer_plan", {
+    approvalId,
+    answer,
+    botId: bot ?? null,
+  })
+}
+
+/** The assistant page's mirror of a permission card: answer it and read the
+ *  settlement (see `acpRespondPermissionSettlement`). */
+export async function personalAgentRespondPermissionSettlement(
+  requestId: string,
+  optionId: string,
+  bot?: number | null
+): Promise<PermissionSettlement> {
+  const raw = await getTransport().call<unknown>(
+    "personal_agent_respond_permission",
+    {
+      requestId,
+      optionId,
+      botId: bot ?? null,
+    }
+  )
+  return readPermissionSettlement(raw)
+}
+
+/** Answer a mirrored permission card. Same contract as `acpRespondPermission`:
+ *  rejects with `PermissionAnswerRefusedError` while the request stays open. */
+export async function personalAgentRespondPermission(
+  requestId: string,
+  optionId: string,
+  bot?: number | null
+): Promise<void> {
+  return permissionAnswerOrThrow(
+    await personalAgentRespondPermissionSettlement(requestId, optionId, bot)
+  )
+}
+
+export async function personalAgentItems(
+  status?: "active" | "all" | "done",
+  bot?: number | null
+): Promise<ItemInfo[]> {
+  return getTransport().call("personal_agent_items", {
+    status: status ?? null,
+    botId: bot ?? null,
+  })
+}
+
+/** Dispatches newest first: these `ids`, or the latest `limit` of `mode`. */
+export async function personalAgentDispatches(
+  mode?: DispatchMode | null,
+  limit?: number | null,
+  ids?: number[] | null,
+  bot?: number | null
+): Promise<DispatchInfo[]> {
+  return getTransport().call("personal_agent_dispatches", {
+    mode: mode ?? null,
+    limit: limit ?? null,
+    ids: ids ?? null,
+    botId: bot ?? null,
+  })
+}
+
+export async function personalAgentStats(
+  days?: number,
+  bot?: number | null
+): Promise<PersonalAgentStats> {
+  return getTransport().call("personal_agent_stats", {
+    days: days ?? null,
+    botId: bot ?? null,
+  })
+}
+
+export async function personalAgentFiles(
+  bot?: number | null
+): Promise<PersonalAgentFile[]> {
+  return getTransport().call("personal_agent_files", { botId: bot ?? null })
+}
+
+export async function personalAgentFileSave(
+  name: string,
+  content: string,
+  bot?: number | null
+): Promise<void> {
+  return getTransport().call("personal_agent_file_save", {
+    name,
+    content,
+    botId: bot ?? null,
+  })
+}
+
+/** A memory entry (`memory/<name>.md`), with the lines of the index that
+ *  link to it; or a process skill (`process-skills/<name>/SKILL.md`), its folder. */
+export async function personalAgentFileDelete(
+  name: string,
+  bot?: number | null
+): Promise<void> {
+  return getTransport().call("personal_agent_file_delete", {
+    name,
+    botId: bot ?? null,
+  })
+}
+
+/** Turn one of an assistant's process skills (`name`, its folder) on or
+ *  off (7.8): off, it is kept and not loaded. */
+export async function personalAgentSkillSwitch(
+  name: string,
+  on: boolean,
+  bot?: number | null
+): Promise<void> {
+  return getTransport().call("personal_agent_skill_switch", {
+    name,
+    on,
+    botId: bot ?? null,
+  })
+}
+
+/** "Is this right?" (10.3): have a message of an ordinary conversation
+ *  checked — its last check, or (with `again`, once that one is over) a new
+ *  one, handed out by the primary at once. `message` is all of it (its
+ *  fingerprint is of all of it); `asked`, the owner's message it answered;
+ *  `quote`, the sentence of it they selected. */
+export async function personalAgentCheckMessage(args: {
+  conversationId: number
+  message: string
+  asked?: string | null
+  quote?: string | null
+  again?: boolean
+}): Promise<MessageCheck> {
+  return getTransport().call("personal_agent_check_message", {
+    conversationId: args.conversationId,
+    message: args.message,
+    asked: args.asked ?? null,
+    quote: args.quote ?? null,
+    again: args.again ?? false,
+  })
+}
+
+/** The latest check of each message of a conversation (10.3). */
+export async function personalAgentChecks(
+  conversationId: number
+): Promise<MessageCheck[]> {
+  return getTransport().call("personal_agent_checks", { conversationId })
+}
+
+/** `null` returns to the data directory's default. `locale` is the UI's: the
+ *  language of the template files of a directory made anew. */
+export async function personalAgentSetWorkdir(
+  path: string | null,
+  locale?: string,
+  bot?: number | null
+): Promise<PersonalAgentInfo> {
+  return getTransport().call("personal_agent_set_workdir", {
+    path,
+    locale,
+    botId: bot ?? null,
+  })
+}
+
+export async function listConversationTags(): Promise<ConversationTagDetail[]> {
+  return getTransport().call("list_conversation_tags", {})
+}
+
+/** Create a tag. `folderId: null` makes it global; a folder id scopes it to
+ *  that folder's family (a worktree child resolves to its root). */
+export async function createConversationTag(args: {
+  folderId: number | null
+  name: string
+  color: string
+}): Promise<ConversationTagDetail> {
+  return getTransport().call("create_conversation_tag", args)
+}
+
+/** Rename and/or recolour a tag. An omitted field is left alone. */
+export async function updateConversationTag(
+  tagId: number,
+  patch: { name?: string; color?: string }
+): Promise<ConversationTagDetail> {
+  return getTransport().call("update_conversation_tag", { tagId, ...patch })
+}
+
+/** Delete a tag; it comes off every conversation that carried it. */
+export async function deleteConversationTag(tagId: number): Promise<void> {
+  return getTransport().call("delete_conversation_tag", { tagId })
+}
+
+/** Persist one scope's order after a drag: its complete list, first to last. */
+export async function reorderConversationTags(tagIds: number[]): Promise<void> {
+  return getTransport().call("reorder_conversation_tags", { tagIds })
+}
+
+/** The branch tag setting: off, in its default colour, until first saved. */
+export async function getConversationBranchTag(): Promise<ConversationBranchTag> {
+  return getTransport().call("get_conversation_branch_tag", {})
+}
+
+/** Save the branch tag setting whole; resolves to it as stored (the colour
+ *  normalized). */
+export async function updateConversationBranchTag(
+  setting: ConversationBranchTag
+): Promise<ConversationBranchTag> {
+  return getTransport().call("update_conversation_branch_tag", {
+    enabled: setting.enabled,
+    color: setting.color,
+  })
+}
+
+/**
+ * Put tags on / take tags off one conversation — a delta, so two windows
+ * toggling different tags at once both land. Resolves to the conversation's
+ * fresh summary (the same one broadcast on `conversation://changed`).
+ */
+export async function updateConversationTags(args: {
+  conversationId: number
+  add?: number[]
+  remove?: number[]
+}): Promise<DbConversationSummary> {
+  return getTransport().call("update_conversation_tags", {
+    conversationId: args.conversationId,
+    add: args.add ?? [],
+    remove: args.remove ?? [],
+  })
 }
 
 export async function updateFolderColor(
@@ -1709,10 +3632,46 @@ export async function importSelectedSessions(
   return getTransport().call("import_selected_sessions", { selections })
 }
 
+/**
+ * Fetch a conversation's detail, optionally windowed:
+ * - `{ tailTurns }` — last N turns, start aligned to a user-round boundary
+ * - `{ fromIndex }` — exact slice `turns[fromIndex..]` (window refresh)
+ * No window → legacy full response (also what an old server returns for any
+ * request; the windowed fields are then absent).
+ */
 export async function getFolderConversation(
-  conversationId: number
+  conversationId: number,
+  window?: { tailTurns?: number; fromIndex?: number }
 ): Promise<DbConversationDetail> {
-  return getTransport().call("get_folder_conversation", { conversationId })
+  return getTransport().call("get_folder_conversation", {
+    conversationId,
+    ...(window?.tailTurns != null ? { tailTurns: window.tailTurns } : {}),
+    ...(window?.fromIndex != null ? { fromIndex: window.fromIndex } : {}),
+  })
+}
+
+/** Fetch one page of older history ending just before `beforeIndex`. */
+export async function getFolderConversationTurns(
+  conversationId: number,
+  beforeIndex: number,
+  limit: number
+): Promise<ConversationTurnsPage> {
+  return getTransport().call("get_folder_conversation_turns", {
+    conversationId,
+    beforeIndex,
+    limit,
+  })
+}
+
+/** Fetch the message navigator's outline of the history before `beforeIndex`. */
+export async function getFolderConversationOutline(
+  conversationId: number,
+  beforeIndex: number
+): Promise<ConversationOutline> {
+  return getTransport().call("get_folder_conversation_outline", {
+    conversationId,
+    beforeIndex,
+  })
 }
 
 export async function removeFolderFromHistory(path: string): Promise<void> {
@@ -1778,19 +3737,52 @@ export async function gitFetch(
   })
 }
 
-export async function gitPushInfo(path: string): Promise<GitPushInfo> {
-  return getTransport().call("git_push_info", { path })
+/**
+ * Update a branch WITHOUT checking it out. The checked-out branch falls back to
+ * a normal pull (so a conflict can still come back on `conflict`); any other
+ * local branch is fast-forwarded from its upstream, and a remote branch
+ * (`isRemote`, e.g. `origin/main`) only advances its remote-tracking ref.
+ */
+export async function gitUpdateBranch(
+  path: string,
+  branch: string,
+  isRemote: boolean,
+  credentials?: GitCredentials | null
+): Promise<GitPullResult> {
+  return getTransport().call("git_update_branch", {
+    path,
+    branch,
+    isRemote,
+    credentials: credentials ?? null,
+  })
 }
 
+/** `branch` omitted (or null) reports on the checked-out branch. */
+export async function gitPushInfo(
+  path: string,
+  branch?: string | null
+): Promise<GitPushInfo> {
+  return getTransport().call("git_push_info", {
+    path,
+    branch: branch ?? null,
+  })
+}
+
+/**
+ * Push a branch. `branch` omitted (or null) pushes the checked-out one; naming
+ * one pushes it without checking it out (`git push <remote> <branch>`).
+ */
 export async function gitPush(
   path: string,
   remote?: string | null,
   credentials?: GitCredentials | null,
-  folderId?: number | null
+  folderId?: number | null,
+  branch?: string | null
 ): Promise<GitPushResult> {
   return getTransport().call("git_push", {
     path,
     remote: remote ?? null,
+    branch: branch ?? null,
     credentials: credentials ?? null,
     folderId: folderId ?? null,
   })
@@ -1811,12 +3803,18 @@ export async function gitNewBranch(
 export async function gitWorktreeAdd(
   path: string,
   branchName: string,
-  worktreePath: string
-): Promise<void> {
-  return getTransport().call("git_worktree_add", {
+  worktreePath: string,
+  base?: string | null
+): Promise<string | null> {
+  // The path the worktree was created at: an extension's
+  // `worktree.create.before` may choose another (extensions plan §7.6).
+  // `null` from a server older than that. `base`: what the branch starts
+  // from (a commit or ref); omitted = HEAD.
+  return getTransport().call<string | null>("git_worktree_add", {
     path,
     branchName,
     worktreePath,
+    ...(base ? { base } : {}),
   })
 }
 
@@ -1857,6 +3855,32 @@ export async function gitDeleteBranch(
   return getTransport().call("git_delete_branch", {
     path,
     branchName,
+    force,
+  })
+}
+
+/**
+ * Remove the worktree that has `branchName` checked out — the only way such a
+ * branch can be deleted, since git refuses `branch -d` while a worktree holds
+ * the ref. `deleteBranch` also takes the branch and the worktree's workspace
+ * folder (its sessions move to the repo folder); `force` discards uncommitted
+ * work in the worktree and force-deletes an unmerged branch.
+ *
+ * `sourceFolderId` is the folder the caller acts from — it only supplies the
+ * re-parent target when the worktree folder has no recorded root.
+ */
+export async function gitRemoveWorktree(
+  path: string,
+  branchName: string,
+  sourceFolderId: number,
+  deleteBranch: boolean,
+  force: boolean = false
+): Promise<GitWorktreeRemoval> {
+  return getTransport().call("git_remove_worktree", {
+    path,
+    branchName,
+    sourceFolderId,
+    deleteBranch,
     force,
   })
 }
@@ -1908,6 +3932,91 @@ export async function gitContinueOperation(
   return getTransport().call("git_continue_operation", { path, operation })
 }
 
+/**
+ * How many `openAppWindow` calls are still waiting on each window name. Two
+ * clicks on the same action are handed the very same reserved window, so a
+ * failure may only tear it down once nothing else is still racing for it.
+ */
+const appWindowReservations = new Map<string, number>()
+
+function reserveAppWindow(name: string): void {
+  appWindowReservations.set(name, (appWindowReservations.get(name) ?? 0) + 1)
+}
+
+/** Drops one reservation and reports how many remain for that name. */
+function releaseAppWindow(name: string): number {
+  const remaining = Math.max(0, (appWindowReservations.get(name) ?? 1) - 1)
+  if (remaining > 0) appWindowReservations.set(name, remaining)
+  else appWindowReservations.delete(name)
+  return remaining
+}
+
+/**
+ * True while a window still shows the blank placeholder we reserved — i.e. it
+ * holds nothing worth keeping. Reading `location` on a cross-origin window
+ * throws; such a window is not one of ours, so treat it as occupied.
+ */
+function isBlankAppWindow(win: Window): boolean {
+  try {
+    return win.location.href === "about:blank"
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Open a same-origin app window (commit / push / settings / …) whose target
+ * path is only known after a backend round trip.
+ *
+ * The window must be RESERVED inside the click's own call stack: in web mode
+ * that round trip is a real HTTP request, far longer than any browser's
+ * user-activation window, so calling `window.open(path)` after the await is
+ * reliably swallowed by the popup blocker. (Issue #410 is the markdown-link
+ * variant of the same bug, where the gap was only a microtask.)
+ *
+ * Reserving with an EMPTY url is what makes this safe to retrofit: an empty
+ * url never navigates, so a name that already maps to an open window is simply
+ * handed back — preserving today's reuse-by-name behaviour, which
+ * `openPushWindow` relies on to retarget an already-open push window. And
+ * because no window features are passed, a `null` return really does mean
+ * "blocked" here, unlike the `noreferrer` popups in ai-elements/link-safety.tsx
+ * (those return null even on success).
+ */
+async function openAppWindow(
+  name: string,
+  resolvePath: () => Promise<{ path: string }>
+): Promise<void> {
+  // Inside the relay Shell the page replaces the app in the Shell's frame:
+  // nothing to reserve, and no popup to be blocked.
+  if (opensAppPagesInPlace()) {
+    const { path } = await resolvePath()
+    openAppPath(path, name)
+    return
+  }
+  const win = window.open("", name)
+  if (!win) {
+    throw new Error(
+      "Popup blocked by the browser. Allow popups for this site and try again."
+    )
+  }
+
+  reserveAppWindow(name)
+  try {
+    const { path } = await resolvePath()
+    win.location.href = path
+  } catch (error) {
+    // Tear the placeholder down only once nothing else is waiting on this name
+    // AND nobody has navigated it meanwhile: a concurrent request for the same
+    // window may still succeed, and it shares this exact window. Checking for
+    // the blank placeholder (rather than remembering "I created it") is also
+    // what keeps a window the user already had open — which always carries a
+    // real document — from being closed by an unrelated failure.
+    if (releaseAppWindow(name) === 0 && isBlankAppWindow(win)) win.close()
+    throw error
+  }
+  releaseAppWindow(name)
+}
+
 export async function openMergeWindow(
   folderId: number,
   operation: string,
@@ -1923,16 +4032,14 @@ export async function openMergeWindow(
       remoteConnectionId: getActiveRemoteConnectionId(),
     })
   }
-  const result = await getTransport().call<{ path: string }>(
-    "open_merge_window",
-    {
+  return openAppWindow(`merge-${folderId}`, () =>
+    getTransport().call<{ path: string }>("open_merge_window", {
       folderId,
       operation,
       upstreamCommit: upstreamCommit ?? null,
       locale,
-    }
+    })
   )
-  window.open(result.path, `merge-${folderId}`)
 }
 
 export async function openStashWindow(folderId: number): Promise<void> {
@@ -1944,27 +4051,38 @@ export async function openStashWindow(folderId: number): Promise<void> {
       remoteConnectionId: getActiveRemoteConnectionId(),
     })
   }
-  const result = await getTransport().call<{ path: string }>(
-    "open_stash_window",
-    { folderId, locale }
+  return openAppWindow(`stash-${folderId}`, () =>
+    getTransport().call<{ path: string }>("open_stash_window", {
+      folderId,
+      locale,
+    })
   )
-  window.open(result.path, `stash-${folderId}`)
 }
 
-export async function openPushWindow(folderId: number): Promise<void> {
+/** `branch` preselects the push target; omitted means the checked-out branch. */
+export async function openPushWindow(
+  folderId: number,
+  branch?: string | null
+): Promise<void> {
   const locale = getCurrentEffectiveAppLocale()
   if (isDesktop()) {
     return getShellTransport().call("open_push_window", {
       folderId,
       locale,
       remoteConnectionId: getActiveRemoteConnectionId(),
+      branch: branch ?? null,
     })
   }
-  const result = await getTransport().call<{ path: string }>(
-    "open_push_window",
-    { folderId, locale }
+  // Reusing the window NAME navigates an already-open push window to the new
+  // URL, so the preselected branch applies there too (the desktop path gets the
+  // same effect from the `push://retarget-branch` event).
+  return openAppWindow(`push-${folderId}`, () =>
+    getTransport().call<{ path: string }>("open_push_window", {
+      folderId,
+      locale,
+      branch: branch ?? null,
+    })
   )
-  window.open(result.path, `push-${folderId}`)
 }
 
 export async function gitStashPush(
@@ -2107,6 +4225,20 @@ export async function gitShowFile(
   })
 }
 
+export async function gitShowFileBase64(
+  path: string,
+  file: string,
+  refName?: string,
+  maxBytes?: number
+): Promise<GitBlobBase64> {
+  return getTransport().call("git_show_file_base64", {
+    path,
+    file,
+    refName: refName ?? null,
+    maxBytes: maxBytes ?? null,
+  })
+}
+
 export async function gitIsTracked(
   path: string,
   file: string
@@ -2128,6 +4260,71 @@ export async function gitCommit(
   })
 }
 
+/**
+ * Have an agent write a message for the commit `gitCommit(path, …, files)`
+ * would make. Runs as long as the agent takes — there is no deadline on the
+ * backend — so the call waits well past the transport defaults (60 s on web,
+ * 30 s through the remote-desktop proxy); stop it with
+ * `gitGenerateCommitMessageCancel(requestId)`.
+ */
+export async function gitGenerateCommitMessage(params: {
+  requestId: string
+  path: string
+  folderId: number | null
+  files: string[]
+  draft: string | null
+  fallbackAgent: AgentType | null
+}): Promise<GeneratedCommitMessage> {
+  return getTransport().call(
+    "git_generate_commit_message",
+    {
+      requestId: params.requestId,
+      path: params.path,
+      folderId: params.folderId,
+      files: params.files,
+      draft: params.draft,
+      fallbackAgent: params.fallbackAgent,
+    },
+    { timeoutMs: 30 * 60_000 }
+  )
+}
+
+/** Stop the generation started under `requestId` (a no-op once it ended). */
+export async function gitGenerateCommitMessageCancel(
+  requestId: string
+): Promise<void> {
+  return getTransport().call("git_generate_commit_message_cancel", {
+    requestId,
+  })
+}
+
+/** A project folder's own settings — `null` while it follows the global ones
+ *  — or with `folderId` null the global settings. */
+export async function getCommitMessageSettings(
+  folderId: number | null
+): Promise<CommitMessageSettings | null> {
+  return getTransport().call("get_commit_message_settings", { folderId })
+}
+
+/** Save a project folder's own settings, or with `folderId` null the global
+ *  ones. */
+export async function setCommitMessageSettings(
+  folderId: number | null,
+  settings: CommitMessageSettings
+): Promise<CommitMessageSettings> {
+  return getTransport().call("set_commit_message_settings", {
+    folderId,
+    settings,
+  })
+}
+
+/** Drop a project folder's own settings: it follows the global ones again. */
+export async function deleteCommitMessageSettings(
+  folderId: number
+): Promise<void> {
+  return getTransport().call("delete_commit_message_settings", { folderId })
+}
+
 export async function gitRollbackFile(
   path: string,
   file: string
@@ -2144,8 +4341,302 @@ export async function gitAddFiles(
 
 // Window management commands
 
+// ─── Workspace folder links (multi-folder workspace) ───
+
+/** Links currently registered for `folderId`, with their live on-disk status. */
+export async function listFolderLinks(
+  folderId: number
+): Promise<FolderLinkDetail[]> {
+  return getTransport().call("list_folder_links", { folderId })
+}
+
+/**
+ * Dry run: what names the picked directories would get and which ones would be
+ * skipped. Resolved server-side against the real filesystem, so the dialog can
+ * show the final names before anything is created.
+ */
+export async function previewFolderLinks(
+  folderId: number,
+  paths: string[]
+): Promise<FolderLinkPlan[]> {
+  return getTransport().call("preview_folder_links", { folderId, paths })
+}
+
+/**
+ * Create the links. Entries that can't be linked are skipped rather than
+ * failing the batch — the result is what actually landed.
+ */
+export async function createFolderLinks(
+  folderId: number,
+  items: FolderLinkRequestItem[],
+  gitExclude = true
+): Promise<FolderLinkDetail[]> {
+  return getTransport().call("create_folder_links", {
+    folderId,
+    items,
+    gitExclude,
+  })
+}
+
+/** Rename a link (moves the symlink; the target is untouched). */
+export async function renameFolderLink(
+  linkId: number,
+  newName: string
+): Promise<FolderLinkDetail> {
+  return getTransport().call("rename_folder_link", { linkId, newName })
+}
+
+/** Recreate the symlink for a link whose on-disk entry went missing. */
+export async function repairFolderLink(
+  linkId: number
+): Promise<FolderLinkDetail> {
+  return getTransport().call("repair_folder_link", { linkId })
+}
+
+/**
+ * Drop a link. With `deleteLink` the symlink is removed from the workspace
+ * root; the directory it pointed at is never touched.
+ */
+export async function removeFolderLink(
+  linkId: number,
+  deleteLink = true
+): Promise<void> {
+  return getTransport().call("remove_folder_link", { linkId, deleteLink })
+}
+
+// ─── Conversation canvas ───
+
+/** Input for `canvasCreateNode`. Binding fields are kind-specific (validated
+ *  server-side): folder → folderId, group → folderGroupId, agent → agentType,
+ *  conversation → conversationId; custom starts empty; note uses content;
+ *  file and terminal use path. */
+export interface CreateCanvasNodeInput {
+  kind: CanvasNodeKind
+  folderId?: number
+  folderGroupId?: number
+  agentType?: string
+  conversationId?: number
+  title?: string
+  content?: string
+  /** file → the document's absolute path; terminal → its working directory.
+   *  Required for those two kinds, rejected for the rest. */
+  path?: string
+  color?: string
+  /** Pinned grid axes (regions only); omitted / 0 = auto. */
+  gridColumns?: number
+  gridRows?: number
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+/** Field-by-field patch: absent = untouched, empty string clears a nullable
+ *  text field. `memberAdd` / `memberRemove` are atomic server-side list ops
+ *  (custom regions only). */
+export interface CanvasNodePatchInput {
+  title?: string
+  content?: string
+  color?: string
+  collapsed?: boolean
+  /** Pinned grid axes; regions only (a non-region patch is rejected). 0 = auto. */
+  gridColumns?: number
+  gridRows?: number
+  x?: number
+  y?: number
+  width?: number
+  height?: number
+  memberAdd?: number
+  memberRemove?: number
+}
+
+/** Input for `canvasGroupIntoRegion` — every "collect these conversations"
+ *  gesture: box-select → new region, a pinned card dragged into a custom
+ *  region, and two cards dropped onto each other. */
+export interface GroupIntoRegionInput {
+  /** Existing custom region to merge into. Omit to create a new one from the
+   *  geometry below (which is then ignored — the frame is already placed). */
+  targetRegionId?: number
+  title?: string
+  color?: string
+  /** Conversations to seed the region with; duplicates collapse server-side. */
+  memberIds: number[]
+  /** Pinned cards the selection swallowed, deleted in the same transaction.
+   *  Ids that aren't pinned cards are ignored, not rejected. */
+  consumeNodeIds: number[]
+  gridColumns?: number
+  gridRows?: number
+  /** Where a NEW region goes — all four together, or none at all when merging
+   *  into an existing frame. A half-specified frame is rejected rather than
+   *  silently placed. */
+  x?: number
+  y?: number
+  width?: number
+  height?: number
+}
+
+/** What the gesture actually committed — the region plus the pins that were
+ *  really deleted (raced ids dropped), mirroring the `grouped` event payload. */
+export interface GroupIntoRegionResult {
+  node: CanvasNode
+  deletedIds: number[]
+}
+
+/** Input for `canvasCreateBoard`. Every field optional — an unnamed board is
+ *  a real board, titled "Untitled canvas" by the client. */
+export interface CreateCanvasBoardInput {
+  name?: string
+  description?: string
+  color?: string
+}
+
+/** Field-by-field board patch: absent = untouched, empty string clears. */
+export interface CanvasBoardPatchInput {
+  name?: string
+  description?: string
+  color?: string
+}
+
+/** Every canvas, most recently edited first, each with its node count and a
+ *  thumbnail's worth of node footprints. */
+export async function canvasListBoards(): Promise<CanvasBoardSummary[]> {
+  return getTransport().call("canvas_list_boards", {})
+}
+
+export async function canvasCreateBoard(
+  input: CreateCanvasBoardInput
+): Promise<CanvasBoard> {
+  return getTransport().call("canvas_create_board", { input })
+}
+
+export async function canvasUpdateBoard(
+  boardId: number,
+  patch: CanvasBoardPatchInput
+): Promise<CanvasBoard> {
+  return getTransport().call("canvas_update_board", { boardId, patch })
+}
+
+/** Delete a board and everything on it (terminal cards' shells included). The
+ *  value is the ids of the nodes removed. Idempotent: a board already gone is a
+ *  success with an empty list. */
+export async function canvasDeleteBoard(
+  boardId: number
+): Promise<CanvasMutation<number[]>> {
+  return getTransport().call("canvas_delete_board", { boardId })
+}
+
+/** One board's node set plus the (global) revision it was read at. A board
+ *  that no longer exists rejects with `not_found`. */
+export async function canvasListNodes(
+  boardId: number
+): Promise<CanvasSnapshot> {
+  return getTransport().call("canvas_list_nodes", { boardId })
+}
+
+/** Place a node on a board. The board is its own argument rather than a field
+ *  of `input`: the node menus build the input without knowing which board
+ *  they are on, and the board view is what supplies it. */
+export async function canvasCreateNode(
+  boardId: number,
+  input: CreateCanvasNodeInput
+): Promise<CanvasMutation<CanvasNode>> {
+  return getTransport().call("canvas_create_node", {
+    input: { ...input, boardId },
+  })
+}
+
+/** "Collect these conversations into a region": the region write, its member
+ *  list and the deletion of the pinned cards it absorbed, as ONE transaction and
+ *  ONE revision. Doing it as create + N × memberAdd + M × delete would spray a
+ *  dozen events for one gesture and make every intermediate state observable. */
+export async function canvasGroupIntoRegion(
+  boardId: number,
+  input: GroupIntoRegionInput
+): Promise<CanvasMutation<GroupIntoRegionResult>> {
+  return getTransport().call("canvas_group_into_region", {
+    input: { ...input, boardId },
+  })
+}
+
+export async function canvasUpdateNode(
+  nodeId: number,
+  patch: CanvasNodePatchInput
+): Promise<CanvasMutation<CanvasNode>> {
+  return getTransport().call("canvas_update_node", { nodeId, patch })
+}
+
+/** Batch position write (drag drop, auto-arrange): one revision bump, one
+ *  event, however many nodes moved. The value echoes the moves as actually
+ *  written — clamped, deleted-node ghosts dropped — apply THAT optimistically,
+ *  not the request. */
+export async function canvasMoveNodes(
+  moves: CanvasNodeMovePayload[]
+): Promise<CanvasMutation<CanvasNodeMovePayload[]>> {
+  return getTransport().call("canvas_move_nodes", { moves })
+}
+
+/** Drag a member card out of a region onto open canvas. Custom regions MOVE
+ *  the membership (stale retries reject as not_found); folder/agent regions
+ *  COPY. One transaction, one event either way. */
+export async function canvasDetachMember(
+  regionId: number,
+  conversationId: number,
+  x: number,
+  y: number
+): Promise<CanvasMutation<CanvasNode>> {
+  return getTransport().call("canvas_detach_member", {
+    regionId,
+    conversationId,
+    x,
+    y,
+  })
+}
+
+export async function canvasDeleteNode(
+  nodeId: number
+): Promise<CanvasMutation<null>> {
+  return getTransport().call("canvas_delete_node", { nodeId })
+}
+
+/** Delete a whole multi-selection in one transaction and one `pruned` event.
+ *  The value is the ids ACTUALLY deleted (ghosts dropped) — apply that. */
+export async function canvasDeleteNodes(
+  nodeIds: number[]
+): Promise<CanvasMutation<number[]>> {
+  return getTransport().call("canvas_delete_nodes", { nodeIds })
+}
+
 export async function openFolder(path: string): Promise<FolderDetail> {
   return getTransport().call("open_folder", { path })
+}
+
+/** Open a file or directory in Visual Studio Code on the workspace host. */
+export async function openInCode(path: string): Promise<void> {
+  return getTransport().call("open_in_code", { path })
+}
+
+/**
+ * Run a shell command detached on THIS desktop machine, even from a
+ * remote-desktop window — hence the shell transport. `folderPath` (the folder's
+ * path on its own host) and `remoteHost` reach the command as
+ * `$CODEG_FOLDER_PATH` / `$CODEG_REMOTE_HOST`. `remoteHost` is non-null exactly
+ * in a remote-desktop window (empty when its host's name can't be read): the
+ * backend then treats `folderPath` as the remote server's, not this machine's.
+ * It runs in `workingDir` when that is a directory on this machine, else in
+ * the home directory. Desktop only.
+ */
+export async function runLocalCommand(
+  command: string,
+  folderPath: string,
+  remoteHost: string | null,
+  workingDir: string | null
+): Promise<void> {
+  return getShellTransport().call("run_local_command", {
+    command,
+    folderPath,
+    remoteHost,
+    workingDir,
+  })
 }
 
 /**
@@ -2184,23 +4675,34 @@ export async function openCommitWindow(folderId: number): Promise<void> {
       remoteConnectionId: getActiveRemoteConnectionId(),
     })
   }
-  const result = await getTransport().call<{ path: string }>(
-    "open_commit_window",
-    { folderId, locale }
+  return openAppWindow(`commit-${folderId}`, () =>
+    getTransport().call<{ path: string }>("open_commit_window", {
+      folderId,
+      locale,
+    })
   )
-  window.open(result.path, `commit-${folderId}`)
 }
 
+/**
+ * The Settings window's pages a caller can open by name. MCP, Skills and Skill
+ * packs are not among them: they are sections of the workspace's Harness page
+ * (`useOpenHarness`). Kept in step with `resolve_settings_route`
+ * (`commands/windows.rs`) and the web `open_settings_window`
+ * (`web/handlers/folders.rs`), where a name they do not know lands on
+ * Appearance.
+ */
 export type SettingsSection =
+  | "general"
   | "appearance"
   | "agents"
-  | "mcp"
-  | "skills"
-  | "experts"
-  | "science"
-  | "office-tools"
+  | "collaboration"
+  | "browser"
+  | "computer-use"
+  | "voice"
+  | "version-control"
   | "shortcuts"
   | "system"
+  | "remote-access"
 
 interface OpenSettingsWindowOptions {
   agentType?: AgentType | null
@@ -2219,16 +4721,17 @@ export async function openSettingsWindow(
       remoteConnectionId: getActiveRemoteConnectionId(),
     })
   }
+  // The phone UI has no Settings window: its Settings tab opens the page.
+  const agentType = options?.agentType ?? null
+  if (openInMobileSettings({ section: section ?? null, agentType })) return
   // Web mode: open in new window
-  const result = await getTransport().call<{ path: string }>(
-    "open_settings_window",
-    {
+  return openAppWindow(`settings-${section ?? "general"}`, () =>
+    getTransport().call<{ path: string }>("open_settings_window", {
       section: section ?? null,
       agentType: options?.agentType ?? null,
       locale,
-    }
+    })
   )
-  window.open(result.path, `settings-${section ?? "general"}`)
 }
 
 export interface OpenImportSessionsWindowOptions {
@@ -2248,11 +4751,11 @@ export async function openImportSessionsWindow(
       remoteConnectionId: getActiveRemoteConnectionId(),
     })
   }
-  const result = await getTransport().call<{ path: string }>(
-    "open_import_sessions_window",
-    { focusPath }
+  return openAppWindow("import-sessions", () =>
+    getTransport().call<{ path: string }>("open_import_sessions_window", {
+      focusPath,
+    })
   )
-  window.open(result.path, "import-sessions")
 }
 
 export async function openProjectBootWindow(source?: string): Promise<void> {
@@ -2264,7 +4767,7 @@ export async function openProjectBootWindow(source?: string): Promise<void> {
     })
   }
   if (typeof window !== "undefined") {
-    window.open("/project-boot", "project-boot")
+    openAppPath("/project-boot", "project-boot")
   }
 }
 
@@ -2369,6 +4872,63 @@ export async function createConversation(
   })
 }
 
+/** What {@link createAskConversation} created, and where. */
+export interface CreateAskConversationResult {
+  conversationId: number
+  folderId: number
+  /** The conversation the ask was filed under — for an ask asked from another
+   *  ask, that ask's own main conversation, not the one passed in. */
+  parentConversationId: number
+}
+
+/**
+ * Create an ask conversation ("ask about this selection") in `folderId` — the
+ * folder its agent is running in — as a child of `parentConversationId`
+ * (`kind: "ask"`), so the sidebar nests it under that conversation and its
+ * Session Details lists it. Asking from inside an ask conversation links to
+ * that one's main conversation.
+ */
+export async function createAskConversation(
+  parentConversationId: number,
+  folderId: number,
+  agentType: AgentType,
+  title?: string
+): Promise<CreateAskConversationResult> {
+  return getTransport().call("create_ask_conversation", {
+    parentConversationId,
+    folderId,
+    agentType,
+    title: title ?? null,
+  })
+}
+
+/** The ask conversations of `parentConversationId`, newest first. */
+export async function listAskConversations(
+  parentConversationId: number
+): Promise<DbConversationSummary[]> {
+  return getTransport().call("list_ask_conversations", {
+    parentConversationId,
+  })
+}
+
+/** The check conversations of `parentConversationId` — the personal agent
+ *  checking a message of it — newest first. */
+export async function listCheckConversations(
+  parentConversationId: number
+): Promise<DbConversationSummary[]> {
+  return getTransport().call("list_check_conversations", {
+    parentConversationId,
+  })
+}
+
+/** Turn an ask (or check) conversation into an ordinary one (it becomes a
+ *  root of the sidebar). */
+export async function detachAskConversation(
+  conversationId: number
+): Promise<void> {
+  return getTransport().call("detach_ask_conversation", { conversationId })
+}
+
 /**
  * Create a folderless "chat mode" conversation. The backend lazily creates a
  * dated per-conversation scratch dir and a dedicated hidden chat folder
@@ -2428,10 +4988,44 @@ export async function updateConversationPinned(
   })
 }
 
+/** The phone UI's inbox, as `inbox://changed` publishes it. */
+export async function getInboxSummary(): Promise<InboxSummary> {
+  return getTransport().call("get_inbox_summary")
+}
+
+/** The user saw the turn that ended at `seenTurnEndedAt` (the summary's
+ *  `turn_ended_at` as shown): move the read watermark up to it. A late or
+ *  repeated report is a no-op; a move is broadcast as a `read` change. */
+export async function markConversationRead(
+  conversationId: number,
+  seenTurnEndedAt: number
+): Promise<void> {
+  return getTransport().call("mark_conversation_read", {
+    conversationId,
+    seenTurnEndedAt,
+  })
+}
+
 export async function deleteConversation(
   conversationId: number
 ): Promise<void> {
   return getTransport().call("delete_conversation", { conversationId })
+}
+
+/**
+ * Move conversations to another open project folder. From the next message on
+ * the agent works in the target folder; the history is untouched. Each
+ * conversation is judged on its own — see {@link MoveConversationsResult} —
+ * and the call rejects only for an invalid target.
+ */
+export async function moveConversations(
+  conversationIds: number[],
+  targetFolderId: number
+): Promise<MoveConversationsResult> {
+  return getTransport().call("move_conversations", {
+    conversationIds,
+    targetFolderId,
+  })
 }
 
 // Folder command management
@@ -2439,18 +5033,25 @@ export async function deleteConversation(
 export async function listFolderCommands(
   folderId: number
 ): Promise<FolderCommand[]> {
-  return getTransport().call("list_folder_commands", { folderId })
+  // `includeLocal` tells the host this client knows `run_local`; it withholds
+  // such commands from older clients, which would run them in its terminal.
+  return getTransport().call("list_folder_commands", {
+    folderId,
+    includeLocal: true,
+  })
 }
 
 export async function createFolderCommand(
   folderId: number,
   name: string,
-  command: string
+  command: string,
+  runLocal: boolean
 ): Promise<FolderCommand> {
   return getTransport().call("create_folder_command", {
     folderId,
     name,
     command,
+    runLocal,
   })
 }
 
@@ -2458,13 +5059,16 @@ export async function updateFolderCommand(
   id: number,
   name?: string,
   command?: string,
-  sortOrder?: number
+  sortOrder?: number,
+  runLocal?: boolean
 ): Promise<FolderCommand> {
   return getTransport().call("update_folder_command", {
     id,
     name: name ?? null,
     command: command ?? null,
     sortOrder: sortOrder ?? null,
+    runLocal: runLocal ?? null,
+    includeLocal: true,
   })
 }
 
@@ -2486,6 +5090,7 @@ export async function bootstrapFolderCommandsFromPackageJson(
   return getTransport().call("bootstrap_folder_commands_from_package_json", {
     folderId,
     folderPath,
+    includeLocal: true,
   })
 }
 
@@ -2523,6 +5128,55 @@ export async function quickMessagesDelete(id: number): Promise<void> {
 
 export async function quickMessagesReorder(ids: number[]): Promise<void> {
   return getTransport().call("quick_messages_reorder", { ids })
+}
+
+// Token usage dashboard
+
+export async function tokenUsageReport(
+  filter: TokenUsageFilter
+): Promise<TokenUsageReport> {
+  return getTransport().call("token_usage_report", { filter })
+}
+
+export async function tokenUsageFacets(): Promise<TokenUsageFacets> {
+  return getTransport().call("token_usage_facets")
+}
+
+export async function tokenUsageStatus(): Promise<TokenUsageSyncStatus> {
+  return getTransport().call("token_usage_status")
+}
+
+/** `full` drops every stored fact and re-parses every transcript — the escape
+ *  hatch for a session file the agent's own CLI grew behind codeg's back. */
+export async function tokenUsageSync(
+  mode: "incremental" | "full" = "incremental"
+): Promise<TokenUsageSyncResult> {
+  return getTransport().call("token_usage_sync", { mode })
+}
+
+// Usage limits
+
+/** What the limits page draws; reads no vendor. */
+export async function usageLimitsSnapshot(): Promise<UsageLimitsSnapshot> {
+  return getTransport().call("usage_limits_snapshot")
+}
+
+/** Read the due reports (or only `ids`) in the background; answers with the
+ *  state the reads start from, then `usage-limits://updated` as each ends.
+ *  `manual` skips only the schedule, never a wait. */
+export async function usageLimitsRefresh(
+  options: { ids?: string[]; manual?: boolean } = {}
+): Promise<UsageLimitsSnapshot> {
+  return getTransport().call("usage_limits_refresh", {
+    ids: options.ids ?? null,
+    manual: options.manual ?? false,
+  })
+}
+
+export async function usageLimitsSaveSettings(
+  settings: UsageLimitsSettings
+): Promise<UsageLimitsSnapshot> {
+  return getTransport().call("usage_limits_save_settings", { settings })
 }
 
 // Automations
@@ -2589,6 +5243,523 @@ export async function automationCancelRun(runId: number): Promise<void> {
   return getTransport().call("automation_cancel_run", { runId })
 }
 
+// Work tasks
+
+/** With `ids`, only those tasks: one asked for and not returned is gone from
+ *  the list. A server from before `ids` returns the whole list. */
+export async function workTaskList(
+  folderId?: number | null,
+  ids?: readonly number[]
+): Promise<WorkTask[]> {
+  return getTransport().call("work_task_list", {
+    folderId: folderId ?? null,
+    ...(ids ? { ids } : {}),
+  })
+}
+
+export async function workTaskGet(id: number): Promise<WorkTask> {
+  return getTransport().call("work_task_get", { id })
+}
+
+export async function workTaskEvents(
+  taskId: number,
+  limit = 500
+): Promise<WorkTaskEvent[]> {
+  return getTransport().call("work_task_events", { taskId, limit })
+}
+
+/**
+ * Drop an uploaded image's base64 from a task's blocks in every mode where the
+ * call leaves through an HTTP body, the same rule (and the same helper) a chat
+ * send follows: the bytes already live in the uploads dir, and the engine's
+ * dispatch re-inlines them from the uri (`acp::prompt_hydration`) when the task
+ * eventually runs.
+ */
+function stripUploadedTaskBlocks(
+  blocks: PromptInputBlock[] | null | undefined
+): PromptInputBlock[] {
+  if (!blocks || blocks.length === 0) return []
+  return stripUploadedImagePayloads(
+    blocks,
+    !isDesktop() || getActiveRemoteConnectionId() !== null
+  )
+}
+
+export async function workTaskCreate(draft: WorkTaskDraft): Promise<WorkTask> {
+  return getTransport().call("work_task_create", {
+    draft: { ...draft, config: stripUploadedTaskConfig(draft.config) },
+  })
+}
+
+/** {@link stripUploadedTaskBlocks} over a whole task config. */
+function stripUploadedTaskConfig(config: WorkTaskConfig): WorkTaskConfig {
+  return {
+    ...config,
+    prompt_blocks: stripUploadedTaskBlocks(config.prompt_blocks),
+  }
+}
+
+export async function workTaskUpdate(
+  id: number,
+  draft: WorkTaskDraft,
+  /** How the server treats the selector tuple (codeg#1179): untouched keeps
+   *  the CURRENT row's, reset re-resolves the folder's task settings now.
+   *  Older servers ignore both and apply the draft as sent. */
+  flags?: {
+    selectionUntouched?: boolean
+    selectionReset?: boolean
+    /** Only the selector tuple changes; refused if the task's title, folder
+     *  or brief moved since the dialog opened. */
+    selectorOnly?: boolean
+  }
+): Promise<WorkTask> {
+  return getTransport().call("work_task_update", {
+    id,
+    draft: { ...draft, config: stripUploadedTaskConfig(draft.config) },
+    selectionUntouched: flags?.selectionUntouched ?? false,
+    selectionReset: flags?.selectionReset ?? false,
+    selectorOnly: flags?.selectorOnly ?? false,
+  })
+}
+
+/** Persist the pending column's drag order (index → sort_order). */
+export async function workTaskReorder(
+  folderId: number,
+  orderedIds: number[]
+): Promise<void> {
+  return getTransport().call("work_task_reorder", { folderId, orderedIds })
+}
+
+export async function workTaskDelete(
+  id: number,
+  deleteWorktree = false
+): Promise<void> {
+  return getTransport().call("work_task_delete", { id, deleteWorktree })
+}
+
+export async function workTaskStart(id: number): Promise<void> {
+  return getTransport().call("work_task_start", { id })
+}
+
+/**
+ * failed → queued. `note` (optional) reaches the retry prompt, and `blocks`
+ * carries whatever the note box attached out of band (images, pasted bytes) —
+ * stripped of uploaded payloads on the way out, exactly like a chat send.
+ */
+export async function workTaskRetry(
+  id: number,
+  note?: string | null,
+  blocks?: PromptInputBlock[] | null,
+  allowDuplicateSource?: boolean
+): Promise<void> {
+  return getTransport().call("work_task_retry", {
+    id,
+    note: note ?? null,
+    blocks: stripUploadedTaskBlocks(blocks),
+    allowDuplicateSource: allowDuplicateSource ?? false,
+  })
+}
+
+/**
+ * canceled → todo (back onto the board; started again explicitly). `note`
+ * (optional) reaches the next run's prompt — a cancel usually had a reason.
+ * `continueSession` makes that run resume the canceled session instead of
+ * starting over in a new one.
+ */
+export async function workTaskRequeue(
+  id: number,
+  note?: string | null,
+  blocks?: PromptInputBlock[] | null,
+  allowDuplicateSource?: boolean,
+  continueSession?: boolean
+): Promise<void> {
+  return getTransport().call("work_task_requeue", {
+    id,
+    note: note ?? null,
+    blocks: stripUploadedTaskBlocks(blocks),
+    allowDuplicateSource: allowDuplicateSource ?? false,
+    continueSession: continueSession ?? false,
+  })
+}
+
+/**
+ * Plan when a to-do task starts (`scheduledAt` is an ISO instant; `null`
+ * clears the plan). The engine claims it at that time exactly as if the start
+ * button had been pressed — the folder's concurrency limit still applies.
+ */
+export async function workTaskSchedule(
+  id: number,
+  scheduledAt: string | null
+): Promise<void> {
+  return getTransport().call("work_task_schedule", { id, scheduledAt })
+}
+
+/**
+ * Follow up on a reviewed task. `intent` picks the framing the agent receives
+ * (see `lib/task-follow-up`); omitted means `revise`.
+ */
+export async function workTaskReturn(
+  id: number,
+  feedback: string,
+  intent?: FollowUpIntent,
+  blocks?: PromptInputBlock[] | null
+): Promise<void> {
+  return getTransport().call("work_task_return", {
+    id,
+    feedback,
+    intent: intent ?? null,
+    blocks: stripUploadedTaskBlocks(blocks),
+  })
+}
+
+/**
+ * Stop a task. `reason` (optional) is the user's own note about why — it lands
+ * on the `canceled` entry of the progress timeline and is never replayed into
+ * a later run's prompt (a requeue carries its own note for that).
+ *
+ * `deleteWorktree` takes the checkout along once the stop lands — best-effort,
+ * so a removal that fails leaves a retryable `cleanup_state` on the card and
+ * the task is canceled either way. It also deletes the work branch, which is
+ * why the dialog leaves the box unchecked by default.
+ */
+export async function workTaskCancel(
+  id: number,
+  reason?: string | null,
+  deleteWorktree = false,
+  /** The run the asking dialog showed: one run again since is left running.
+   *  Omitted: whatever runs now. */
+  expectRunSeq?: number
+): Promise<void> {
+  return getTransport().call("work_task_cancel", {
+    id,
+    reason: reason ?? null,
+    deleteWorktree,
+    ...(expectRunSeq === undefined ? {} : { expectRunSeq }),
+  })
+}
+
+/** Dispatch the agent-driven merge (`message: null` = the agent writes the
+ *  commit message itself); the outcome rides `task://changed` events.
+ *  Resolves `true` when the merge was QUEUED behind another landing of the same
+ *  project instead of started — merges are serial per project, so a second
+ *  acceptance takes a place in line rather than failing. */
+export async function workTaskMerge(
+  id: number,
+  message: string | null,
+  deleteWorktree: boolean,
+  instructions: string | null = null,
+  /** The run the asking dialog showed: a task run again since is refused.
+   *  Omitted: the run in review now. */
+  expectRunSeq?: number
+): Promise<boolean> {
+  return getTransport().call("work_task_merge", {
+    id,
+    message,
+    deleteWorktree,
+    instructions,
+    ...(expectRunSeq === undefined ? {} : { expectRunSeq }),
+  })
+}
+
+/** Accept a reviewed task by delivering it to a forge: an issue's task — or a
+ *  task with no forge provenance, on its project's `origin` — publishes its
+ *  branch and opens (or adopts) a pull request; a pull request's task pushes
+ *  onto that pull request's own branch, and so does a task whose earlier
+ *  delivery opened one it stayed in review after (`title`/`draft` are ignored
+ *  there — nothing is created). Resolves with the pull request URL.
+ *
+ *  Unlike the merge dispatch this awaits the WHOLE operation — no agent runs,
+ *  just a push and two REST calls — so a rejection is the real reason and the
+ *  task is already back in review by the time it surfaces.
+ *
+ *  `markDone` finishes the task; `false` keeps it in review with the pull
+ *  request recorded, for another round on the same branch.
+ *
+ *  `deleteWorktree` takes the checkout along once a delivery that finishes
+ *  the task lands — the same offer the merge and complete acceptances make.
+ *  It rides on the delivery: a removal that fails leaves a retryable cleanup
+ *  mark on the card and this call still resolves with the URL. */
+export async function workTaskDeliverPr(
+  id: number,
+  prTitle: string | null,
+  draft: boolean,
+  deleteWorktree: boolean,
+  markDone: boolean,
+  /** Which issues the pull request closes — a task made from several related
+   *  issues only, and only before its first delivery fixed the list. Omitted
+   *  (`undefined`) for every other delivery. */
+  closes?: number[],
+  /** Commit what the worktree holds uncommitted, with this message, before
+   *  the push (see `workTaskUncommittedFiles`). Omitted, a dirty worktree is
+   *  refused. */
+  commitMessage?: string,
+  /** The run the asking dialog showed: a task run again since is refused.
+   *  Omitted: the run in review now. */
+  expectRunSeq?: number,
+  /** The description of a pull request this delivery opens, as the user
+   *  approved it; codeg's closing references and provenance follow it.
+   *  Omitted (or blank): only those, as every delivery always had. */
+  prBody?: string
+): Promise<string> {
+  return getTransport().call("work_task_deliver_pr", {
+    id,
+    prTitle,
+    draft,
+    deleteWorktree,
+    markDone,
+    ...(closes === undefined ? {} : { closes }),
+    ...(commitMessage === undefined ? {} : { commitMessage }),
+    ...(expectRunSeq === undefined ? {} : { expectRunSeq }),
+    ...(prBody === undefined ? {} : { prBody }),
+  })
+}
+
+/**
+ * Have an agent write the title and description of the pull request a task's
+ * delivery opens, from the task, the issues it came from, its rounds and its
+ * diff. Runs as long as the agent takes, like `gitGenerateCommitMessage`;
+ * stop it with `workTaskGeneratePrTextCancel(requestId)`. Nothing is stored:
+ * the answer is the dialog's to show and the user's to deliver.
+ */
+export async function workTaskGeneratePrText(params: {
+  requestId: string
+  taskId: number
+  expectRunSeq: number | null
+  /** The issues ticked in the dialog, while the task's closing list is not
+   *  fixed yet. */
+  closes: number[] | null
+  /** The delivery will commit the worktree's leftovers too. */
+  includeUncommitted: boolean
+  draft: boolean
+  titleHint: string | null
+  bodyHint: string | null
+}): Promise<GeneratedPrText> {
+  return getTransport().call(
+    "work_task_generate_pr_text",
+    {
+      requestId: params.requestId,
+      taskId: params.taskId,
+      expectRunSeq: params.expectRunSeq,
+      closes: params.closes,
+      includeUncommitted: params.includeUncommitted,
+      draft: params.draft,
+      titleHint: params.titleHint,
+      bodyHint: params.bodyHint,
+    },
+    { timeoutMs: 30 * 60_000 }
+  )
+}
+
+/** Stop the generation started under `requestId` (a no-op once it ended). */
+export async function workTaskGeneratePrTextCancel(
+  requestId: string
+): Promise<void> {
+  return getTransport().call("work_task_generate_pr_text_cancel", {
+    requestId,
+  })
+}
+
+/** A project folder's own pull request text settings — `null` while it
+ *  follows the global ones — or with `folderId` null the global settings. */
+export async function getPrTextSettings(
+  folderId: number | null
+): Promise<PrTextSettings | null> {
+  return getTransport().call("get_pr_text_settings", { folderId })
+}
+
+/** Save a project folder's own settings, or with `folderId` null the global
+ *  ones. */
+export async function setPrTextSettings(
+  folderId: number | null,
+  settings: PrTextSettings
+): Promise<PrTextSettings> {
+  return getTransport().call("set_pr_text_settings", { folderId, settings })
+}
+
+/** Drop a project folder's own settings: it follows the global ones again. */
+export async function deletePrTextSettings(folderId: number): Promise<void> {
+  return getTransport().call("delete_pr_text_settings", { folderId })
+}
+
+/** Stop waiting for the background work a running task's agent left going
+ *  and settle the task now; whatever is still running is stopped with it. */
+export async function workTaskStopBackgroundWait(id: number): Promise<void> {
+  return getTransport().call("work_task_stop_background_wait", { id })
+}
+
+/**
+ * Send guidance ("引导") to a running task's agent, into the task's own live
+ * session, at once — no cancel and re-queue. The agent gets it in its current
+ * turn when it can take it there, otherwise the turn is stopped and it goes
+ * out as a new one; the task keeps running either way. Resolves once it went
+ * out, to how. `blocks` are the composer's out-of-band attachments (images,
+ * pasted bytes).
+ */
+export async function workTaskGuide(
+  id: number,
+  text: string,
+  blocks?: PromptInputBlock[] | null,
+  /** The run it was written for: a task run again since is refused. */
+  expectRunSeq?: number
+): Promise<WorkTaskGuideDelivery> {
+  return getTransport().call("work_task_guide", {
+    id,
+    text,
+    blocks: stripUploadedTaskBlocks(blocks),
+    ...(expectRunSeq === undefined ? {} : { expectRunSeq }),
+  })
+}
+
+/**
+ * Add a note for the next run of a task waiting to run again (to do / queued)
+ * — guidance that found the run over and the task re-queued. The next launch
+ * gives it to the agent after the note the task was re-queued with.
+ */
+export async function workTaskAddNote(
+  id: number,
+  text: string,
+  blocks?: PromptInputBlock[] | null
+): Promise<void> {
+  return getTransport().call("work_task_add_note", {
+    id,
+    text,
+    blocks: stripUploadedTaskBlocks(blocks),
+  })
+}
+
+/** Withdraw a merge waiting in the project's queue; the task stays in review. */
+export async function workTaskMergeUnqueue(id: number): Promise<void> {
+  return getTransport().call("work_task_merge_unqueue", { id })
+}
+
+/** Finish a reviewed task that has nothing to merge (review → done), taking
+ *  its worktree with it when asked. Refused if the worktree changed after all. */
+export async function workTaskComplete(
+  id: number,
+  deleteWorktree: boolean
+): Promise<void> {
+  return getTransport().call("work_task_complete", { id, deleteWorktree })
+}
+
+export async function workTaskArchive(
+  id: number,
+  archived: boolean
+): Promise<void> {
+  return getTransport().call("work_task_archive", { id, archived })
+}
+
+/** Put a reviewed / failed task aside to handle later ("以后处理" — it waits
+ *  under Done), or bring it back to "needs you". No status change: a follow-up,
+ *  retry or merge picks a deferred task back up on its own. */
+export async function workTaskDefer(
+  id: number,
+  deferred: boolean
+): Promise<void> {
+  return getTransport().call("work_task_defer", { id, deferred })
+}
+
+/**
+ * The answer about a forge-sourced task's thread comment, given while
+ * accepting it: whether it is posted when the task finishes, and the reply it
+ * carries per item number (blank or missing = the outcome line alone). Only
+ * while the task is in review in generation `runSeq` — the one the dialog
+ * showed; call it before the acceptance itself, which it then binds to that
+ * generation (refused once the task ran again).
+ */
+export async function workTaskSetWriteback(
+  id: number,
+  runSeq: number,
+  writeback: boolean,
+  drafts: Record<number, string>
+): Promise<void> {
+  return getTransport().call("work_task_set_writeback", {
+    id,
+    runSeq,
+    writeback,
+    drafts,
+  })
+}
+
+/** Remove the task's worktree + branch (also retries a failed cleanup). */
+export async function workTaskCleanup(id: number): Promise<void> {
+  return getTransport().call("work_task_cleanup", { id })
+}
+
+/** Unified diff of the worktree vs the task's recorded base. */
+export async function workTaskDiff(
+  id: number,
+  file?: string | null
+): Promise<string> {
+  return getTransport().call("work_task_diff", { id, file: file ?? null })
+}
+
+export async function workTaskChangedFiles(
+  id: number
+): Promise<WorkTaskChangedFile[]> {
+  return getTransport().call("work_task_changed_files", { id })
+}
+
+/** What the task's worktree holds uncommitted — the files a delivery would
+ *  commit before pushing. */
+export async function workTaskUncommittedFiles(
+  id: number
+): Promise<WorkTaskUncommittedFile[]> {
+  return getTransport().call("work_task_uncommitted_files", { id })
+}
+
+/** Effective settings after the folder → global → built-in fallback — what
+ *  the engine will actually use for this folder. */
+export async function workTaskSettingsEffective(
+  folderId: number
+): Promise<WorkTaskFolderSettings> {
+  return getTransport().call("work_task_settings_effective", { folderId })
+}
+
+export async function workTaskSettingsGet(
+  folderId: number
+): Promise<WorkTaskFolderSettings> {
+  return getTransport().call("work_task_settings_get", { folderId })
+}
+
+/** The folder's own settings row, or null when it follows the global
+ *  defaults — how the settings dialog tells the two apart. */
+export async function workTaskSettingsGetOwn(
+  folderId: number
+): Promise<WorkTaskFolderSettings | null> {
+  return getTransport().call("work_task_settings_get_own", { folderId })
+}
+
+export async function workTaskSettingsSet(
+  folderId: number,
+  settings: WorkTaskFolderSettings
+): Promise<void> {
+  return getTransport().call("work_task_settings_set", { folderId, settings })
+}
+
+/** Drop the folder's own settings row — it reverts to the global defaults. */
+export async function workTaskSettingsDelete(folderId: number): Promise<void> {
+  return getTransport().call("work_task_settings_delete", { folderId })
+}
+
+export async function workTaskTemplateList(): Promise<WorkTaskTemplate[]> {
+  return getTransport().call("work_task_template_list", {})
+}
+
+/** Upsert by exact name: an existing template of the same name is replaced. */
+export async function workTaskTemplateSave(draft: {
+  name: string
+  title: string
+  config: WorkTaskConfig
+}): Promise<WorkTaskTemplate> {
+  return getTransport().call("work_task_template_save", {
+    draft: { ...draft, config: stripUploadedTaskConfig(draft.config) },
+  })
+}
+
+export async function workTaskTemplateDelete(id: number): Promise<void> {
+  return getTransport().call("work_task_template_delete", { id })
+}
+
 // Directory browser (for web/server mode)
 
 export async function getHomeDirectory(): Promise<string> {
@@ -2599,6 +5770,18 @@ export async function listDirectoryEntries(
   path: string
 ): Promise<DirectoryEntry[]> {
   return getTransport().call("list_directory_entries", { path })
+}
+
+/**
+ * Create the folder `name` directly inside `parentPath`, on the host that owns
+ * the filesystem the directory browser walks, and resolve to its path. One
+ * level only, and an existing entry of that name is an error, never reused.
+ */
+export async function createDirectory(
+  parentPath: string,
+  name: string
+): Promise<string> {
+  return getTransport().call("create_directory", { parentPath, name })
 }
 
 export async function listDirectoryWithFiles(
@@ -2616,7 +5799,8 @@ export const UPLOAD_MAX_BYTES = 20 * 1024 * 1024
 
 // `btoa` only accepts a binary string, and `String.fromCharCode(...bytes)`
 // hits the call-stack limit somewhere around a few hundred KB. Chunk the
-// buffer so a 2 MB upload encodes without blowing the stack.
+// buffer so an upload at the full `UPLOAD_MAX_BYTES` encodes without
+// blowing the stack.
 function arrayBufferToBase64(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf)
   let binary = ""
@@ -2676,14 +5860,39 @@ export function isEmptyAttachmentError(err: unknown): boolean {
   )
 }
 
+// An upload handed to the relay Shell (see `shellUpload`), its answer read the
+// way the direct upload reads its own: a 401 raises the same dialog, another
+// failure throws the backend's error body, success parses as JSON.
+async function relayUploadJson<T>(request: ShellUploadRequest): Promise<T> {
+  const res = await shellUpload(request)
+  if (res.status === 401) {
+    notifyWebUnauthorized(
+      unauthorizedSource(res.headers.get("www-authenticate"))
+    )
+    throw new Error("Unauthorized")
+  }
+  if (res.status < 200 || res.status >= 300) {
+    let err: unknown
+    try {
+      err = JSON.parse(res.body) as unknown
+    } catch {
+      err = { code: "network_error", message: `HTTP ${res.status}` }
+    }
+    throw err
+  }
+  return JSON.parse(res.body) as T
+}
+
 // Upload a single attachment to the server.
 //
 // Web mode: streams the file via multipart/form-data to the same origin the
 // page was served from. Desktop + remote workspace: routes through the Rust
 // `remote_upload_attachment` command, because the webview's `fetch` can't
 // hit a plain `http://` remote (mixed-content rules block secure-context
-// requests). Returns the server-side absolute path so the caller can attach
-// it as a `file://` ResourceLink — identical shape on both transports.
+// requests). Local desktop: there is no server, so `save_pasted_attachment`
+// keeps the bytes in this machine's own uploads directory. Returns the
+// absolute path so the caller can attach it as a `file://` ResourceLink —
+// identical shape on every transport.
 export async function uploadAttachment(
   file: File,
   sessionId?: string | null
@@ -2714,6 +5923,28 @@ export async function uploadAttachment(
       }
     )
   }
+  if (isDesktop()) {
+    const buf = await file.arrayBuffer()
+    return getShellTransport().call<UploadAttachmentResult>(
+      "save_pasted_attachment",
+      {
+        fileName: file.name,
+        mimeType: file.type || null,
+        sessionId: sessionId ?? null,
+        dataBase64: arrayBufferToBase64(buf),
+      }
+    )
+  }
+
+  if (isRelayEmbedded()) {
+    // Inside the relay Shell: the Shell streams the file through its tunnel.
+    // The backend takes `session_id` before or after the file.
+    return relayUploadJson<UploadAttachmentResult>({
+      path: "/api/upload_attachment",
+      fields: sessionId ? [["session_id", sessionId]] : [],
+      files: [{ field: "file", file }],
+    })
+  }
 
   const token = getCodegToken()
   const form = new FormData()
@@ -2722,11 +5953,13 @@ export async function uploadAttachment(
 
   const res = await fetch(`${window.location.origin}/api/upload_attachment`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${token}` },
+    headers: codegAuthHeaders(token),
     body: form,
   })
   if (res.status === 401) {
-    notifyWebUnauthorized()
+    notifyWebUnauthorized(
+      unauthorizedSource(res.headers.get("www-authenticate"))
+    )
     throw new Error("Unauthorized")
   }
   if (!res.ok) {
@@ -2798,7 +6031,7 @@ export interface UploadWorkspaceFileResult {
  * Tauri window (no remote binding) is rejected, because it has its own
  * native file dialogs and these helpers would just be the wrong tool.
  */
-function isWorkspaceFileApiAvailable(): boolean {
+export function isWorkspaceFileApiAvailable(): boolean {
   return !isDesktop() || isRemoteDesktopMode()
 }
 
@@ -2816,9 +6049,7 @@ async function workspaceFileFetch(
   isMultipart: boolean
 ): Promise<Response> {
   const token = getCodegToken()
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${token}`,
-  }
+  const headers = codegAuthHeaders(token)
   if (!isMultipart) {
     headers["Content-Type"] = "application/json"
   }
@@ -2828,7 +6059,9 @@ async function workspaceFileFetch(
     body,
   })
   if (res.status === 401) {
-    notifyWebUnauthorized()
+    notifyWebUnauthorized(
+      unauthorizedSource(res.headers.get("www-authenticate"))
+    )
     throw new Error("Unauthorized")
   }
   if (!res.ok) {
@@ -2882,11 +6115,30 @@ export async function uploadWorkspaceFile(
     )
   }
 
+  if (isRelayEmbedded()) {
+    // Inside the relay Shell: the Shell streams the file through its tunnel,
+    // text fields first as the backend needs them.
+    const fields: [string, string][] = [
+      ["root_path", args.rootPath],
+      ["target_path", args.targetPath],
+    ]
+    if (args.relativePath) fields.push(["relative_path", args.relativePath])
+    return relayUploadJson<UploadWorkspaceFileResult>({
+      path: "/api/upload_workspace_file",
+      fields,
+      files: [{ field: "file", file: args.file }],
+      onProgress: args.onProgress,
+      signal: args.signal,
+    })
+  }
+
   return new Promise<UploadWorkspaceFileResult>((resolve, reject) => {
     const token = getCodegToken()
     const xhr = new XMLHttpRequest()
     xhr.open("POST", `${window.location.origin}/api/upload_workspace_file`)
-    xhr.setRequestHeader("Authorization", `Bearer ${token}`)
+    for (const [name, value] of Object.entries(codegAuthHeaders(token))) {
+      xhr.setRequestHeader(name, value)
+    }
 
     if (args.onProgress) {
       const onProgress = args.onProgress
@@ -2899,7 +6151,9 @@ export async function uploadWorkspaceFile(
 
     xhr.onload = () => {
       if (xhr.status === 401) {
-        notifyWebUnauthorized()
+        notifyWebUnauthorized(
+          unauthorizedSource(xhr.getResponseHeader("www-authenticate"))
+        )
         reject(new Error("Unauthorized"))
         return
       }
@@ -3187,14 +6441,66 @@ export async function getFileTree(
 }
 
 /**
- * Flat, gitignore-aware listing of every file/dir under `path`. Ignored
- * directories are pruned during the backend walk (no depth cap), so deeply
- * nested files are reachable while the payload stays small. Used by file search.
+ * Enumerate every non-ignored file/dir under `path`, without a depth cap.
+ * This can return millions of entries; search surfaces use searchWorkspaceFiles
+ * to keep the renderer's payload and retained state bounded.
  */
 export async function listWorkspaceFiles(
   path: string
 ): Promise<WorkspaceFileEntry[]> {
   return getTransport().call("list_workspace_files", { path })
+}
+
+/** Compatibility no-op. Discovery starts only with a cancellable query. */
+export async function prepareWorkspaceFileSearch(path: string): Promise<void> {
+  return getTransport().call("prepare_workspace_file_search", { path })
+}
+
+/** Rank across the workspace and transfer only a bounded set of matches. */
+export async function searchWorkspaceFiles(
+  path: string,
+  query: string,
+  options: {
+    limit?: number
+    filesOnly?: boolean
+    refresh?: boolean
+    /** Reject a cached snapshot built more than this many ms ago. */
+    maxAgeMs?: number
+    request?: { consumerId: string; generation: number }
+    signal?: AbortSignal
+  } = {}
+): Promise<WorkspaceFileEntry[]> {
+  const {
+    signal,
+    request = { consumerId: randomUUID(), generation: 0 },
+    ...params
+  } = options
+  if (signal?.aborted) return []
+  const transport = getTransport()
+  const cancel = () => {
+    void transport
+      .call("cancel_workspace_file_search", { request })
+      .catch(() => {})
+  }
+  signal?.addEventListener("abort", cancel, { once: true })
+  try {
+    return await transport.call(
+      "search_workspace_files",
+      {
+        path,
+        query,
+        ...params,
+        request,
+      },
+      {
+        // The backend bounds queue wait + traversal to five minutes. Give both
+        // HTTP transports time to receive that result, including a cold build.
+        timeoutMs: 330_000,
+      }
+    )
+  } finally {
+    signal?.removeEventListener("abort", cancel)
+  }
 }
 
 export async function startWorkspaceStateStream(
@@ -3437,8 +6743,34 @@ export async function terminalResize(
   return getTransport().call("terminal_resize", { terminalId, cols, rows })
 }
 
+/**
+ * Recent output of an already-running terminal, for a viewer attaching to a
+ * PTY it did not spawn (a canvas terminal card or restored panel tab).
+ * `alive: false, exists: true` carries retained final output; `exists: false`
+ * means no session is known. Older backends omit `exists`.
+ *
+ * Subscribe to `terminal://output/<id>` BEFORE calling this, and drop the
+ * events whose `seq` is at or below the returned `seq` — that overlap is
+ * already in `data`. See `TerminalEvent.seq`.
+ */
+export async function terminalSnapshot(
+  terminalId: string
+): Promise<TerminalSnapshot> {
+  return getTransport().call("terminal_snapshot", { terminalId })
+}
+
+/** Close a terminal: ends its process and forgets it, output included. */
 export async function terminalKill(terminalId: string): Promise<void> {
   return getTransport().call("terminal_kill", { terminalId })
+}
+
+/**
+ * End a terminal's process but keep the terminal: its final output stays on
+ * the backend for the tab still showing it, as after a natural exit, until
+ * `terminalKill` closes it. A server without `keepOutput` closes it instead.
+ */
+export async function terminalStop(terminalId: string): Promise<void> {
+  return getTransport().call("terminal_kill", { terminalId, keepOutput: true })
 }
 
 export async function terminalList(): Promise<TerminalInfo[]> {
@@ -3451,7 +6783,20 @@ export interface WebServerInfo {
   port: number
   token: string
   addresses: string[]
+  /** Address the listener is bound to: `0.0.0.0` (every interface, so the
+   *  local network can reach it) or `127.0.0.1` (this machine only). */
+  bindHost: string
 }
+
+/** Bind hosts the desktop web service can be configured with (Rust
+ *  `WEB_SERVICE_HOST_CANDIDATES`); the first is the default. */
+export const WEB_SERVICE_HOSTS = ["0.0.0.0", "127.0.0.1"] as const
+export type WebServiceHost = (typeof WEB_SERVICE_HOSTS)[number]
+export const DEFAULT_WEB_SERVICE_HOST: WebServiceHost = "0.0.0.0"
+
+/** Broadcast whenever the desktop web service starts or stops, from any
+ *  window or from auto-start. Carries only `running`; re-read the status. */
+export const WEB_SERVICE_STATUS_CHANGED_EVENT = "web-service://status-changed"
 
 export async function startWebServer(params?: {
   port?: number
@@ -3473,18 +6818,52 @@ export async function getWebServerStatus(): Promise<WebServerInfo | null> {
   return getTransport().call("get_web_server_status")
 }
 
+/** Direct access's saved settings. */
 export interface WebServiceConfig {
   token: string | null
   port: number | null
-  autoStart: boolean
+  /** Read only: direct access was left on, so it reopens when Codeg
+   *  starts. The backend records it on every start and stop and ignores it
+   *  on update (see {@link WebServiceConfigUpdate}). */
+  readonly autoStart: boolean
+  /** Saved bind host; `null`/absent means never chosen (the default). */
+  host?: WebServiceHost | null
 }
 
 export async function getWebServiceConfig(): Promise<WebServiceConfig> {
   return getTransport().call("get_web_service_config")
 }
 
+/** Whether `codeg-cli` on this machine can reach this runtime. */
+export async function getCliAccessStatus(): Promise<CliAccessStatus> {
+  return getTransport().call("cli_access_status")
+}
+
+/** Turn command-line access on or off; applied at once. */
+export async function setCliAccessEnabled(
+  enabled: boolean,
+  options?: CallOptions
+): Promise<CliAccessStatus> {
+  return getTransport().call("cli_access_set_enabled", { enabled }, options)
+}
+
+/** Desktop only: whether this app's `codeg-cli` is on the user's PATH. Asked
+ *  of this window's own app, even one bound to a remote server. */
+export async function getCliToolStatus(): Promise<CliToolStatus> {
+  return getShellTransport().call("cli_tool_status")
+}
+
+/** Desktop only: put this app's `codeg-cli` on the user's PATH. On macOS
+ *  this may ask for an administrator's password. */
+export async function installCliTool(): Promise<CliToolStatus> {
+  return getShellTransport().call("cli_tool_install")
+}
+
+/** What an update sends: the settings without whether it is on. */
+export type WebServiceConfigUpdate = Omit<WebServiceConfig, "autoStart">
+
 export async function updateWebServiceConfig(
-  config: WebServiceConfig
+  config: WebServiceConfigUpdate
 ): Promise<WebServiceConfig> {
   return getTransport().call("update_web_service_config", { config })
 }
@@ -3625,6 +7004,16 @@ export async function setChatEventWebhooks(
   return getTransport().call("set_chat_event_webhooks", { webhooks })
 }
 
+export async function getChatEventTopLevelOnly(): Promise<boolean> {
+  return getTransport().call("get_chat_event_top_level_only")
+}
+
+export async function setChatEventTopLevelOnly(
+  enabled: boolean
+): Promise<void> {
+  return getTransport().call("set_chat_event_top_level_only", { enabled })
+}
+
 export async function getChatMessageLanguage(): Promise<string> {
   return getTransport().call("get_chat_message_language")
 }
@@ -3659,42 +7048,150 @@ export async function listModelProviders(): Promise<ModelProviderInfo[]> {
   return getTransport().call("list_model_providers")
 }
 
-export async function createModelProvider(params: {
+export interface ModelProviderInput {
   name: string
-  apiUrl: string
   apiKey: string
-  agentType: string
-  model?: string | null
-}): Promise<ModelProviderInfo> {
+  endpoints: ProviderEndpoint[]
+  models?: ProviderModelEntry[]
+  presetId?: string | null
+}
+
+export async function createModelProvider(
+  input: ModelProviderInput
+): Promise<ModelProviderInfo> {
   return getTransport().call("create_model_provider", {
-    name: params.name,
-    apiUrl: params.apiUrl,
-    apiKey: params.apiKey,
-    agentType: params.agentType,
-    model: params.model ?? null,
+    input: {
+      name: input.name,
+      apiKey: input.apiKey,
+      endpoints: input.endpoints,
+      models: input.models ?? [],
+      presetId: input.presetId ?? null,
+    },
   })
 }
 
-export async function updateModelProvider(params: {
+/** An edit; an omitted field is left as it is. `presetId: ""` clears it. */
+export async function updateModelProvider(input: {
   id: number
-  name?: string | null
-  apiUrl?: string | null
-  apiKey?: string | null
-  agentType?: string | null
-  model?: string | null
+  name?: string
+  apiKey?: string
+  endpoints?: ProviderEndpoint[]
+  models?: ProviderModelEntry[]
+  presetId?: string
 }): Promise<UpdateModelProviderResult> {
-  return getTransport().call("update_model_provider", {
-    id: params.id,
-    name: params.name ?? null,
-    apiUrl: params.apiUrl ?? null,
-    apiKey: params.apiKey ?? null,
-    agentType: params.agentType ?? null,
-    model: params.model ?? null,
-  })
+  return getTransport().call("update_model_provider", { input })
 }
 
 export async function deleteModelProvider(id: number): Promise<void> {
   return getTransport().call("delete_model_provider", { id })
+}
+
+/** Keep the /model picker ids codeg adds for an unbound Claude agent; returns
+ *  how many running sessions now need a restart. */
+export async function acpUpdateClaudeModelPicker(
+  models: string[]
+): Promise<number> {
+  return getTransport().call("acp_update_claude_model_picker", { models })
+}
+
+/** The models a provider lists, asked the way the agent itself would ask.
+ *  Fails with a `providerModels.<code>` i18n key. */
+export async function listProviderModels(
+  params: ProviderModelsRequest
+): Promise<ProviderModelList> {
+  return getTransport().call("list_provider_models", { params })
+}
+
+// ─── SpaceRing account (this Codeg's own) ───────────────────────────────
+// The account of the Codeg this window talks to — the desktop app's, or a
+// codeg-server's — which SpaceRing's hosted relay uses. Not Codeg Web's
+// per-browser sign-in (`lib/srn-account/web-source.ts`). The same commands
+// answer as Tauri commands and as `POST /api/<name>`; a relay refuses them.
+
+/** The account as it is (`loading` until the token store has been read). */
+export async function getSrnInstanceAccount(): Promise<SrnAccountState> {
+  return getTransport().call("srn_account")
+}
+
+/** Checks the account with SpaceRing; `user` is the person's "check
+ *  again", which is not throttled. */
+export async function checkSrnInstanceOnline(
+  trigger: SrnCheckTrigger = "user"
+): Promise<SrnAccountState> {
+  return getTransport().call("srn_check_online", { trigger })
+}
+
+/** Who is signed in, and where this page may manage the account
+ *  (`manage`) — the one account route a relay lets through. No
+ *  authorization page, no scopes, no problem: the phone UI's account card
+ *  reads it. */
+export async function srnAccountSummary(): Promise<SrnAccountSummary> {
+  return getTransport().call("srn_account_summary")
+}
+
+/** Ends the sign-in waiting for the browser, if any. `options`: a typed
+ *  access token confirming it (a device token is refused). */
+export async function cancelSrnInstanceSignIn(
+  options?: CallOptions
+): Promise<SrnAccountState> {
+  return getTransport().call("srn_cancel_sign_in", undefined, options)
+}
+
+/** Signs out. `expectedSrn`: the account shown — nothing happens if another
+ *  one is signed in by then. `options`: a typed access token confirming it
+ *  (a device token is refused). */
+export async function signOutSrnInstance(
+  expectedSrn?: number,
+  options?: CallOptions
+): Promise<SrnSignOutResult> {
+  return getTransport().call(
+    "srn_sign_out",
+    {
+      expectedSrn,
+      locale: getCurrentEffectiveAppLocale(),
+    },
+    options
+  )
+}
+
+/** Desktop: starts a sign-in in the system browser (loopback return). */
+export async function signInSrnInstanceOnDesktop(): Promise<SrnAccountState> {
+  return getTransport().call("srn_sign_in", {
+    locale: getCurrentEffectiveAppLocale(),
+  })
+}
+
+/** Desktop: opens the waiting sign-in's page in the system browser again. */
+export async function reopenSrnInstanceSignIn(): Promise<SrnAccountState> {
+  return getTransport().call("srn_reopen_sign_in")
+}
+
+export interface SrnInstanceLogin {
+  /** SpaceRing's authorization page, for this page to open. */
+  authorizeUrl: string
+}
+
+/** codeg-server: starts a sign-in that returns to `<origin>/srn-callback/`.
+ *  `origin` is this page's `window.location.origin`. */
+export async function beginSrnInstanceLogin(
+  origin: string,
+  options?: CallOptions
+): Promise<SrnInstanceLogin> {
+  return getTransport().call(
+    "srn_instance_begin_login",
+    { origin, locale: getCurrentEffectiveAppLocale() },
+    options
+  )
+}
+
+/** codeg-server: hands over the code and state SpaceRing sent the browser
+ *  back with (`/srn-callback/`'s fragment). */
+export async function completeSrnInstanceLogin(
+  code: string,
+  state: string,
+  options?: CallOptions
+): Promise<SrnAccountState> {
+  return getTransport().call("srn_instance_complete", { code, state }, options)
 }
 
 // ─── Delegation settings ───────────────────────────────────────────────
@@ -3720,6 +7217,110 @@ export async function setDelegationSettings(
   return getTransport().call("set_delegation_settings", { settings })
 }
 
+// ─── codeg-mcp service status ──────────────────────────────────────────
+
+/** Headline verdict from Rust `CodegMcpServiceState`. Ordered by which problem
+ * to solve first: only `stopped` is repairable from this process. */
+export type CodegMcpServiceState =
+  | "stopped"
+  | "unavailable"
+  | "disabled"
+  | "running"
+
+/** One toggleable companion tool group, named by its `--features` slug. */
+export interface CodegMcpToolGroup {
+  key: string
+  enabled: boolean
+  /** The group this one lives inside, when it lives inside one
+   * (`browser_eval` inside `browser`). Sent by the backend so the two
+   * surfaces that render this list cannot disagree about which switch gates
+   * which. Absent for a group proper. */
+  requires?: string | null
+}
+
+/** Mirror of Rust `CodegMcpServiceStatus`. */
+export interface CodegMcpServiceStatus {
+  state: CodegMcpServiceState
+  /** Whether the broker socket answered a liveness ping just now. */
+  listening: boolean
+  socket_path: string
+  /** Resolved `codeg-mcp` path; `null` when the lookup came up empty. */
+  binary_path: string | null
+  tool_groups: CodegMcpToolGroup[]
+  companion_count: number
+  session_count: number
+  active_delegations: number
+  depth_limit: number
+  /** Unix millis of the bind that produced the current accept loop. */
+  started_at: number | null
+  last_error: string | null
+  /** False in runtimes that never bound a socket — hide the start button
+   * rather than offer one that can only fail. */
+  can_start: boolean
+}
+
+export async function getCodegMcpServiceStatus(): Promise<CodegMcpServiceStatus> {
+  return getTransport().call("get_codeg_mcp_service_status")
+}
+
+/** Bind the broker socket if it isn't already answering. Idempotent. */
+export async function startCodegMcpService(): Promise<void> {
+  return getTransport().call("start_codeg_mcp_service")
+}
+
+/** Flip one tool group by the slug the status report uses. The backend
+ * dispatches to that feature's own settings writer, so this is the same write
+ * the settings window performs — sibling fields and change events included. */
+export async function setCodegMcpToolGroup(
+  key: string,
+  enabled: boolean
+): Promise<void> {
+  return getTransport().call("set_codeg_mcp_tool_group", { key, enabled })
+}
+
+// ─── Generative UI (the ui-render skill) ────────────────────────────────
+// Enabled per agent like the bundled packs; link statuses reuse the Expert*
+// DTOs, with `expertId` carrying the skill's id.
+
+/** Mirror of Rust `GenerativeUiSkillInfo`. */
+export interface GenerativeUiSkillInfo {
+  /** The skill's name: its folder, and what the user types (`/ui-render`). */
+  id: string
+  /** The central skill store holds a skill of that name the user made, so
+   *  Codeg leaves the skill alone until it is renamed. */
+  conflict: boolean
+}
+
+export async function generativeUiSkillInfo(): Promise<GenerativeUiSkillInfo> {
+  return getTransport().call("generative_ui_skill_info")
+}
+
+/** One round-trip snapshot of the skill's link state for every agent. */
+export async function generativeUiListAllInstallStatuses(): Promise<
+  ExpertInstallStatus[]
+> {
+  return getTransport().call("generative_ui_list_all_install_statuses")
+}
+
+/** Apply a batch of enable/disable ops; returns one result per op. */
+export async function generativeUiApplyLinks(
+  ops: LinkOp[]
+): Promise<LinkOpResult[]> {
+  return getTransport().call("generative_ui_apply_links", { ops })
+}
+
+/** A UI pack skill's `SKILL.md`, for the matrix's preview drawer: of
+ *  `skillId` (`ui-render` or `codeg-extension-authoring`), `ui-render`'s
+ *  when left out. */
+export async function generativeUiReadContent(
+  skillId?: string
+): Promise<string> {
+  return getTransport().call(
+    "generative_ui_read_content",
+    skillId === undefined ? undefined : { skillId }
+  )
+}
+
 // ─── Live feedback settings + submit ───────────────────────────────────
 
 /** Mirror of Rust `FeedbackSettings`. */
@@ -3742,14 +7343,77 @@ export async function setFeedbackSettings(
  * steering path). Returns the stored note (it also arrives via the
  * `feedback_submitted` event). Rejects when no turn is in flight — callers
  * detect that with `isNoActiveTurnRejection` and fall back to a normal prompt.
+ *
+ * `blocks` (optional) is the full prompt-block draft when the note carries
+ * image attachments; `text` stays the recorded/display form. Blocks ride the
+ * native `_session/steering` wire only — the backend rejects them on the pull
+ * path (same `NoActiveTurn` fallback) so an attachment is never silently
+ * dropped. Uploaded payloads are stripped to their `file://` markers in every
+ * HTTP-body mode, exactly like `acpPrompt`; the backend re-hydrates them.
  */
 export async function submitSessionFeedback(
   connectionId: string,
-  text: string
+  text: string,
+  blocks?: PromptInputBlock[] | null
 ): Promise<FeedbackItem> {
-  return getTransport().call("submit_session_feedback", {
+  return feedbackItemOrThrow(
+    await submitSessionFeedbackOutcome(connectionId, text, blocks)
+  )
+}
+
+/**
+ * Submit a note and read what happened to it (`FeedbackSubmitOutcome`):
+ * `submitted` (the stored note), `rerouted` (not consumed — every case that
+ * used to be `NoActiveTurn`; `handle` is null unless an extension admitted
+ * it) or `denied`. Same arguments and stripping as `submitSessionFeedback`.
+ */
+export async function submitSessionFeedbackOutcome(
+  connectionId: string,
+  text: string,
+  blocks?: PromptInputBlock[] | null
+): Promise<FeedbackSubmitOutcome> {
+  const raw = await getTransport().call<unknown>("submit_session_feedback", {
     connectionId,
     text,
+    blocks:
+      blocks && blocks.length > 0
+        ? stripUploadedImagePayloads(
+            blocks,
+            !isDesktop() || getActiveRemoteConnectionId() !== null
+          )
+        : null,
+  })
+  return readFeedbackOutcome(raw)
+}
+
+/**
+ * Trade an unread pull-channel note for a one-time prompt handle, to resend
+ * it as a prompt ("resend"). Send the handle with `acpPromptOutcome`'s
+ * `promptHandle`. `handle` is null while no extension admitted the note:
+ * resend `display.text` as an ordinary prompt then.
+ */
+export async function exchangeSessionFeedbackHandle(
+  connectionId: string,
+  feedbackId: string
+): Promise<PromptReroute> {
+  return getTransport().call<PromptReroute>(
+    "exchange_session_feedback_handle",
+    { connectionId, feedbackId }
+  )
+}
+
+/**
+ * The original of a prompt an extension rewrote ("view original", plan §7.3
+ * "display"), by the conversation row and the prompt's send id. `null` when
+ * Codeg holds no original for it — then no rewrite mark is shown.
+ */
+export async function acpGetPromptOriginal(
+  conversationId: number,
+  sendId: string
+): Promise<PromptOriginal | null> {
+  return getTransport().call<PromptOriginal | null>("acp_get_prompt_original", {
+    conversationId,
+    sendId,
   })
 }
 
@@ -3787,6 +7451,52 @@ export async function setSessionInfoSettings(
   return getTransport().call("set_session_info_settings", { settings })
 }
 
+// ─── Built-in browser tools settings ───────────────────────────────────────
+
+/** Mirror of Rust `BrowserToolsSettings` (default OFF). Whether agents get
+ *  `browser_list_tabs` / `browser_snapshot` at all; which individual page they
+ *  may read is a separate, per-tab decision made from the tab's own toolbar. */
+export interface BrowserToolsSettings {
+  enabled: boolean
+  /** Whether `browser_eval` exists: an agent running its own code on a shared
+   *  page. Off by default and separate from `enabled`, because everything else
+   *  in the group is a named act a person sharing a tab can picture and this
+   *  is not one of them. Never in force with `enabled` off — the backend drops
+   *  it, so a stale `true` cannot outlive the switch above it. Even on, every
+   *  individual snippet is shown to the person and approved on its own. */
+  eval: boolean
+}
+
+export async function getBrowserToolsSettings(): Promise<BrowserToolsSettings> {
+  return getTransport().call("get_browser_tools_settings")
+}
+
+export async function setBrowserToolsSettings(
+  settings: BrowserToolsSettings
+): Promise<BrowserToolsSettings> {
+  return getTransport().call("set_browser_tools_settings", { settings })
+}
+
+// ─── Create-from-chat (chat authoring) settings ────────────────────────────
+
+/** Mirror of Rust `ChatAuthoringSettings`. Both default OFF — these tools write
+ * app state (and a scheduled automation goes on to spawn agents), so they are
+ * opt-in rather than on like the read-only lookups. */
+export interface ChatAuthoringSettings {
+  automations_enabled: boolean
+  work_tasks_enabled: boolean
+}
+
+export async function getChatAuthoringSettings(): Promise<ChatAuthoringSettings> {
+  return getTransport().call("get_chat_authoring_settings")
+}
+
+export async function setChatAuthoringSettings(
+  settings: ChatAuthoringSettings
+): Promise<ChatAuthoringSettings> {
+  return getTransport().call("set_chat_authoring_settings", { settings })
+}
+
 /** Live probe — opens a transient ACP connection to `agent_type`, reads what
  * it advertises (modes / config_options), and tears down. Used by the
  * delegation-settings UI so the option set on screen matches exactly what
@@ -3795,7 +7505,15 @@ export async function setSessionInfoSettings(
  * Does NOT touch chat-side `selectorsCache` or `localStorage` preferences. */
 export async function describeAgentOptions(
   agentType: AgentType,
-  workingDir?: string | null
+  workingDir?: string | null,
+  /** Config selections to apply on the probe session before reading the
+   *  snapshot. Callers pass the model: an agent that derives one option's
+   *  choices from another's value (opencode lists `effort` per model) then
+   *  answers for the user's selection instead of its own default model. An
+   *  applied option still reports the agent's own pick as its `current_value`
+   *  (what it runs when left unset), so a "Default" label keeps naming the
+   *  agent's model rather than the selection. */
+  configValues?: Record<string, string> | null
 ): Promise<AgentOptionsSnapshot> {
   // The backend probe has its own 60s timeout (`ConnectionManager::
   // probe_agent_options`) plus 500ms grace + poll/serialization
@@ -3808,6 +7526,7 @@ export async function describeAgentOptions(
     {
       agentType,
       workingDir: workingDir ?? null,
+      configValues: configValues ?? null,
     },
     { timeoutMs: 70_000 }
   )
@@ -3823,6 +7542,18 @@ export interface BackupManifestEntry {
   sha256: string
 }
 
+/** How badly one third-party SQLite store degraded during backup. */
+export type SqliteDegradation =
+  | "recoveredOnCopy"
+  | "bareFileOnly"
+  | "notArchived"
+
+export interface DegradedSqlite {
+  agent: string
+  archivePath: string
+  level: SqliteDegradation
+}
+
 export interface BackupManifest {
   formatVersion: number
   kind: string
@@ -3832,6 +7563,10 @@ export interface BackupManifest {
   runtime: string
   includesExternalTranscripts: boolean
   includesSecrets: boolean
+  /** Which codeg-owned sections this archive claims to manage. */
+  managedSections?: string[] | null
+  /** Stores that could not be snapshotted cleanly. */
+  degradedSqlite?: DegradedSqlite[]
   entries: BackupManifestEntry[]
 }
 
@@ -3864,11 +7599,46 @@ export interface BackupPreview {
   rejectReason?: string | null
 }
 
+/** Why an archive entry was refused outright (the live file was untouched). */
+export type ExternalRefusalReason = "legacyUnprovableSqlitePair"
+
+export interface RefusedExternal {
+  archivePath: string
+  targetPath: string
+  reason: ExternalRefusalReason
+}
+
+export type ExternalDowngradeReason = "agentsRunning"
+
+export interface ExternalDowngrade {
+  reason: ExternalDowngradeReason
+  agents: string[]
+  path: string
+}
+
 export interface StagedRestore {
   stagingDir: string
   manifest: BackupManifest
   restoredExternalPath?: string | null
   skippedConflicts: string[]
+  refusedExternal?: RefusedExternal[]
+  /**
+   * Archive files not restored because their names can't be file names on
+   * this system (a Linux backup restored on Windows), as the archive names
+   * them. Absent when there were none.
+   */
+  skippedUnsupportedNames?: string[]
+  /** Set when the requested external mode could not be honored. */
+  externalDowngraded?: ExternalDowngrade | null
+}
+
+/** A pre-restore safety snapshot the user can inspect or roll back to. */
+export interface SafetySnapshot {
+  id: string
+  path: string
+  createdAt?: string | null
+  sizeBytes: number
+  rollbackSupported: boolean
 }
 
 /** Where (if anywhere) external agent transcripts are restored. */
@@ -3924,11 +7694,20 @@ export async function exportBackupDesktop(
 // while the backend is still working (and possibly committing a restore).
 const BACKUP_LONG_CALL_TIMEOUT_MS = 60 * 60_000
 
+export interface BackupTicketResult {
+  url: string
+  filename: string
+  /** Stores that could not be snapshotted cleanly. The desktop path reads
+   *  these off the returned manifest; the web path has no manifest, so the
+   *  ticket carries them. */
+  degradedSqlite: DegradedSqlite[]
+}
+
 /** Web export: build server-side, then trigger a browser download via ticket. */
 export async function exportBackupWeb(
   opts: BackupExportOptions
-): Promise<void> {
-  const ticket = await getTransport().call<{ url: string; filename: string }>(
+): Promise<BackupTicketResult> {
+  const ticket = await getTransport().call<BackupTicketResult>(
     "backup_create_ticket",
     {
       includeExternalTranscripts: opts.includeExternalTranscripts,
@@ -3942,6 +7721,7 @@ export async function exportBackupWeb(
   document.body.appendChild(a)
   a.click()
   a.remove()
+  return ticket
 }
 
 /** Web restore step 1: upload the archive once; returns an opaque upload id. */
@@ -3949,11 +7729,23 @@ export async function uploadBackupWeb(
   file: File,
   onProgress?: (loaded: number, total: number) => void
 ): Promise<string> {
+  if (isRelayEmbedded()) {
+    // Inside the relay Shell: the Shell streams the archive through its
+    // tunnel (an archive over its per-file limit is refused up front).
+    const res = await relayUploadJson<{ uploadId: string }>({
+      path: "/api/backup_upload",
+      files: [{ field: "file", file }],
+      onProgress,
+    })
+    return res.uploadId
+  }
   return new Promise<string>((resolve, reject) => {
     const token = getCodegToken()
     const xhr = new XMLHttpRequest()
     xhr.open("POST", `${window.location.origin}/api/backup_upload`)
-    xhr.setRequestHeader("Authorization", `Bearer ${token}`)
+    for (const [name, value] of Object.entries(codegAuthHeaders(token))) {
+      xhr.setRequestHeader(name, value)
+    }
     if (onProgress) {
       xhr.upload.onprogress = (event) => {
         if (event.lengthComputable) onProgress(event.loaded, event.total)
@@ -3961,7 +7753,9 @@ export async function uploadBackupWeb(
     }
     xhr.onload = () => {
       if (xhr.status === 401) {
-        notifyWebUnauthorized()
+        notifyWebUnauthorized(
+          unauthorizedSource(xhr.getResponseHeader("www-authenticate"))
+        )
         reject(new Error("Unauthorized"))
         return
       }
@@ -3989,43 +7783,62 @@ export async function uploadBackupWeb(
   })
 }
 
-/** Validate a backup (desktop: by path). */
-export async function inspectBackupDesktop(
-  srcPath: string,
-  passphrase?: string | null
-): Promise<BackupPreview> {
-  return getTransport().call<BackupPreview>("backup_inspect", {
-    srcPath,
-    passphrase: passphrase ?? null,
-  })
+/**
+ * A decrypted archive parked under the data dir, reused by the conflict scan
+ * and by staging. `sourceId` is absent when the archive is encrypted and no
+ * usable passphrase was given — prompt and prepare again.
+ */
+export interface PreparedBackupSource {
+  sourceId?: string | null
+  preview: BackupPreview
 }
 
-/** Validate a backup (web: by upload id). */
-export async function inspectBackupWeb(
-  uploadId: string,
+/** Restore step 1 (desktop: by path) — decrypt once, preview, get a handle. */
+export async function prepareBackupSourceDesktop(
+  srcPath: string,
   passphrase?: string | null
-): Promise<BackupPreview> {
-  return getTransport().call<BackupPreview>(
-    "backup_inspect",
-    {
-      uploadId,
-      passphrase: passphrase ?? null,
-    },
+): Promise<PreparedBackupSource> {
+  return getTransport().call<PreparedBackupSource>(
+    "backup_prepare_source",
+    { srcPath, passphrase: passphrase ?? null },
     { timeoutMs: BACKUP_LONG_CALL_TIMEOUT_MS }
   )
 }
 
-/** Stage a restore (desktop: by path). Applied on next app start. */
-export async function stageRestoreDesktop(args: {
-  srcPath: string
+/** Restore step 1 (web: by upload id). */
+export async function prepareBackupSourceWeb(
+  uploadId: string,
   passphrase?: string | null
+): Promise<PreparedBackupSource> {
+  return getTransport().call<PreparedBackupSource>(
+    "backup_prepare_source",
+    { uploadId, passphrase: passphrase ?? null },
+    { timeoutMs: BACKUP_LONG_CALL_TIMEOUT_MS }
+  )
+}
+
+/**
+ * Drop a prepared source. Safe to call on an already-released handle, and safe
+ * to skip — an abandoned source is reaped on idle and at startup — but calling
+ * it removes the decrypted archive immediately.
+ */
+export async function releaseBackupSource(sourceId: string): Promise<boolean> {
+  return getTransport().call<boolean>("backup_release_source", { sourceId })
+}
+
+/** Stage a restore (desktop). Applied on next app start. */
+export async function stageRestoreDesktop(args: {
+  sourceId: string
   externalMode?: ExternalRestoreMode | null
 }): Promise<StagedRestore> {
-  return getTransport().call<StagedRestore>("backup_restore_stage", {
-    srcPath: args.srcPath,
-    passphrase: args.passphrase ?? null,
-    externalMode: args.externalMode ?? null,
-  })
+  return getTransport().call<StagedRestore>(
+    "backup_restore_stage",
+    {
+      sourceId: args.sourceId,
+      externalMode: args.externalMode ?? null,
+    },
+    { timeoutMs: BACKUP_LONG_CALL_TIMEOUT_MS }
+  )
 }
 
 export interface StageRestoreWebResult {
@@ -4034,17 +7847,15 @@ export interface StageRestoreWebResult {
   staged: StagedRestore
 }
 
-/** Stage a restore (web: by upload id). Applied on next server start. */
+/** Stage a restore (web). Applied on next server start. */
 export async function stageRestoreWeb(args: {
-  uploadId: string
-  passphrase?: string | null
+  sourceId: string
   externalMode?: ExternalRestoreMode | null
 }): Promise<StageRestoreWebResult> {
   return getTransport().call<StageRestoreWebResult>(
     "backup_restore_stage",
     {
-      uploadId: args.uploadId,
-      passphrase: args.passphrase ?? null,
+      sourceId: args.sourceId,
       externalMode: args.externalMode ?? null,
     },
     { timeoutMs: BACKUP_LONG_CALL_TIMEOUT_MS }
@@ -4059,23 +7870,507 @@ export interface ExternalConflict {
 }
 
 /** Scan a backup for external transcripts whose live target already exists. */
-export async function scanExternalConflictsDesktop(
-  srcPath: string,
-  passphrase?: string | null
+export async function scanExternalConflicts(
+  sourceId: string
 ): Promise<ExternalConflict[]> {
   return getTransport().call<ExternalConflict[]>(
     "backup_scan_external_conflicts",
-    { srcPath, passphrase: passphrase ?? null }
+    { sourceId },
+    { timeoutMs: BACKUP_LONG_CALL_TIMEOUT_MS }
   )
 }
 
-export async function scanExternalConflictsWeb(
-  uploadId: string,
-  passphrase?: string | null
-): Promise<ExternalConflict[]> {
-  return getTransport().call<ExternalConflict[]>(
-    "backup_scan_external_conflicts",
-    { uploadId, passphrase: passphrase ?? null },
-    { timeoutMs: BACKUP_LONG_CALL_TIMEOUT_MS }
+/**
+ * Agents connected right now. Advisory only — the actual guarantee is a lock
+ * the backend takes before it writes, which downgrades to the side location
+ * rather than failing.
+ */
+export async function backupActiveAgents(): Promise<string[]> {
+  return getTransport().call<string[]>("backup_active_agents", {})
+}
+
+/** Pre-restore safety snapshots still on disk, newest first. */
+export async function listSafetySnapshots(): Promise<SafetySnapshot[]> {
+  return getTransport().call<SafetySnapshot[]>(
+    "backup_list_safety_snapshots",
+    {}
   )
+}
+
+/** Stage a rollback to a safety snapshot; applied on the next start. */
+export async function rollbackToSnapshot(snapshotId: string): Promise<unknown> {
+  return getTransport().call("backup_rollback", { snapshotId })
+}
+
+/**
+ * Discard a staged restore that was never applied. The escape hatch when the
+ * restart after staging never happened and every retry hits `alreadyPending`.
+ */
+export async function discardPendingRestore(): Promise<boolean> {
+  return getTransport().call<boolean>("backup_discard_pending", {})
+}
+
+// ── Forge workbench (Issues/PR) ────────────────────────────────────────────
+
+/** The folder's `origin` remote parsed into forge coordinates, if any. */
+export async function folderForgeRemote(
+  folderId: number
+): Promise<ForgeRemote | null> {
+  return getTransport().call("folder_forge_remote", { folderId })
+}
+
+/** Everything the client gets to decide about a list request. The REPOSITORY
+ *  is deliberately absent: the backend derives it from the folder's own remote,
+ *  so there is nothing here to claim (see `commands/forge.rs`). */
+export interface ForgeListQuery {
+  tab: ForgeTab
+  state?: "open" | "closed" | "all"
+  assignedMe?: boolean
+  /** Label names, ANDed by both forges. */
+  labels?: string[]
+  /** Free text over title and description. Treated as TEXT, not query syntax. */
+  search?: string | null
+  sort?: ForgeSort
+  /** 1-based. Both forges paginate by offset; the backend clamps. */
+  page?: number
+  perPage?: number
+  accountId?: string | null
+}
+
+export async function forgeListIssues(
+  folderId: number,
+  query: ForgeListQuery
+): Promise<ForgeIssueList> {
+  return getTransport().call("forge_list_issues", {
+    folderId,
+    query: {
+      tab: query.tab,
+      state: query.state ?? "open",
+      assignedMe: query.assignedMe ?? false,
+      labels: query.labels ?? [],
+      search: query.search ?? null,
+      sort: query.sort ?? "newest",
+      page: query.page ?? 1,
+      perPage: query.perPage ?? DEFAULT_FORGE_PAGE_SIZE,
+      accountId: query.accountId ?? null,
+    },
+  })
+}
+
+/** One issue, read in full — its description included.
+ *
+ *  CNB's issue LIST omits the body (its pull list carries one), so the detail
+ *  panel asks for the item itself the moment it opens — one request, paid only
+ *  for the item somebody is reading, the same trade the comment thread makes.
+ *  No other forge takes this path: their list rows already carry the body. */
+export async function forgeIssueDetail(
+  folderId: number,
+  number: number,
+  accountId?: string | null
+): Promise<ForgeIssueRow> {
+  return getTransport().call("forge_issue_detail", {
+    folderId,
+    number,
+    accountId: accountId ?? null,
+  })
+}
+
+/** Download to the backend cache; render its binary resource URL. */
+export async function forgeReadImage(
+  folderId: number,
+  uploadPath: string,
+  accountId?: string | null
+): Promise<ForgeImage> {
+  const connectionId = getActiveRemoteConnectionId()
+  const baseUrl = getServerBaseUrl()
+  const image = await getTransport().call<ForgeImage>("forge_read_image", {
+    folderId,
+    uploadPath,
+    accountId: accountId ?? null,
+  })
+  if (connectionId != null) {
+    // Preserve the remote connection's custom auth headers and support HTTP
+    // remote servers: Rust copies the binary into this desktop's cache.
+    try {
+      return await getShellTransport().call<ForgeImage>(
+        "remote_cache_forge_image",
+        { connectionId, url: image.url }
+      )
+    } catch (error) {
+      if (isRemoteAuthenticationFailed(error)) {
+        notifyRemoteDesktopUnauthorized()
+      }
+      throw error
+    }
+  }
+  return isDesktop() ? image : { ...image, url: `${baseUrl}${image.url}` }
+}
+
+/** Everything a COUNT may be narrowed by. No page and no order: neither can
+ *  change the number, which is what lets the switcher survive a page turn
+ *  without spending a request. */
+export interface ForgeCountFilters {
+  state?: "open" | "closed" | "all"
+  assignedMe?: boolean
+  labels?: string[]
+  search?: string | null
+  accountId?: string | null
+}
+
+/** One tab's count — a badge on the workbench's switcher — or null when the
+ *  forge declines to count, the probe fails, or GitHub calls the search
+ *  incomplete.
+ *
+ *  Ask only for the tab you are NOT showing. The visible tab's count already
+ *  came back inside its own list response, and re-asking would make every
+ *  filter change cost three search calls against a quota of thirty a MINUTE. */
+export async function forgeTabCount(
+  folderId: number,
+  tab: ForgeTab,
+  filters: ForgeCountFilters = {}
+): Promise<number | null> {
+  return getTransport().call("forge_tab_count", {
+    folderId,
+    tab,
+    filters: {
+      state: filters.state ?? "open",
+      assignedMe: filters.assignedMe ?? false,
+      labels: filters.labels ?? [],
+      search: filters.search ?? null,
+      accountId: filters.accountId ?? null,
+    },
+  })
+}
+
+/** The repository's labels, for the workbench's label filter. Its own call
+ *  (and its own cache in the page): labels change far more slowly than the
+ *  list, and on GitHub this runs on the core quota rather than search's
+ *  30-per-minute one. */
+export async function forgeListLabels(
+  folderId: number,
+  accountId?: string | null
+): Promise<ForgeLabelList> {
+  return getTransport().call("forge_list_labels", {
+    folderId,
+    accountId: accountId ?? null,
+  })
+}
+
+/** Which item's discussion, and which page of it. As with `ForgeListQuery`,
+ *  the repository is deliberately absent — the backend derives it from the
+ *  folder's own remote. */
+export interface ForgeCommentQuery {
+  /** "issue" | "pr". Picks the COLLECTION on GitLab; GitHub serves both from
+   *  its issue-comments endpoint. */
+  kind: "issue" | "pr"
+  /** The item's own number (`iid` on GitLab). */
+  number: number
+  /** 1-based; the backend clamps. */
+  page?: number
+  perPage?: number
+  accountId?: string | null
+}
+
+/** One page of a work item's comments, oldest first.
+ *
+ *  Its own call rather than part of the list: a thread is one request per ITEM,
+ *  and a list page holds thirty of them whose reader opens at most one. On
+ *  GitHub it runs on the core quota (5000/hour) rather than search's
+ *  30-per-minute one, so opening panel after panel cannot starve the list. */
+export async function forgeListComments(
+  folderId: number,
+  query: ForgeCommentQuery
+): Promise<ForgeCommentList> {
+  return getTransport().call("forge_list_comments", {
+    folderId,
+    filters: {
+      kind: query.kind,
+      number: query.number,
+      page: query.page ?? 1,
+      perPage: query.perPage ?? DEFAULT_FORGE_COMMENT_PAGE_SIZE,
+      accountId: query.accountId ?? null,
+    },
+  })
+}
+
+/**
+ * Post one comment, and get back the comment as the FORGE stored it.
+ *
+ * The result is what the thread appends — not the text that was sent. They
+ * differ in every field that matters: the id (the React key, and the handle
+ * that de-duplicates it when the next page arrives), the author as the forge
+ * resolved it from the token, the timestamp and the permalink.
+ *
+ * Never retried: a retried POST posts twice, and a thread other people read is
+ * the wrong place to be approximately once.
+ */
+export async function forgeCreateComment(
+  folderId: number,
+  draft: {
+    kind: "issue" | "pr"
+    number: number
+    body: string
+    accountId?: string | null
+  }
+): Promise<ForgeComment> {
+  return getTransport().call("forge_create_comment", {
+    folderId,
+    draft: {
+      kind: draft.kind,
+      number: draft.number,
+      body: draft.body,
+      accountId: draft.accountId ?? null,
+    },
+  })
+}
+
+/**
+ * Close or reopen one item, and get back the row the forge now serves.
+ *
+ * The returned row is the point: flipping `state` locally would be a guess.
+ * The item may have been closed in the browser a moment ago, a lock may have
+ * refused the write, and on GitHub a pull request merged in between comes back
+ * `merged` rather than `closed`.
+ */
+export async function forgeSetItemState(
+  folderId: number,
+  request: {
+    kind: "issue" | "pr"
+    number: number
+    action: ForgeStateAction
+    accountId?: string | null
+  }
+): Promise<ForgeIssueRow> {
+  return getTransport().call("forge_set_item_state", {
+    folderId,
+    request: {
+      kind: request.kind,
+      number: request.number,
+      action: request.action,
+      accountId: request.accountId ?? null,
+    },
+  })
+}
+
+/** Open a new issue on the folder's repository. As everywhere else on this
+ *  surface, the repository is derived from the folder's own remote — there is
+ *  no field here to point this account's token at somewhere else. */
+export async function forgeCreateIssue(
+  folderId: number,
+  draft: {
+    title: string
+    body?: string | null
+    labels?: string[]
+    accountId?: string | null
+  }
+): Promise<ForgeIssueRow> {
+  return getTransport().call("forge_create_issue", {
+    folderId,
+    draft: {
+      title: draft.title,
+      body: draft.body ?? null,
+      labels: draft.labels ?? [],
+      accountId: draft.accountId ?? null,
+    },
+  })
+}
+
+/** One proposed change's branches, size, mergeability and CI. Asked only when
+ *  the panel opens on a PULL REQUEST — a list page holds thirty rows whose
+ *  reader opens at most one, so folding this into every row would spend its
+ *  requests on rows nobody looks at. */
+export async function forgeChangeDetail(
+  folderId: number,
+  number: number,
+  accountId?: string | null
+): Promise<ForgeChangeDetail> {
+  return getTransport().call("forge_change_detail", {
+    folderId,
+    query: { number, accountId: accountId ?? null },
+  })
+}
+
+/** CI summaries for one page of proposed changes — the list rows' marks.
+ *  Asked AFTER the list has drawn, and never an error the page shows: a forge
+ *  that cannot answer comes back `available: false`, which draws nothing. */
+export async function forgeCheckSummaries(
+  folderId: number,
+  numbers: number[],
+  accountId?: string | null
+): Promise<ForgeCheckSummaryList> {
+  return getTransport().call("forge_check_summaries", {
+    folderId,
+    query: { numbers, accountId: accountId ?? null },
+  })
+}
+
+/** Approve the workflow runs held on a pull request (GitHub). `headSha` is the
+ *  commit the person reviewed: the backend refuses if the change has moved on
+ *  since, rather than approving a push nobody looked at. */
+export async function forgeApproveWorkflows(
+  folderId: number,
+  number: number,
+  headSha: string,
+  accountId?: string | null
+): Promise<ForgeApproveResult> {
+  return getTransport().call("forge_approve_workflows", {
+    folderId,
+    request: { number, headSha, accountId: accountId ?? null },
+  })
+}
+
+/** One page of the files a proposed change touches. Paths and counters only —
+ *  reading the diff itself is what the task worktree and the app's diff view
+ *  are for. */
+export async function forgeChangeFiles(
+  folderId: number,
+  query: {
+    number: number
+    page?: number
+    perPage?: number
+    accountId?: string | null
+  }
+): Promise<ForgeChangedFileList> {
+  return getTransport().call("forge_change_files", {
+    folderId,
+    query: {
+      number: query.number,
+      page: query.page ?? 1,
+      perPage: query.perPage ?? DEFAULT_FORGE_FILES_PAGE_SIZE,
+      accountId: query.accountId ?? null,
+    },
+  })
+}
+
+/** Who a comment on this folder's repository would be posted as.
+ *
+ *  The panel cannot work this out: which stored account serves a folder is
+ *  decided in the backend, from the origin remote's HOST and an optional
+ *  pinned account, so reading "the default account" out of the settings list
+ *  would name the wrong person on every folder that is not on it.
+ *
+ *  Local — it reads stored settings and sends nothing to the forge. */
+export async function forgeIdentity(
+  folderId: number,
+  accountId?: string | null
+): Promise<ForgeIdentity> {
+  return getTransport().call("forge_identity", {
+    folderId,
+    accountId: accountId ?? null,
+  })
+}
+
+/** Which merge methods the folder's repository permits.
+ *
+ *  A REPOSITORY fact, not a change's — which is why it is not a field on
+ *  `forgeChangeDetail`: folding it in would spend a request on every change
+ *  opened merely to read it. Asked once, when the panel is about to draw the
+ *  merge button. */
+export async function forgeMergeOptions(
+  folderId: number,
+  accountId?: string | null
+): Promise<ForgeMergeOptions> {
+  return getTransport().call("forge_merge_options", {
+    folderId,
+    accountId: accountId ?? null,
+  })
+}
+
+/** Land one proposed change, and get back the row the forge now serves.
+ *
+ *  The returned row is the point, as it is for `forgeSetItemState`: GitHub has
+ *  no merged STATE (a merged pull request reports `closed`, and only
+ *  `merged_at` tells them apart), so a local guess would paint a change that
+ *  just landed as one somebody abandoned.
+ *
+ *  `null` means IT MERGED AND THE ROW COULD NOT BE READ BACK — GitHub's merge
+ *  response does not contain the pull request, so the row costs a second
+ *  request that can fail on its own. It is emphatically not a failure: the
+ *  change is on the base branch, and reporting one would invite somebody to run
+ *  an irreversible operation twice.
+ *
+ *  `headSha` is the commit the caller was looking at. Both forges refuse with a
+ *  409 when the branch has moved since, which is the point of sending it: the
+ *  panel decided with a diff, a file list and a set of checks that all describe
+ *  ONE commit. */
+export async function forgeMergeChange(
+  folderId: number,
+  request: {
+    number: number
+    method: ForgeMergeMethod
+    headSha?: string | null
+    accountId?: string | null
+  }
+): Promise<ForgeIssueRow | null> {
+  return getTransport().call("forge_merge_change", {
+    folderId,
+    request: {
+      number: request.number,
+      method: request.method,
+      headSha: request.headSha ?? null,
+      accountId: request.accountId ?? null,
+    },
+  })
+}
+
+/** Trigger a work task from an issue. Duplicate / folder-mismatch come back
+ *  as discriminated outcomes for the dialog to act on, not as errors. */
+export async function workTaskCreateFromForge(
+  draft: ForgeTaskDraftInput
+): Promise<ForgeCreateResult> {
+  return getTransport().call("work_task_create_from_forge", { draft })
+}
+
+/** One task for several related issues — see `ForgeIssuesTaskDraftInput`. */
+export async function workTaskCreateFromForgeIssues(
+  draft: ForgeIssuesTaskDraftInput
+): Promise<ForgeIssuesCreateResult> {
+  return getTransport().call("work_task_create_from_forge_issues", { draft })
+}
+
+/** Latest task per source key (any state) — drives the row chips. */
+export async function workTaskLookupBySource(
+  sourceKeys: string[]
+): Promise<ForgeTaskLink[]> {
+  return getTransport().call("work_task_lookup_by_source", { sourceKeys })
+}
+
+/** The repository panel's preferences, every scope at once. Read once per page
+ *  mount (and again after the settings dialog saves) rather than per trigger:
+ *  the trigger dialog opens from a row click and must not wait on a round trip
+ *  to draw. */
+export async function forgeSettingsGet(): Promise<ForgeSettingsStore> {
+  return getTransport().call("forge_settings_get", {})
+}
+
+/**
+ * Save ONE scope and get back every scope as stored — trimmed, with blank
+ * instructions dropped.
+ *
+ * `folderId = null` writes the global row. `settings = null` drops a folder's
+ * own row so it follows the global one again, which is how "use global
+ * defaults" saves (the global row itself cannot be dropped — there is nothing
+ * behind it).
+ */
+export async function forgeSettingsSet(
+  folderId: number | null,
+  settings: ForgePanelSettings | null
+): Promise<ForgeSettingsStore> {
+  return getTransport().call("forge_settings_set", { folderId, settings })
+}
+
+/** Where auto-processing stands for one folder: the last scan's report, the
+ *  next scheduled scan, the last webhook delivery. */
+export async function forgeAutoStatus(
+  folderId: number
+): Promise<ForgeAutoStatus> {
+  return getTransport().call("forge_auto_status", { folderId })
+}
+
+/** Scan one folder now with its SAVED rules, and get back what the scan did.
+ *  Resolves once the scan has finished. */
+export async function forgeAutoScanNow(
+  folderId: number
+): Promise<ForgeAutoScanReport> {
+  return getTransport().call("forge_auto_scan_now", { folderId })
 }

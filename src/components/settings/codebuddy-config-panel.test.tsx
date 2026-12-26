@@ -17,18 +17,20 @@ function makeAgent(env: Record<string, string>): AcpAgentInfo {
     skills_capable: true,
     registry_id: "codebuddy-code",
     registry_version: "2.109.3",
+    supports_custom_version: false,
     name: "CodeBuddy",
     description: "",
     available: true,
     distribution_type: "npx",
+    is_acp_adapter: false,
     custom_source: null,
     enabled: true,
     sort_order: 0,
     installed_version: null,
+    host_tools_agent_mode: false,
     env,
     config_json: null,
     config_file_path: null,
-    opencode_auth_json: null,
     codex_auth_json: null,
     codex_config_toml: null,
     codex_model_catalog: null,
@@ -56,7 +58,7 @@ function renderPanel(agent: AcpAgentInfo) {
 // appear for a private (self-hosted) endpoint, where there is no Tencent-account
 // CLI login.
 const CLI_API_KEY_COPY = /sign in with the CodeBuddy CLI/i
-const CLI_LOGIN_COPY = /sign in with your Tencent account/i
+const CLI_LOGIN_COPY = /to sign in with Tencent/i
 
 describe("CodeBuddyConfigPanel — self-hosted (private deployment)", () => {
   it("shows a labelled Deployment URL field and hides all CLI sign-in copy", () => {
@@ -70,7 +72,7 @@ describe("CodeBuddyConfigPanel — self-hosted (private deployment)", () => {
 
     // The private-deployment API-key hint is shown...
     expect(
-      screen.getByText(/Use the key issued by your private deployment/i)
+      screen.getByText(/Use the key from your private deployment/i)
     ).toBeInTheDocument()
     // ...and neither CLI sign-in hint leaks through.
     expect(screen.queryByText(CLI_API_KEY_COPY)).not.toBeInTheDocument()

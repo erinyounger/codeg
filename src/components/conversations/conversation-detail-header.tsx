@@ -13,6 +13,7 @@ import {
   Trash2,
 } from "lucide-react"
 import { useTranslations } from "next-intl"
+import { useImeGuard } from "@/hooks/use-ime-guard"
 import {
   deleteConversation,
   updateConversationPinned,
@@ -61,6 +62,13 @@ import {
   type ActiveSessionDetails,
 } from "./active-session-details"
 import { SessionDetailsDialog } from "./session-details-dialog"
+import { ConversationHeaderTags } from "./conversation-tag-picker"
+import { useIsMobile } from "@/hooks/use-mobile"
+import {
+  ExtensionSessionHeaderActions,
+  ExtensionSessionMenuItems,
+} from "@/components/extensions/mounts/session-actions"
+import { useExtensionUiEnabled } from "@/components/extensions/use-extension-ui"
 
 interface ConversationDetailHeaderProps {
   tabId: string
@@ -100,10 +108,11 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
   status,
 }: ConversationDetailHeaderProps) {
   const t = useTranslations("Folder.conversationCard")
+  const ime = useImeGuard()
   const tConv = useTranslations("Folder.conversation")
   const tStatus = useTranslations("Folder.statusLabels")
   const tDetails = useTranslations("Folder.sessionDetails")
-  const { closeTab, openNewConversationTab } = useTabActions()
+  const { closeTab, openNewConversationTab, switchTab } = useTabActions()
   const updateConversationLocal = useAppWorkspaceStore(
     (s) => s.updateConversationLocal
   )
@@ -124,6 +133,34 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
       (s.conversations.find((c) => c.id === conversationId)?.pinned_at ??
         null) != null
   )
+  // Tags: offered only on a ROOT conversation of the sidebar list — the same
+  // rows the sidebar lets you tag (a sub-session opened in a tab is not one).
+  // Both reads are narrow: a boolean, and the row's own `tag_ids` array, whose
+  // reference only changes when its tags do.
+  const taggable = useAppWorkspaceStore(
+    (s) =>
+      conversationId != null &&
+      s.conversations.some((c) => c.id === conversationId)
+  )
+  const tagIds = useAppWorkspaceStore((s) =>
+    conversationId == null
+      ? undefined
+      : s.conversations.find((c) => c.id === conversationId)?.tag_ids
+  )
+  const gitBranch = useAppWorkspaceStore((s) =>
+    conversationId == null
+      ? null
+      : (s.conversations.find((c) => c.id === conversationId)?.git_branch ??
+        null)
+  )
+  const isMobile = useIsMobile()
+  // The header row is the extension buttons' size container while
+  // extensions are on (extensions plan §8.5).
+  const extensionsOn = useExtensionUiEnabled()
+  // An extension action's panel reads the window's current conversation:
+  // make this header's the current one first (a split pane's header is
+  // otherwise selected only by a pointer press, not by the keyboard).
+  const handleFocusTab = useCallback(() => switchTab(tabId), [switchTab, tabId])
 
   const [details, setDetails] = useState<ActiveSessionDetails | null>(null)
   // Snapshot the action target when a dialog OPENS. The header is a SINGLE
@@ -208,7 +245,8 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
     try {
       await deleteConversation(deleteTarget.id)
       // The deleted conversation is gone — close its tab and refresh the list.
-      closeTab(deleteTarget.tabId)
+      // Not recorded for reopen: there is no longer a conversation to reopen.
+      closeTab(deleteTarget.tabId, { recordForReopen: false })
       refreshConversations()
     } catch (err) {
       console.error("[ConversationDetailHeader] delete:", err)
@@ -239,7 +277,11 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
     // message canvas below it rather than as a frosted chrome band. With a
     // workspace background image on, the tab strip above it is transparent too,
     // so the whole top of the column reveals the canvas.
-    <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border/50 px-3">
+    // `@container` (extensions on only): the extension header buttons fold
+    // into one menu when this row is narrow (extensions plan §8.5).
+    <div
+      className={`${extensionsOn ? "@container " : ""}flex h-10 shrink-0 items-center gap-2 border-b border-border/50 px-3`}
+    >
       <div className="flex min-w-0 flex-1 items-center gap-1.5">
         {/* Folder selector — replaces the old folder-name breadcrumb. Switches
             folders for a draft; a static chip for a bound conversation. */}
@@ -248,16 +290,37 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
           className="h-3.5 w-3.5 shrink-0 text-muted-foreground/50"
           aria-hidden
         />
-        {/* min-w-0 flex-1: the title absorbs the remaining width and takes the
-            ellipsis, so the folder crumb on the left stays fully visible. */}
+        {/* The title takes the ellipsis, so the folder crumb on the left stays
+            fully visible — but grows only as far as its own text
+            (`max-w-max`), so the tags follow it instead of the far edge. */}
         <span
-          className="min-w-0 flex-1 truncate text-sm text-foreground/90"
+          className="min-w-0 max-w-max flex-1 truncate text-sm text-foreground/90"
           title={title}
         >
           {displayTitle}
         </span>
+        {/* Capped at half the row so a long tag list squeezes its own chips
+            (they truncate) before it squeezes the title. */}
+        {taggable && conversationId != null ? (
+          <div className="flex max-w-[50%] min-w-0 shrink items-center">
+            <ConversationHeaderTags
+              conversationId={conversationId}
+              folderId={folderId}
+              tagIds={tagIds}
+              gitBranch={gitBranch}
+              max={isMobile ? 1 : 3}
+            />
+          </div>
+        ) : null}
       </div>
       <div className="flex shrink-0 items-center">
+        {/* Extension session actions (plan §8.5); nothing while extensions
+            are off. */}
+        <ExtensionSessionHeaderActions
+          conversationId={conversationId}
+          folderId={folderId}
+          onOpenConversation={handleFocusTab}
+        />
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button
@@ -324,6 +387,12 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
               <Trash2 className="h-4 w-4" />
               {t("delete")}
             </DropdownMenuItem>
+            <ExtensionSessionMenuItems
+              variant="dropdown"
+              conversationId={conversationId}
+              folderId={folderId}
+              onOpenConversation={handleFocusTab}
+            />
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
@@ -341,8 +410,9 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
           <Input
             value={renameValue}
             onChange={(e) => setRenameValue(e.target.value)}
+            {...ime.props}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.key === "Process") return
+              if (ime.isComposing(e)) return
               if (e.key === "Enter") handleRenameConfirm()
             }}
             autoFocus

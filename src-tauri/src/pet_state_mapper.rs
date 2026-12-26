@@ -82,6 +82,10 @@ pub struct PetGlobalState {
     /// presence of *any* outstanding permission keeps ambient state at
     /// `Waiting` until the user resolves it.
     pending_permissions: HashMap<String, String>,
+    /// Outstanding questions and plan approvals (`q:`/`p:` + id →
+    /// connection_id): the agent is as blocked on the user as on a permission
+    /// (18 #2).
+    pending_asks: HashMap<String, String>,
     /// Connection ids of in-flight delegation sub-agents. Their status events
     /// ride the parent's emitter onto this bus, but a sub-agent is not a
     /// user-facing session — it's surfaced inline in its parent's transcript
@@ -103,6 +107,15 @@ impl PetGlobalState {
             // `StatusChanged{Prompting}` can reach the bus just before this
             // event does. (These two events carry the *parent's* connection id
             // in the envelope; the child id is in the payload.)
+            //
+            // `pending_permissions` is deliberately NOT scrubbed here. The
+            // broker starts the child's turn BEFORE it emits this event
+            // (`send_prompt_linked_for_delegation` precedes `emit_started_if_real`),
+            // so a child that hits a permission immediately raises it first —
+            // and that is precisely the state the sprite must keep showing.
+            // Scrubbing it would leave the sprite Idle/Running while the panel
+            // and badge (which read live `SessionState`, not this event stream)
+            // both say waiting.
             AcpEvent::DelegationStarted {
                 child_connection_id,
                 ..
@@ -110,8 +123,6 @@ impl PetGlobalState {
                 self.delegation_children.insert(child_connection_id.clone());
                 self.prompting.remove(child_connection_id);
                 self.erroring.remove(child_connection_id);
-                self.pending_permissions
-                    .retain(|_, cid| cid != child_connection_id);
             }
             AcpEvent::DelegationCompleted {
                 child_connection_id,
@@ -122,21 +133,50 @@ impl PetGlobalState {
                 self.erroring.remove(child_connection_id);
                 self.pending_permissions
                     .retain(|_, cid| cid != child_connection_id);
+                self.pending_asks
+                    .retain(|_, cid| cid != child_connection_id);
             }
-            // A known sub-agent's signals never drive ambient state. When it
-            // disconnects, forget it so dead ids don't pile up — this also
-            // cleans up a `DelegationCompleted` that was dropped on a bus
-            // overrun (the child id is otherwise preserved across the reset).
-            _ if self.delegation_children.contains(conn) => {
-                if matches!(
-                    &env.payload,
-                    AcpEvent::StatusChanged {
-                        status: ConnectionStatus::Disconnected,
-                    }
-                ) {
-                    self.delegation_children.remove(conn);
+            // A known sub-agent's WORK never drives ambient state: it must not
+            // land in `prompting` / `erroring`, because the panel (which the
+            // badge shares a payload with) excludes working sub-agents and the
+            // pet would look busy over a list showing nothing.
+            //
+            // Its pending PERMISSION does, though — the child is blocked until
+            // the user clicks, the panel keeps exactly those rows, and no other
+            // ambient surface reports it (#447). So this arm is a filter, not a
+            // blanket drop: permission bookkeeping passes through, everything
+            // else is swallowed.
+            _ if self.delegation_children.contains(conn) => match &env.payload {
+                AcpEvent::PermissionRequest { request_id, .. } => {
+                    self.pending_permissions
+                        .insert(request_id.clone(), conn.clone());
                 }
-            }
+                AcpEvent::PermissionResolved { request_id, .. } => {
+                    self.pending_permissions.remove(request_id);
+                }
+                // Same bound as the root-session arms below: a permission can't
+                // outlive the turn that raised it, and a dead connection can't
+                // be answered. Without these a child torn down mid-prompt would
+                // pin the sprite on `Waiting` forever.
+                AcpEvent::TurnComplete { .. } => {
+                    self.pending_permissions.retain(|_, cid| cid != conn);
+                    self.pending_asks.retain(|_, cid| cid != conn);
+                }
+                // Disconnect also forgets the child so dead ids don't pile up —
+                // this is what cleans up a `DelegationCompleted` dropped on a
+                // bus overrun (the child id is otherwise preserved across the
+                // reset).
+                AcpEvent::StatusChanged {
+                    status: ConnectionStatus::Disconnected,
+                } => {
+                    self.delegation_children.remove(conn);
+                    self.pending_permissions.retain(|_, cid| cid != conn);
+                    self.pending_asks.retain(|_, cid| cid != conn);
+                }
+                payload => {
+                    self.apply_ask(conn, payload);
+                }
+            },
             AcpEvent::StatusChanged { status } => match status {
                 ConnectionStatus::Prompting => {
                     self.prompting.insert(conn.clone());
@@ -154,6 +194,7 @@ impl PetGlobalState {
                     self.prompting.remove(conn);
                     self.erroring.remove(conn);
                     self.pending_permissions.retain(|_, cid| cid != conn);
+                    self.pending_asks.retain(|_, cid| cid != conn);
                 }
             },
             AcpEvent::Error { .. } => {
@@ -163,7 +204,7 @@ impl PetGlobalState {
                 self.pending_permissions
                     .insert(request_id.clone(), conn.clone());
             }
-            AcpEvent::PermissionResolved { request_id } => {
+            AcpEvent::PermissionResolved { request_id, .. } => {
                 // User answered (allow/reject) or chat-channel auto-approve
                 // ran. responder.respond() is RPC-only with no follow-up
                 // event of its own, so the connection emits this synthetic
@@ -186,9 +227,35 @@ impl PetGlobalState {
                 // entry. Without this, a single past permission would mask
                 // Running across the entire app until the connection drops.
                 self.pending_permissions.retain(|_, cid| cid != conn);
+                self.pending_asks.retain(|_, cid| cid != conn);
             }
-            _ => {}
+            payload => {
+                self.apply_ask(conn, payload);
+            }
         }
+    }
+
+    /// Book a question or plan approval asked or settled on `conn`; `false`
+    /// for any other event.
+    fn apply_ask(&mut self, conn: &str, payload: &AcpEvent) -> bool {
+        match payload {
+            AcpEvent::QuestionRequest { question_id, .. } => {
+                self.pending_asks
+                    .insert(format!("q:{question_id}"), conn.to_string());
+            }
+            AcpEvent::QuestionResolved { question_id, .. } => {
+                self.pending_asks.remove(&format!("q:{question_id}"));
+            }
+            AcpEvent::PlanApprovalRequest { approval_id, .. } => {
+                self.pending_asks
+                    .insert(format!("p:{approval_id}"), conn.to_string());
+            }
+            AcpEvent::PlanApprovalResolved { approval_id, .. } => {
+                self.pending_asks.remove(&format!("p:{approval_id}"));
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Reset the volatile signal sets after a bus overrun. We can't reconstruct
@@ -205,6 +272,7 @@ impl PetGlobalState {
         self.prompting.clear();
         self.erroring.clear();
         self.pending_permissions.clear();
+        self.pending_asks.clear();
     }
 }
 
@@ -213,12 +281,15 @@ impl PetGlobalState {
 /// Priority rationale, top-down:
 ///
 /// * `Failed` — most urgent, brief auto-recovery handles the linger.
-/// * `Waiting` from `pending_permissions` — blocking: the agent literally
+/// * `Waiting` from `pending_permissions` (or `pending_asks`: a question or a
+///   plan approval) — blocking: the agent literally
 ///   cannot proceed without the user clicking allow/deny, so it outranks
 ///   any concurrent prompt elsewhere. Renders as `Waiting` (not a separate
 ///   highlight) so the cue blends with the regular idle-but-reachable
 ///   state; the actual permission dialog is what demands the user's
-///   attention, the pet just stops looking busy.
+///   attention, the pet just stops looking busy. This is the ONE signal a
+///   delegation sub-agent can contribute (see `apply`'s sub-agent arm and
+///   `pet_list_active_sessions_core`, which keeps exactly those rows).
 /// * `Running` from `prompting` — active work elsewhere.
 /// * `Idle` — nothing blocking or running.
 ///
@@ -230,7 +301,7 @@ pub fn compute_pet_state(snapshot: &PetGlobalState) -> PetState {
     if !snapshot.erroring.is_empty() {
         return PetState::Failed;
     }
-    if !snapshot.pending_permissions.is_empty() {
+    if !snapshot.pending_permissions.is_empty() || !snapshot.pending_asks.is_empty() {
         return PetState::Waiting;
     }
     if !snapshot.prompting.is_empty() {
@@ -249,6 +320,10 @@ fn is_acp_event_relevant(payload: &AcpEvent) -> bool {
             | AcpEvent::Error { .. }
             | AcpEvent::PermissionRequest { .. }
             | AcpEvent::PermissionResolved { .. }
+            | AcpEvent::QuestionRequest { .. }
+            | AcpEvent::QuestionResolved { .. }
+            | AcpEvent::PlanApprovalRequest { .. }
+            | AcpEvent::PlanApprovalResolved { .. }
             | AcpEvent::TurnComplete { .. }
             | AcpEvent::ConversationStatusChanged { .. }
             // Tracked so a sub-agent's connection can be filtered out of
@@ -264,9 +339,8 @@ fn is_acp_event_relevant(payload: &AcpEvent) -> bool {
 /// renderer receives exactly one completion cue.
 fn classify_turn_complete(stop_reason: &str) -> Option<PetState> {
     match stop_reason {
-        "refusal" | "max_tokens" | "max_turn_requests" | "unknown" | "empty" => {
-            Some(PetState::Failed)
-        }
+        "refusal" | "max_tokens" | "max_turn_requests" | "unknown" | "empty" | "auth_required"
+        | "rejected" => Some(PetState::Failed),
         // `end_turn` is covered by PendingReview; `cancelled` and future reasons stay silent.
         _ => None,
     }
@@ -558,6 +632,71 @@ mod tests {
         assert_eq!(compute_pet_state(&s), PetState::Running);
     }
 
+    /// A question or a plan approval keeps the pet waiting like a
+    /// permission, until it is settled or its turn ends (18 #2).
+    #[test]
+    fn a_question_or_a_plan_pending_yields_waiting() {
+        let mut s = PetGlobalState::default();
+        let prompting = AcpEvent::StatusChanged {
+            status: ConnectionStatus::Prompting,
+        };
+        s.apply(&env("c1", prompting.clone()));
+        s.apply(&env(
+            "c1",
+            AcpEvent::QuestionRequest {
+                question_id: "q1".into(),
+                questions: vec![],
+            },
+        ));
+        assert_eq!(compute_pet_state(&s), PetState::Waiting);
+        s.apply(&env(
+            "c1",
+            AcpEvent::QuestionResolved {
+                question_id: "q1".into(),
+                resolution: None,
+            },
+        ));
+        assert_eq!(compute_pet_state(&s), PetState::Running);
+
+        s.apply(&env(
+            "c1",
+            AcpEvent::PlanApprovalRequest {
+                approval_id: "a1".into(),
+                tool_call_id: "t1".into(),
+                plan_markdown: "# Plan".into(),
+            },
+        ));
+        assert_eq!(compute_pet_state(&s), PetState::Waiting);
+        s.apply(&env(
+            "c1",
+            AcpEvent::TurnComplete {
+                origin: Default::default(),
+                session_id: "s".into(),
+                stop_reason: "cancelled".into(),
+                agent_type: "codex".into(),
+            },
+        ));
+        assert_eq!(compute_pet_state(&s), PetState::Idle);
+
+        // A delegation sub-agent's question reaches the sprite as well.
+        s.apply(&delegation_started("parent", "child"));
+        s.apply(&env(
+            "child",
+            AcpEvent::QuestionRequest {
+                question_id: "q2".into(),
+                questions: vec![],
+            },
+        ));
+        assert_eq!(compute_pet_state(&s), PetState::Waiting);
+        s.apply(&env(
+            "child",
+            AcpEvent::StatusChanged {
+                status: ConnectionStatus::Disconnected,
+            },
+        ));
+        assert_eq!(compute_pet_state(&s), PetState::Idle);
+    }
+
     #[test]
     fn permission_pending_yields_waiting() {
         let mut s = PetGlobalState::default();
@@ -567,6 +706,7 @@ mod tests {
                 request_id: "r1".into(),
                 tool_call: serde_json::json!({}),
                 options: vec![],
+                queued: 0,
             },
         ));
         assert_eq!(compute_pet_state(&s), PetState::Waiting);
@@ -587,6 +727,7 @@ mod tests {
                 message: "boom".into(),
                 agent_type: "claude_code".into(),
                 code: None,
+                details: None,
                 terminal: true,
             },
         ));
@@ -617,6 +758,7 @@ mod tests {
         s.apply(&env(
             "c1",
             AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -686,6 +828,7 @@ mod tests {
                 request_id: "r1".into(),
                 tool_call: serde_json::json!({}),
                 options: vec![],
+                queued: 0,
             },
         ));
         assert_eq!(compute_pet_state(&s), PetState::Waiting);
@@ -693,6 +836,7 @@ mod tests {
         s.apply(&env(
             "c1",
             AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -736,6 +880,7 @@ mod tests {
                 request_id: "r1".into(),
                 tool_call: serde_json::json!({}),
                 options: vec![],
+                queued: 0,
             },
         ));
         s.apply(&env(
@@ -744,6 +889,7 @@ mod tests {
                 request_id: "r2".into(),
                 tool_call: serde_json::json!({}),
                 options: vec![],
+                queued: 0,
             },
         ));
         assert_eq!(s.pending_permissions.len(), 2);
@@ -751,6 +897,7 @@ mod tests {
         s.apply(&env(
             "c1",
             AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -782,6 +929,7 @@ mod tests {
                 request_id: "r1".into(),
                 tool_call: serde_json::json!({}),
                 options: vec![],
+                queued: 0,
             },
         ));
         assert_eq!(compute_pet_state(&s), PetState::Waiting);
@@ -790,6 +938,8 @@ mod tests {
             "c1",
             AcpEvent::PermissionResolved {
                 request_id: "r1".into(),
+                option_id: None,
+                origin: None,
             },
         ));
         assert!(s.pending_permissions.is_empty());
@@ -811,12 +961,15 @@ mod tests {
                 request_id: "r1".into(),
                 tool_call: serde_json::json!({}),
                 options: vec![],
+                queued: 0,
             },
         ));
         s.apply(&env(
             "c1",
             AcpEvent::PermissionResolved {
                 request_id: "r-stale".into(),
+                option_id: None,
+                origin: None,
             },
         ));
         assert_eq!(s.pending_permissions.len(), 1);
@@ -843,6 +996,7 @@ mod tests {
                 request_id: "r1".into(),
                 tool_call: serde_json::json!({}),
                 options: vec![],
+                queued: 0,
             },
         ));
         assert_eq!(compute_pet_state(&s), PetState::Waiting);
@@ -877,6 +1031,9 @@ mod tests {
                 agent_type: crate::models::agent::AgentType::Codex,
                 task_preview: "run the tests".into(),
                 task_id: "task-pet-1".into(),
+                assistant_id: None,
+                assistant_name: None,
+                bot_uid: None,
             },
         )
     }
@@ -894,6 +1051,9 @@ mod tests {
                     duration_ms: 0,
                     text_preview: None,
                 },
+                assistant_id: None,
+                assistant_name: None,
+                bot_uid: None,
             },
         )
     }
@@ -946,6 +1106,7 @@ mod tests {
                 message: "boom".into(),
                 agent_type: "codex".into(),
                 code: None,
+                details: None,
                 terminal: true,
             },
         ));
@@ -1050,6 +1211,117 @@ mod tests {
         );
     }
 
+    /// A permission request on a delegation child (`child`), matching the
+    /// helpers above.
+    fn child_permission(request_id: &str) -> EventEnvelope {
+        env(
+            "child",
+            AcpEvent::PermissionRequest {
+                request_id: request_id.into(),
+                tool_call: serde_json::json!({}),
+                options: vec![],
+                queued: 0,
+            },
+        )
+    }
+
+    #[test]
+    fn delegation_child_permission_makes_pet_wait() {
+        // #447: a sub-agent blocked on a permission has no other ambient
+        // surface — it's hidden from every tab/picker and the parent's own row
+        // says "running". The sprite is the signal, so this one child event is
+        // deliberately NOT swallowed by the sub-agent filter.
+        let mut s = PetGlobalState::default();
+        s.apply(&delegation_started("parent", "child"));
+        s.apply(&child_permission("r1"));
+        assert_eq!(compute_pet_state(&s), PetState::Waiting);
+    }
+
+    #[test]
+    fn a_child_permission_racing_ahead_of_delegation_started_survives() {
+        // The broker starts the child's turn before announcing the delegation,
+        // so a child that blocks immediately raises its permission FIRST. If
+        // `DelegationStarted` scrubbed it, the sprite would drop back to Idle
+        // while the panel and badge — which read live SessionState, not this
+        // event stream — both still say waiting.
+        let mut s = PetGlobalState::default();
+        s.apply(&child_permission("r1"));
+        s.apply(&delegation_started("parent", "child"));
+        assert_eq!(compute_pet_state(&s), PetState::Waiting);
+
+        // Still bounded: resolving it clears the sprite as usual.
+        s.apply(&env(
+            "child",
+            AcpEvent::PermissionResolved {
+                request_id: "r1".into(),
+                option_id: None,
+                origin: None,
+            },
+        ));
+        assert_eq!(compute_pet_state(&s), PetState::Idle);
+    }
+
+    #[test]
+    fn delegation_started_still_scrubs_a_childs_prompting() {
+        // The other half of the same race is unchanged: a child's WORK must
+        // never make the pet look busy, since the panel excludes working
+        // sub-agents and the two must agree.
+        let mut s = PetGlobalState::default();
+        s.apply(&env(
+            "child",
+            AcpEvent::StatusChanged {
+                status: ConnectionStatus::Prompting,
+            },
+        ));
+        s.apply(&delegation_started("parent", "child"));
+        assert_eq!(compute_pet_state(&s), PetState::Idle);
+    }
+
+    #[test]
+    fn delegation_child_permission_clears_on_resolve() {
+        let mut s = PetGlobalState::default();
+        s.apply(&delegation_started("parent", "child"));
+        s.apply(&child_permission("r1"));
+        s.apply(&env(
+            "child",
+            AcpEvent::PermissionResolved {
+                request_id: "r1".into(),
+                option_id: None,
+                origin: None,
+            },
+        ));
+        assert_eq!(compute_pet_state(&s), PetState::Idle);
+    }
+
+    #[test]
+    fn delegation_child_permission_cannot_outlive_its_child() {
+        // Both bounds that keep a child from pinning the sprite on Waiting: the
+        // turn that raised the permission ending, and the connection dying
+        // without ever resolving it.
+        for terminal in [
+            AcpEvent::TurnComplete {
+                origin: Default::default(),
+                session_id: "s".into(),
+                stop_reason: "cancelled".into(),
+                agent_type: "codex".into(),
+            },
+            AcpEvent::StatusChanged {
+                status: ConnectionStatus::Disconnected,
+            },
+        ] {
+            let mut s = PetGlobalState::default();
+            s.apply(&delegation_started("parent", "child"));
+            s.apply(&child_permission("r1"));
+            assert_eq!(compute_pet_state(&s), PetState::Waiting);
+            s.apply(&env("child", terminal.clone()));
+            assert_eq!(
+                compute_pet_state(&s),
+                PetState::Idle,
+                "an unanswered child permission must not survive {terminal:?}"
+            );
+        }
+    }
+
     #[test]
     fn event_filter_accepts_only_pet_relevant_events() {
         // Pet-relevant variants — must pass the filter.
@@ -1061,17 +1333,22 @@ mod tests {
                 message: "x".into(),
                 agent_type: "claude_code".into(),
                 code: None,
+                details: None,
                 terminal: true,
             },
             AcpEvent::PermissionRequest {
                 request_id: "r1".into(),
                 tool_call: serde_json::json!({}),
                 options: vec![],
+                queued: 0,
             },
             AcpEvent::PermissionResolved {
                 request_id: "r1".into(),
+                option_id: None,
+                origin: None,
             },
             AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -1140,6 +1417,10 @@ mod tests {
         );
         assert_eq!(classify_turn_complete("unknown"), Some(PetState::Failed));
         assert_eq!(classify_turn_complete("empty"), Some(PetState::Failed));
+        assert_eq!(
+            classify_turn_complete("auth_required"),
+            Some(PetState::Failed)
+        );
         assert_eq!(classify_turn_complete("cancelled"), None);
         assert_eq!(classify_turn_complete("future_reason"), None);
     }
@@ -1284,6 +1565,7 @@ mod tests {
             1,
             "c1",
             AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -1315,6 +1597,7 @@ mod tests {
                 message: "boom".into(),
                 agent_type: "claude_code".into(),
                 code: None,
+                details: None,
                 terminal: true,
             },
         );
@@ -1369,6 +1652,7 @@ mod tests {
                     message: "boom".into(),
                     agent_type: "claude_code".into(),
                     code: None,
+                    details: None,
                     terminal: true,
                 },
             );
@@ -1456,6 +1740,7 @@ mod tests {
                 message: "boom".into(),
                 agent_type: "claude_code".into(),
                 code: None,
+                details: None,
                 terminal: true,
             },
         );

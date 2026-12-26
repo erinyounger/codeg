@@ -1,8 +1,8 @@
 "use client"
 
 import {
-  Fragment,
   type ReactElement,
+  type ReactNode,
   useCallback,
   useDeferredValue,
   useEffect,
@@ -20,12 +20,17 @@ import {
   ChevronsUpDown,
   CircleHelp,
   CloudCheck,
+  CloudDownload,
   CloudOff,
+  CloudSync,
+  CloudUpload,
   GitBranch,
   GitBranchPlus,
   GitCompare,
+  Globe,
   Hash,
   LocateFixed,
+  MoreHorizontal,
   RefreshCw,
   RotateCcw,
   Upload,
@@ -36,18 +41,12 @@ import {
   Commit,
   CommitContent,
   CommitCopyButton,
-  CommitFileAdditions,
-  CommitFileChanges,
-  CommitFileDeletions,
-  CommitFileIcon,
-  CommitFileInfo,
-  CommitFilePath,
   CommitFiles,
-  CommitFileStatus,
   CommitHeader,
 } from "@/components/ai-elements/commit"
 import { cn } from "@/lib/utils"
 import { parseDate } from "@/components/layout/git-log-timeline"
+import { CommitFileTreeRowContent } from "@/components/layout/commit-file-tree-row"
 import {
   FileTree,
   FileTreeFile,
@@ -68,6 +67,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import {
@@ -77,7 +83,6 @@ import {
 } from "@/components/ui/popover"
 import {
   Command,
-  CommandEmpty,
   CommandGroup,
   CommandInput,
   CommandItem,
@@ -86,12 +91,21 @@ import {
 import { Skeleton } from "@/components/ui/skeleton"
 import { AuxPanelNoFolderEmpty } from "@/components/layout/aux-panel-no-folder-empty"
 import { GitLogCommitMessage } from "@/components/layout/git-log-commit-message"
+import { GitLogBranchFilterList } from "@/components/layout/git-log-branch-filter-list"
+import { GIT_TOOLBAR_ICON_BUTTON_CLASS } from "@/components/layout/git-toolbar-controls"
+import { RemoteManageDialog } from "@/components/layout/remote-manage-dialog"
 import { subscribe } from "@/lib/platform"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useWorkspaceActions } from "@/contexts/workspace-context"
+import { useAuxTabShown } from "@/hooks/use-aux-tab-active"
 import { useWorkspaceStateStore } from "@/hooks/use-workspace-state-store"
 import { useIsMobile } from "@/hooks/use-mobile"
+import { useImeGuard } from "@/hooks/use-ime-guard"
+import {
+  useGitQuickActions,
+  type GitQuickActions,
+} from "@/hooks/use-git-quick-actions"
 import {
   getGitBranch,
   gitCommitBranches,
@@ -113,21 +127,18 @@ import type {
 import { toast } from "sonner"
 import { isNotAGitRepoError, toErrorMessage } from "@/lib/app-error"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import {
-  buildBranchTree,
-  buildRemoteBranchSections,
-  containsBranch,
-  expandedKeysForBranch,
-  localBranchItems,
-  type BranchTreeNode,
-} from "@/lib/branch-tree"
-import { useBranchTreeExpansion } from "@/hooks/use-branch-tree-expansion"
 
 // Commits load in pages of PAGE_SIZE via the backend `skip` offset; the next
 // page is fetched once the scroll comes within LOAD_MORE_PX of the estimated
 // end (VSCode/IDEA-style incremental history loading).
 const PAGE_SIZE = 100
 const LOAD_MORE_PX = 800
+const EMPTY_BRANCH_LIST: GitBranchList = {
+  local: [],
+  remote: [],
+  worktree_branches: [],
+  main_worktree_branch: null,
+}
 
 // Recently-filtered authors, persisted per folder (IDEA-style "recent users").
 // We deliberately do NOT scan the whole repo for authors (slow); the dropdown is
@@ -201,6 +212,13 @@ export function isLiveBranchSelection(
   return list.local.includes(branch) || list.remote.includes(branch)
 }
 
+export function coerceLiveBranchSelection(
+  branch: string | null,
+  list: GitBranchList
+): string | null {
+  return isLiveBranchSelection(branch, list) ? branch : HEAD_BRANCH_FILTER
+}
+
 // Reset always targets the CURRENT branch, so it is allowed from the
 // all-branches view, from the HEAD view (which *is* the current branch), or
 // while viewing the current branch by name — but not while viewing a different
@@ -218,37 +236,51 @@ export function canResetFromSelection(
 }
 
 // The last branch/author filter, persisted per folder path so the tab reopens on
-// the same view. `null` for either means the default (all branches / all
-// authors); when both are null the entry is dropped to keep storage tidy.
+// the same view. No entry defaults to the live HEAD view; a saved null branch
+// means the user explicitly chose All branches.
 const SELECTION_KEY_PREFIX = "codeg:gitlog:selection:"
+// Entries without this version predate the HEAD default. Their null branch was
+// the old default view (git log --all), not a choice — and it was only ever
+// saved next to an author filter, since a null/null entry was deleted — so it
+// opens on HEAD, the same as a folder with no entry.
+const SELECTION_STORAGE_VERSION = 2
 
 type GitLogSelection = { branch: string | null; author: string | null }
 
-function loadSelection(folderPath: string): GitLogSelection {
-  if (typeof window === "undefined") return { branch: null, author: null }
+export function loadSelection(folderPath: string): GitLogSelection {
+  if (typeof window === "undefined")
+    return { branch: HEAD_BRANCH_FILTER, author: null }
   try {
     const raw = window.localStorage.getItem(SELECTION_KEY_PREFIX + folderPath)
-    if (!raw) return { branch: null, author: null }
+    if (!raw) return { branch: HEAD_BRANCH_FILTER, author: null }
     const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { branch: HEAD_BRANCH_FILTER, author: null }
+    }
     return {
-      branch: typeof parsed?.branch === "string" ? parsed.branch : null,
-      author: typeof parsed?.author === "string" ? parsed.author : null,
+      branch:
+        typeof parsed.branch === "string" && parsed.branch.trim()
+          ? parsed.branch
+          : parsed.branch === null &&
+              parsed.version === SELECTION_STORAGE_VERSION
+            ? null
+            : HEAD_BRANCH_FILTER,
+      author: typeof parsed.author === "string" ? parsed.author : null,
     }
   } catch {
-    return { branch: null, author: null }
+    return { branch: HEAD_BRANCH_FILTER, author: null }
   }
 }
 
-function saveSelection(folderPath: string, selection: GitLogSelection): void {
+export function saveSelection(
+  folderPath: string,
+  selection: GitLogSelection
+): void {
   if (typeof window === "undefined") return
   try {
-    if (selection.branch == null && selection.author == null) {
-      window.localStorage.removeItem(SELECTION_KEY_PREFIX + folderPath)
-      return
-    }
     window.localStorage.setItem(
       SELECTION_KEY_PREFIX + folderPath,
-      JSON.stringify(selection)
+      JSON.stringify({ version: SELECTION_STORAGE_VERSION, ...selection })
     )
   } catch {
     // Best-effort — a failed persist just means the view won't be restored.
@@ -558,10 +590,15 @@ function CommitFilesTree({
   }, [treeNodes])
   const [expandedPaths, setExpandedPaths] =
     useState<Set<string>>(allDirectoryPaths)
-
-  useEffect(() => {
+  // A new file list re-expands every directory. Adjusted during render (React's
+  // "reset state on prop change" pattern) so the new tree never paints with
+  // the previous commit's expansion.
+  const [prevAllDirectoryPaths, setPrevAllDirectoryPaths] =
+    useState(allDirectoryPaths)
+  if (allDirectoryPaths !== prevAllDirectoryPaths) {
+    setPrevAllDirectoryPaths(allDirectoryPaths)
     setExpandedPaths(allDirectoryPaths)
-  }, [allDirectoryPaths])
+  }
 
   const canExpandAll = useMemo(() => {
     if (allDirectoryPaths.size === 0) return false
@@ -610,20 +647,14 @@ function CommitFilesTree({
             path={node.path}
             title={file.path}
           >
-            <>
-              <span className="size-4 shrink-0" />
-              <CommitFileInfo className="flex-1 min-w-0 gap-1.5">
-                <CommitFileStatus status={mapFileStatus(file.status)}>
-                  {file.status}
-                </CommitFileStatus>
-                <CommitFileIcon />
-                <CommitFilePath title={file.path}>{node.name}</CommitFilePath>
-              </CommitFileInfo>
-              <CommitFileChanges>
-                <CommitFileAdditions count={file.additions} />
-                <CommitFileDeletions count={file.deletions} />
-              </CommitFileChanges>
-            </>
+            <CommitFileTreeRowContent
+              path={file.path}
+              name={node.name}
+              status={file.status}
+              statusKind={mapFileStatus(file.status)}
+              additions={file.additions}
+              deletions={file.deletions}
+            />
           </FileTreeFile>
         </ContextMenuTrigger>
         <ContextMenuContent>
@@ -649,7 +680,7 @@ function CommitFilesTree({
   return (
     <div className="space-y-1">
       <div className="flex items-center justify-between gap-2">
-        <p className="text-[11px] text-muted-foreground">{t("filesTitle")}</p>
+        <p className="text-2xs text-muted-foreground">{t("filesTitle")}</p>
         <div className="flex items-center gap-1">
           <Button
             variant="ghost"
@@ -699,7 +730,7 @@ function BranchSelector({
 }: {
   branchList: GitBranchList
   currentBranch: string | null
-  // null = the default "all branches" view (git log --all);
+  // null = an explicit "all branches" choice (git log --all);
   // HEAD_BRANCH_FILTER = the dynamic "whatever branch I'm on" view.
   selectedBranch: string | null
   onBranchChange: (branch: string | null) => void
@@ -707,138 +738,12 @@ function BranchSelector({
   const t = useTranslations("Folder.gitLogTab.branchSelector")
   const [popoverOpen, setPopoverOpen] = useState(false)
 
-  // Tree mode (browse) when the search box is empty; flat list (cmdk filters)
-  // when the user types — cmdk unmounts filtered items, so collapsed branches
-  // would otherwise be unsearchable. Controlled query, cleared on every close.
-  const [query, setQuery] = useState("")
-  const [prevOpen, setPrevOpen] = useState(popoverOpen)
-  if (popoverOpen !== prevOpen) {
-    setPrevOpen(popoverOpen)
-    if (!popoverOpen) setQuery("")
-  }
-  const isSearching = query.trim().length > 0
-
-  const localNodes = useMemo(
-    () => buildBranchTree(localBranchItems(branchList.local), "local"),
-    [branchList.local]
-  )
-  const remoteSections = useMemo(
-    () => buildRemoteBranchSections(branchList.remote),
-    [branchList.remote]
-  )
-
-  // Auto-expand the prefix groups leading to the selected (or current) branch
-  // when the popover opens. Under the HEAD filter the selection is a sentinel,
-  // not a ref in the tree — seed with the branch it actually resolves to.
-  const seedKeys = useMemo(() => {
-    const target = isHeadFilter(selectedBranch)
-      ? currentBranch
-      : (selectedBranch ?? currentBranch)
-    if (!target) return []
-    if (containsBranch(localNodes, target)) {
-      return expandedKeysForBranch(localNodes, target)
-    }
-    for (const section of remoteSections) {
-      if (containsBranch(section.nodes, target)) {
-        const keys = expandedKeysForBranch(section.nodes, target)
-        if (section.key) keys.push(section.key)
-        return keys
-      }
-    }
-    return []
-  }, [selectedBranch, currentBranch, localNodes, remoteSections])
-
-  const { isExpanded, toggle } = useBranchTreeExpansion(popoverOpen, seedKeys)
-
   const handleSelect = (branch: string | null) => {
     setPopoverOpen(false)
     if (branch !== selectedBranch) onBranchChange(branch)
   }
 
   const headSelected = isHeadFilter(selectedBranch)
-
-  const indentStyle = (depth: number) => ({
-    paddingLeft: `${0.5 + depth * 0.75}rem`,
-  })
-
-  // Recursively render the prefix tree as cmdk items. Group headers toggle
-  // expansion (and never close the popover); leaves pick the branch to filter by
-  // (its full ref, so a remote like `origin/main` filters that remote).
-  const renderTreeItems = (
-    nodes: BranchTreeNode[],
-    depth: number
-  ): ReactElement[] =>
-    nodes.flatMap((node) => {
-      if (node.type === "group") {
-        const groupOpen = isExpanded(node.key)
-        const header = (
-          <CommandItem
-            key={node.key}
-            value={node.key}
-            aria-expanded={groupOpen}
-            onSelect={() => toggle(node.key)}
-            style={indentStyle(depth)}
-          >
-            <ChevronRight
-              className={cn(
-                "size-3 shrink-0 text-muted-foreground/70 transition-transform",
-                groupOpen && "rotate-90"
-              )}
-            />
-            <span className="min-w-0 flex-1 truncate">{node.label}</span>
-            <span className="shrink-0 text-xs text-muted-foreground/60">
-              {node.count}
-            </span>
-          </CommandItem>
-        )
-        return groupOpen
-          ? [header, ...renderTreeItems(node.children, depth + 1)]
-          : [header]
-      }
-      const isSelected = node.fullName === selectedBranch
-      return [
-        <CommandItem
-          key={node.key}
-          value={node.key}
-          title={node.fullName}
-          onSelect={() => handleSelect(node.fullName)}
-          style={indentStyle(depth)}
-        >
-          <GitBranch className="size-3.5 shrink-0" />
-          <span className="min-w-0 flex-1 truncate">{node.label}</span>
-          {node.fullName === currentBranch && (
-            <span className="shrink-0 text-[10px] text-muted-foreground">
-              {t("current")}
-            </span>
-          )}
-          {isSelected && <Check className="size-3.5 shrink-0" />}
-        </CommandItem>,
-      ]
-    })
-
-  const renderFlatItem = (fullName: string, scope: "local" | "remote") => {
-    const isSelected = fullName === selectedBranch
-    return (
-      // Prefix the cmdk value with the scope so an identically named local and
-      // remote ref (e.g. a local branch literally called `origin/x`) stay
-      // distinct rows; onSelect still filters by the raw ref.
-      <CommandItem
-        key={`${scope}-${fullName}`}
-        value={`${scope} ${fullName}`}
-        title={fullName}
-        onSelect={() => handleSelect(fullName)}
-      >
-        <GitBranch className="size-3.5 shrink-0" />
-        <span className="min-w-0 flex-1 truncate">{fullName}</span>
-        {fullName === currentBranch && (
-          <span className="shrink-0 text-[10px] text-muted-foreground">
-            {t("current")}
-          </span>
-        )}
-        {isSelected && <Check className="size-3.5 shrink-0" />}
-      </CommandItem>
-    )
-  }
 
   return (
     // The popover trigger and the clear (✕) button are siblings — never nested
@@ -848,17 +753,17 @@ function BranchSelector({
     // selector). -ml-1 pulls the wrapper's left rim out to the 8px guide so the
     // pill lines up with the expanded commit card's border (8px row inset); the
     // trigger's pl-1 then drops the branch glyph onto the 13px guide (8px + 1px
-    // card border + 4px), flush with each commit's leading push glyph. Default
-    // (no selection) shows just the "Branch" label; a ✕ appears once a branch is
-    // picked to clear back to the all-branches view.
-    <div className="-ml-1 flex min-w-0 shrink items-center rounded-full transition-colors hover:bg-foreground/10 has-data-[state=open]:bg-foreground/10">
+    // card border + 4px), flush with each commit's leading push glyph. The
+    // All branches view shows just the "Branch" label; a clear button appears
+    // for HEAD or a named branch to return to All branches.
+    <div className="-ml-1 flex min-w-0 shrink items-center rounded-4xl transition-colors hover:bg-foreground/10 has-data-[state=open]:bg-foreground/10">
       <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
         <PopoverTrigger asChild>
           <Button
             variant="ghost"
             size="sm"
             className={cn(
-              "h-8 max-w-[12rem] min-w-0 shrink justify-start gap-1.5 rounded-full pl-1 text-sm font-normal hover:bg-transparent aria-expanded:bg-transparent dark:hover:bg-transparent",
+              "h-8 max-w-[12rem] min-w-0 shrink justify-start gap-1.5 rounded-4xl pl-1 text-sm font-normal hover:bg-transparent aria-expanded:bg-transparent dark:hover:bg-transparent",
               // Selected: the trailing chevron is gone (replaced by the sibling
               // ✕ button), so drop the trailing padding to pr-0.5. The ✕ button's
               // own ~5px of internal padding then leaves a tight ~7px gap from the
@@ -903,87 +808,25 @@ function BranchSelector({
             )}
           </Button>
         </PopoverTrigger>
+        {/* `max-h-(--radix-popover-content-available-height)`: the list's own cap
+            is a rem (`MAX_LIST_HEIGHT_REM`), so at high zoom it outgrows the room
+            below the toolbar and the popup would run off the window. The list
+            inside is flex-shrinkable, so it gives way to this cap. */}
         <PopoverContent
           align="start"
           sideOffset={6}
-          className="w-72 overflow-hidden p-0"
+          className="max-h-(--radix-popover-content-available-height) w-72 overflow-hidden p-0"
         >
-          <Command className="rounded-2xl" shouldFilter={isSearching}>
-            <CommandInput
-              placeholder={t("searchBranch")}
-              aria-label={t("searchBranch")}
-              value={query}
-              onValueChange={setQuery}
-            />
-            <CommandList>
-              <CommandEmpty>{t("noBranches")}</CommandEmpty>
-              {/* Pinned above the branch groups: the dynamic "current branch"
-                  view. It filters by the literal `HEAD` ref, so it follows every
-                  checkout instead of pinning a name. The cmdk value carries both
-                  the sentinel and the branch it resolves to, so typing either
-                  still finds this row in search mode. */}
-              <CommandGroup>
-                <CommandItem
-                  value={`head HEAD ${currentBranch ?? ""}`}
-                  title={t("headHint")}
-                  onSelect={() => handleSelect(HEAD_BRANCH_FILTER)}
-                >
-                  <LocateFixed className="size-3.5 shrink-0" />
-                  <span className="min-w-0 flex-1 truncate">{t("head")}</span>
-                  {currentBranch && (
-                    <span className="min-w-0 shrink truncate text-[10px] text-muted-foreground">
-                      {currentBranch}
-                    </span>
-                  )}
-                  {headSelected && <Check className="size-3.5 shrink-0" />}
-                </CommandItem>
-              </CommandGroup>
-              {branchList.local.length > 0 && (
-                <CommandGroup heading={t("localBranches")}>
-                  {isSearching
-                    ? branchList.local.map((b) => renderFlatItem(b, "local"))
-                    : renderTreeItems(localNodes, 0)}
-                </CommandGroup>
-              )}
-              {branchList.remote.length > 0 && (
-                <CommandGroup heading={t("remoteBranches")}>
-                  {isSearching
-                    ? branchList.remote.map((b) => renderFlatItem(b, "remote"))
-                    : remoteSections.map((section) =>
-                        section.remoteName == null ? (
-                          <Fragment key="remote-single">
-                            {renderTreeItems(section.nodes, 0)}
-                          </Fragment>
-                        ) : (
-                          <Fragment key={section.key}>
-                            <CommandItem
-                              value={section.key}
-                              aria-expanded={isExpanded(section.key)}
-                              onSelect={() => toggle(section.key)}
-                              style={indentStyle(0)}
-                            >
-                              <ChevronRight
-                                className={cn(
-                                  "size-3 shrink-0 text-muted-foreground/70 transition-transform",
-                                  isExpanded(section.key) && "rotate-90"
-                                )}
-                              />
-                              <span className="min-w-0 flex-1 truncate">
-                                {section.remoteName}
-                              </span>
-                              <span className="shrink-0 text-xs text-muted-foreground/60">
-                                {section.count}
-                              </span>
-                            </CommandItem>
-                            {isExpanded(section.key) &&
-                              renderTreeItems(section.nodes, 1)}
-                          </Fragment>
-                        )
-                      )}
-                </CommandGroup>
-              )}
-            </CommandList>
-          </Command>
+          <GitLogBranchFilterList
+            branchList={branchList}
+            currentBranch={currentBranch}
+            selectedBranch={
+              isHeadFilter(selectedBranch) ? null : selectedBranch
+            }
+            headSelected={headSelected}
+            onSelectBranch={handleSelect}
+            onSelectHead={() => handleSelect(HEAD_BRANCH_FILTER)}
+          />
         </PopoverContent>
       </Popover>
       {selectedBranch && (
@@ -1002,38 +845,82 @@ function BranchSelector({
   )
 }
 
-function RefreshButton({
+// The header's git operations, worded exactly like the branch selector's — so
+// seeing a commit you're behind on is one click from updating, and a commit you
+// haven't shared is one click from pushing. Deliberately narrow: this is the
+// COMMITS tab, so it carries only the remote-facing operations (the working-tree
+// ones — commit, stash — belong to the changes tab's toolbar), the remote
+// bookkeeping the branch selector no longer offers, and — pinned at the top —
+// the plain reload of this very list.
+function GitActionsMenu({
+  actions,
+  disabled,
+  onManageRemotes,
   onRefresh,
   refreshing,
   className,
 }: {
+  actions: GitQuickActions
+  /** Whole menu is inert — see the `folderStale` call site. */
+  disabled: boolean
+  onManageRemotes: () => void
   onRefresh: () => void
   refreshing: boolean
   className?: string
 }) {
-  const t = useTranslations("Folder.gitLogTab.branchSelector")
+  const t = useTranslations("Folder.gitLogTab")
+  const tBranch = useTranslations("Folder.branchDropdown")
+  const tSelector = useTranslations("Folder.gitLogTab.branchSelector")
   return (
-    // Round hover circle, part of the header's one control system: same h-8
-    // height + rounded-full + foreground/10 hover as the branch/author pills
-    // (foreground/10 in both themes, overriding the ghost variant's muted
-    // default). -mr-1 pushes the circle's right rim out to the 8px guide so it
-    // lines up with the expanded commit card's border and mirrors the branch
-    // pill's left rim; size-8 (not a narrow w-6) keeps it a clean circle with the
-    // glyph centered.
-    <Button
-      variant="ghost"
-      size="icon"
-      className={cn(
-        "-mr-1 size-8 shrink-0 rounded-full text-muted-foreground hover:bg-foreground/10 hover:text-foreground dark:hover:bg-foreground/10",
-        className
-      )}
-      onClick={onRefresh}
-      disabled={refreshing}
-      title={t("refreshCommitHistory")}
-      aria-label={t("refreshCommitHistory")}
-    >
-      <RefreshCw className={cn("size-3.5", refreshing && "animate-spin")} />
-    </Button>
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        {/* The header's only icon button: same round hover circle as the changes
+            tab's, so both tabs read as one control system. */}
+        <Button
+          variant="ghost"
+          size="icon"
+          disabled={disabled}
+          className={cn(GIT_TOOLBAR_ICON_BUTTON_CLASS, className)}
+          title={t("moreActions")}
+          aria-label={t("moreActions")}
+        >
+          <MoreHorizontal className="size-3.5" />
+        </Button>
+      </DropdownMenuTrigger>
+      {/* Blocked like the branch selector's operation list: refresh | incoming |
+          outgoing | remote bookkeeping. Refresh leads because it's the one row
+          that touches nothing but this list. */}
+      <DropdownMenuContent align="end" className="w-56">
+        <DropdownMenuItem disabled={refreshing} onSelect={onRefresh}>
+          <RefreshCw className={cn(refreshing && "animate-spin")} />
+          {tSelector("refreshCommitHistory")}
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem disabled={actions.running} onSelect={actions.pull}>
+          <CloudDownload />
+          {tBranch("pullCode")}
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          disabled={actions.running}
+          onSelect={actions.fetchAll}
+        >
+          <CloudSync />
+          {tBranch("fetchRemoteBranches")}
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        {/* Wrapped, not passed bare: onSelect hands the handler an Event, which
+            openPushWindow would read as the branch to push. */}
+        <DropdownMenuItem onSelect={() => actions.openPushWindow()}>
+          <CloudUpload />
+          {tBranch("pushCode")}
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onSelect={onManageRemotes}>
+          <Globe />
+          {tBranch("manageRemotes")}
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }
 
@@ -1132,14 +1019,14 @@ function AuthorFilter({
     // control as one pill, mirroring the bottom status-bar branch selector.
     // pl-1 pr-2 matches the branch trigger so the user glyph sits the same 5px
     // inside its pill (13px guide), keeping both selectors' glyphs on one column.
-    <div className="flex min-w-0 shrink items-center rounded-full transition-colors hover:bg-foreground/10 has-data-[state=open]:bg-foreground/10">
+    <div className="flex min-w-0 shrink items-center rounded-4xl transition-colors hover:bg-foreground/10 has-data-[state=open]:bg-foreground/10">
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
           <Button
             variant="ghost"
             size="sm"
             className={cn(
-              "h-8 max-w-[9rem] min-w-0 shrink justify-start gap-1.5 rounded-full pl-1 text-sm font-normal hover:bg-transparent aria-expanded:bg-transparent dark:hover:bg-transparent",
+              "h-8 max-w-[9rem] min-w-0 shrink justify-start gap-1.5 rounded-4xl pl-1 text-sm font-normal hover:bg-transparent aria-expanded:bg-transparent dark:hover:bg-transparent",
               // Selected: chevron gone (replaced by the sibling ✕), so drop the
               // trailing padding to pr-0.5 — matches the branch trigger so the ✕
               // sits the same tight ~7px gap from the author name.
@@ -1231,7 +1118,7 @@ function AuthorFilter({
                         <span className="min-w-0 flex-1 truncate">
                           {meName}
                         </span>
-                        <span className="shrink-0 rounded-sm bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">
+                        <span className="shrink-0 rounded-sm bg-muted px-1 py-0.5 text-3xs text-muted-foreground">
                           {t("you")}
                         </span>
                         {selectedAuthor === meName && (
@@ -1313,8 +1200,6 @@ function LogHeader({
   currentBranch,
   selectedBranch,
   onBranchChange,
-  onRefresh,
-  refreshing,
   meName,
   recentAuthors,
   selectedAuthor,
@@ -1322,13 +1207,12 @@ function LogHeader({
   onAuthorChange,
   onRemoveRecent,
   isMobile,
+  actions,
 }: {
   branchList: GitBranchList
   currentBranch: string | null
   selectedBranch: string | null
   onBranchChange: (branch: string | null) => void
-  onRefresh: () => void
-  refreshing: boolean
   meName: string | null
   recentAuthors: string[]
   selectedAuthor: string | null
@@ -1336,10 +1220,18 @@ function LogHeader({
   onAuthorChange: (author: string | null) => void
   onRemoveRecent: (name: string) => void
   isMobile: boolean
+  /** The actions menu, at the row's end. */
+  actions: ReactNode
 }) {
+  // The FILTERS need refs to filter, the actions don't — so an empty branch list
+  // hides the two pills, not the whole header. A repo created by `git init` has
+  // no branch until its first commit (git_log returns an empty list rather than
+  // an error there, so this tab renders normally), and that is exactly when
+  // "manage remotes" matters most: adding the first remote before the first
+  // push. This menu is now its only home, so the header must survive a repo with
+  // no refs yet.
   const hasBranches =
     branchList.local.length > 0 || branchList.remote.length > 0
-  if (!hasBranches) return null
 
   return (
     <div
@@ -1351,31 +1243,34 @@ function LogHeader({
       )}
     >
       {/* Branch selector + author filter sit together at the leading edge; the
-          refresh button is pushed to the trailing edge with ml-auto. */}
-      <BranchSelector
-        branchList={branchList}
-        currentBranch={currentBranch}
-        selectedBranch={selectedBranch}
-        onBranchChange={onBranchChange}
-      />
-      <AuthorFilter
-        meName={meName}
-        recentAuthors={recentAuthors}
-        selectedAuthor={selectedAuthor}
-        folderPath={folderPath}
-        onAuthorChange={onAuthorChange}
-        onRemoveRecent={onRemoveRecent}
-      />
-      <RefreshButton
-        onRefresh={onRefresh}
-        refreshing={refreshing}
-        className="ml-auto"
-      />
+          actions menu — the header's only button, refresh included — is pushed
+          to the trailing rim with ml-auto (-mr-1 puts that rim on the header's
+          8px guide). */}
+      {hasBranches && (
+        <>
+          <BranchSelector
+            branchList={branchList}
+            currentBranch={currentBranch}
+            selectedBranch={selectedBranch}
+            onBranchChange={onBranchChange}
+          />
+          <AuthorFilter
+            meName={meName}
+            recentAuthors={recentAuthors}
+            selectedAuthor={selectedAuthor}
+            folderPath={folderPath}
+            onAuthorChange={onAuthorChange}
+            onRemoveRecent={onRemoveRecent}
+          />
+        </>
+      )}
+      {actions}
     </div>
   )
 }
 
 export function GitLogTab() {
+  const ime = useImeGuard()
   const t = useTranslations("Folder.gitLogTab")
   const tCommon = useTranslations("Folder.common")
   const isMobile = useIsMobile()
@@ -1410,15 +1305,23 @@ export function GitLogTab() {
   >({})
   const [branchesError, setBranchesError] = useState<Record<string, string>>({})
 
-  // Branch filter state
-  const [branchList, setBranchList] = useState<GitBranchList>({
-    local: [],
-    remote: [],
-    worktree_branches: [],
-  })
-  const [currentBranch, setCurrentBranch] = useState<string | null>(null)
-  // null = the default "all branches" view (git log --all); a name narrows to
-  // that branch.
+  // Branch metadata belongs to the path that produced it. Hide it immediately
+  // when the active folder changes, including while useDeferredValue still
+  // points at the previous folder and the new branch request is in flight.
+  const [branchMetadata, setBranchMetadata] = useState<{
+    path: string
+    list: GitBranchList
+    current: string | null
+  } | null>(null)
+  const visibleBranchMetadata =
+    !folderStale && branchMetadata?.path === folder?.path
+      ? branchMetadata
+      : null
+  const branchList = visibleBranchMetadata?.list ?? EMPTY_BRANCH_LIST
+  const currentBranch = visibleBranchMetadata?.current ?? null
+  const branchRefreshSeqRef = useRef(0)
+  // null = an explicit "all branches" choice (git log --all); HEAD follows
+  // the currently checked-out worktree branch.
   const [selectedBranch, setSelectedBranch] = useState<string | null>(null)
 
   // Author filter state (IDEA-style "User" filter). The dropdown is seeded from
@@ -1470,6 +1373,7 @@ export function GitLogTab() {
   const [resetTarget, setResetTarget] = useState<CommitResetTarget | null>(null)
   const [resetMode, setResetMode] = useState<GitResetMode>("mixed")
   const [resetting, setResetting] = useState(false)
+  const [manageRemotesOpen, setManageRemotesOpen] = useState(false)
 
   // ── Pagination (infinite scroll) ──────────────────────────────────────────
   // The log loads in PAGE_SIZE pages via the backend `skip` offset and appends
@@ -1517,16 +1421,18 @@ export function GitLogTab() {
   // pending request's finally still clears its loading flag (no latch).
   const filesGenRef = useRef(0)
 
-  // Close the create-branch / reset dialogs the instant the ACTIVE folder
-  // changes (keyed on the live id, not the deferred `folder`) so a dialog opened
-  // under the previous folder can't create-branch / reset against the new one
-  // after the deferred render settles. The branch/author selection is NOT reset
-  // here — it's restored per folder during render (see the selectionFolder
-  // adjustment above), which lands each folder's saved filter before its first
-  // fetch, so the previous folder's filter never leaks into the new query.
+  // Close the create-branch / reset / manage-remotes dialogs the instant the
+  // ACTIVE folder changes (keyed on the live id, not the deferred `folder`) so a
+  // dialog opened under the previous folder can't create-branch / reset / rewrite
+  // remotes against the new one after the deferred render settles. The
+  // branch/author selection is NOT reset here — it's restored per folder during
+  // render (see the selectionFolder adjustment above), which lands each folder's
+  // saved filter before its first fetch, so the previous folder's filter never
+  // leaks into the new query.
   useEffect(() => {
     setNewBranchTarget(null)
     setResetTarget(null)
+    setManageRemotesOpen(false)
   }, [activeFolder?.id])
 
   const pushStatusLabels = useMemo(
@@ -1608,31 +1514,45 @@ export function GitLogTab() {
   const refreshBranches = useCallback(async () => {
     const path = folder?.path
     if (!path) return
+    const seq = ++branchRefreshSeqRef.current
     try {
       const [allBranches, current] = await Promise.all([
         gitListAllBranches(path),
         getGitBranch(path),
       ])
-      // Ignore a response that resolved after a folder switch.
-      if (folderPathRef.current !== path) return
-      setBranchList(allBranches)
-      setCurrentBranch(current)
-      // A restored/selected branch may no longer exist (deleted since it was
-      // last used). Once we have this repo's authoritative branch list, drop it
-      // back to the all-branches view and forget it so we don't keep restoring a
-      // dead branch (which would make the first fetch error). The HEAD sentinel
-      // is exempt — it is never in the branch list yet always resolves (see
-      // isLiveBranchSelection). Read via refs so this callback stays keyed only
-      // on the folder path — else it'd recreate, and re-run its effect, on every
-      // filter change. Otherwise leave selectedBranch alone: the default is "all
-      // branches" (null) and an explicit pick is owned by the branch selector /
-      // restored per folder.
-      if (!isLiveBranchSelection(selectedBranchRef.current, allBranches)) {
-        setSelectedBranch(null)
-        saveSelection(path, { branch: null, author: selectedAuthorRef.current })
+      // A later refresh for this path, or a folder switch, supersedes this
+      // response. In particular, an old branch list must not invalidate a
+      // selection made against a newer list. Deliberately keyed on the
+      // deferred folder, not the live active one: the metadata is tagged with
+      // its path and stays hidden until the view catches up, while a quick
+      // A→B→A switch that never commits B leaves this callback — and so the
+      // effect that runs it — unchanged, so dropping A's response there would
+      // leave A without branches until the next git event.
+      if (
+        seq !== branchRefreshSeqRef.current ||
+        folderPathRef.current !== path
+      ) {
+        return
+      }
+      setBranchMetadata({ path, list: allBranches, current })
+      // A restored/selected branch may have been deleted. Fall back to the
+      // live HEAD filter, which remains valid after branch switches and in a
+      // detached checkout. Keep a deliberate All branches choice unchanged.
+      // Read via refs so this callback stays keyed only on the folder path.
+      const liveBranch = coerceLiveBranchSelection(
+        selectedBranchRef.current,
+        allBranches
+      )
+      if (liveBranch !== selectedBranchRef.current) {
+        setSelectedBranch(liveBranch)
+        saveSelection(path, {
+          branch: liveBranch,
+          author: selectedAuthorRef.current,
+        })
       }
     } catch {
-      // Silently ignore — branches dropdown won't appear
+      // Keep the last successful metadata for this path. The sequence above
+      // still invalidates older in-flight requests when the latest one fails.
     }
   }, [folder?.path])
 
@@ -1757,7 +1677,7 @@ export function GitLogTab() {
       fetchingRef.current = true
       setLoadingMore(false)
       try {
-        // selectedBranch === null → the default "all branches" view. Always
+        // selectedBranch === null → the explicit "all branches" view. Always
         // skip file stats (withFiles=false) for speed; a commit's files load
         // lazily on expand.
         const result = await gitLog(
@@ -1837,6 +1757,14 @@ export function GitLogTab() {
     void fetchLog({ inline: true })
     void refreshCurrentUser()
   }, [fetchLog, refreshCurrentUser])
+
+  // Coming on screen runs the actions menu's refresh: the body stays mounted
+  // behind other tabs, and a commit made in a terminal emits no git event.
+  // Not while a load is already running — which also skips the mount, whose
+  // own fetch is the fresh read — nor outside a repository.
+  useAuxTabShown("git_log", () => {
+    if (isGitRepo && !loading && !refreshing) handleRefresh()
+  })
 
   // Append the next page (older commits) via the backend `skip` offset. Reads
   // live length/flags from refs; a generation mismatch means a page-0 reload
@@ -1921,9 +1849,17 @@ export function GitLogTab() {
       await gitNewBranch(folder.path, name, newBranchTarget.fullHash)
       setNewBranchTarget(null)
       setNewBranchName("")
-      // Keep the "all branches" view; just refresh branch metadata (currentBranch
-      // drives reset gating). The all-branches commit set is unchanged.
+      // `checkout -b` also switched to the new branch: refresh branch metadata
+      // (currentBranch drives reset gating), and reload the HEAD view, which
+      // now starts at that commit. A branch at an existing commit leaves every
+      // other view's commits unchanged. The reload starts at once: the modal
+      // dialog has kept the filter as it was until now, so it can't overwrite
+      // a filter picked while the branch refresh is still pending.
+      const headViewReload = isHeadFilter(selectedBranch)
+        ? fetchLog({ inline: true })
+        : undefined
       await refreshBranches()
+      await headViewReload
       toast.success(t("toasts.createdAndSwitchedNewBranch"), {
         description: t("toasts.newBranchFromCommit", {
           name,
@@ -1939,10 +1875,12 @@ export function GitLogTab() {
     }
   }, [
     creatingBranch,
+    fetchLog,
     folder?.path,
     newBranchName,
     newBranchTarget,
     refreshBranches,
+    selectedBranch,
     t,
   ])
 
@@ -2102,6 +2040,20 @@ export function GitLogTab() {
   // leaking a zombie whose unlisten fn would land in an array the cleanup already
   // walked (that zombie would keep firing stale-filter refetches on later events).
   const folderId = folder?.id ?? null
+
+  // Header actions (pull / fetch / push / commit / stash) share the branch
+  // selector's machinery. `onCompleted` runs the same handler as the git event
+  // subscription below — branches AND log, since "fetch remote branches" exists
+  // precisely to surface refs the branch selector doesn't know yet. It can't
+  // rely on that subscription: `folder://git-branch-changed` is emitted through
+  // the Tauri bridge, so it never arrives in server/web mode. On desktop both
+  // fire; `fetchLog` supersedes by generation, so the extra pass is harmless.
+  const gitActions = useGitQuickActions({
+    folderId,
+    folderPath: folder?.path ?? null,
+    onCompleted: () => onGitEventRef.current(),
+  })
+
   useEffect(() => {
     if (folderId == null) return
     let cancelled = false
@@ -2140,6 +2092,42 @@ export function GitLogTab() {
     return <AuxPanelNoFolderEmpty />
   }
 
+  // The git operations menu, refresh included, at the end of the filter row.
+  // Inert while the deferred render is still on the previous folder.
+  const actionsMenu = (
+    <GitActionsMenu
+      actions={gitActions}
+      disabled={folderStale}
+      onManageRemotes={() => setManageRemotesOpen(true)}
+      onRefresh={handleRefresh}
+      refreshing={loading || refreshing}
+      className="-mr-1 ml-auto"
+    />
+  )
+
+  // The filter row — and so its actions menu — is live while the log loads as
+  // well, so the dialog that menu opens mounts alongside both. Saving rewrites
+  // the repo's remotes, which the log's push status is computed against, so it
+  // runs the same refresh as an incoming git event.
+  //
+  // Keyed by path so a folder switch REMOUNTS it: unlike the branch chip (one
+  // instance per conversation tile, pinned to that tile's folder) this tab
+  // follows the active folder, and the dialog holds its remote drafts in its own
+  // state. Merely closing it on a switch — which the effect above does — would
+  // leave repo A's drafts in a component whose `folderPath` is now B, and a
+  // reopen re-reads the list asynchronously, so a Save landing before that read
+  // resolves would delete/rewrite B's remotes from A's drafts. Remounting drops
+  // the drafts with the folder they belong to.
+  const remoteManageDialog = (
+    <RemoteManageDialog
+      key={folder.path}
+      open={manageRemotesOpen}
+      onOpenChange={setManageRemotesOpen}
+      folderPath={folder.path}
+      onSaved={() => onGitEventRef.current()}
+    />
+  )
+
   // `folderStale`: skeleton over the previous folder's commits while the deferred
   // render catches up to the switch (see the declaration above).
   if (loading || folderStale) {
@@ -2150,8 +2138,6 @@ export function GitLogTab() {
           currentBranch={currentBranch}
           selectedBranch={selectedBranch}
           onBranchChange={handleBranchChange}
-          onRefresh={handleRefresh}
-          refreshing={loading || refreshing}
           meName={meName}
           recentAuthors={recentAuthors}
           selectedAuthor={selectedAuthor}
@@ -2159,12 +2145,13 @@ export function GitLogTab() {
           onAuthorChange={handleAuthorChange}
           onRemoveRecent={handleRemoveRecent}
           isMobile={isMobile}
+          actions={actionsMenu}
         />
         <ScrollArea className="min-h-0 flex-1 px-3 py-3">
           <div className="space-y-4">
             {Array.from({ length: 6 }).map((_, i) => (
               <div key={i} className="flex gap-2.5">
-                <Skeleton className="size-6 shrink-0 rounded-full" />
+                <Skeleton className="size-6 shrink-0 rounded-4xl" />
                 <div className="flex-1 space-y-1.5">
                   <Skeleton className="h-3.5 w-3/4" />
                   <Skeleton className="h-2.5 w-1/2" />
@@ -2174,11 +2161,17 @@ export function GitLogTab() {
             ))}
           </div>
         </ScrollArea>
+        {/* The header (and its actions menu) is live while the log loads, so
+            its dialogs have to mount here too. */}
+        {gitActions.dialogs}
+        {remoteManageDialog}
       </div>
     )
   }
 
   if (!isGitRepo || notAGitRepo) {
+    // No actions menu here, as there is no filter row: nothing to pull,
+    // fetch or push in a folder that isn't a repository.
     return (
       <ScrollArea className="h-full px-3 py-3">
         <div className="flex flex-col items-center justify-center min-h-full gap-1 p-6 text-center">
@@ -2211,8 +2204,6 @@ export function GitLogTab() {
         currentBranch={currentBranch}
         selectedBranch={selectedBranch}
         onBranchChange={handleBranchChange}
-        onRefresh={handleRefresh}
-        refreshing={loading || refreshing}
         meName={meName}
         recentAuthors={recentAuthors}
         selectedAuthor={selectedAuthor}
@@ -2220,6 +2211,7 @@ export function GitLogTab() {
         onAuthorChange={handleAuthorChange}
         onRemoveRecent={handleRemoveRecent}
         isMobile={isMobile}
+        actions={actionsMenu}
       />
       {error ? (
         <ScrollArea className="min-h-0 flex-1 px-3 py-3">
@@ -2345,10 +2337,10 @@ export function GitLogTab() {
                                         (group = CommitHeader) instead of a hover
                                         background — widens the readable area.
                                         Single line: the subject. */}
-                                    <p className="truncate text-[13px] font-medium leading-snug text-foreground/70 transition-colors group-hover:text-foreground group-data-[state=open]:text-foreground">
+                                    <p className="truncate text-[0.8125rem] font-medium leading-snug text-foreground/70 transition-colors group-hover:text-foreground group-data-[state=open]:text-foreground">
                                       {entry.message}
                                     </p>
-                                    <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+                                    <div className="flex min-w-0 items-center gap-1.5 text-2xs text-muted-foreground">
                                       <span className="min-w-0 truncate">
                                         {entry.author}
                                       </span>
@@ -2371,7 +2363,7 @@ export function GitLogTab() {
                                           background. ms-auto (not ml-auto) so it
                                           stays on the trailing edge under RTL. */}
                                       <span
-                                        className="ms-auto flex shrink-0 items-center gap-0.5 font-mono text-[10px] text-primary/80"
+                                        className="ms-auto flex shrink-0 items-center gap-0.5 font-mono text-3xs text-primary/80"
                                         title={entry.full_hash}
                                       >
                                         <Hash
@@ -2445,7 +2437,7 @@ export function GitLogTab() {
                                         supply their own. */}
                                     {isFilesLoading && !commitFiles ? (
                                       <div className="space-y-1">
-                                        <p className="text-[11px] text-muted-foreground">
+                                        <p className="text-2xs text-muted-foreground">
                                           {t("filesTitle")}
                                         </p>
                                         <p className="text-xs text-muted-foreground">
@@ -2454,7 +2446,7 @@ export function GitLogTab() {
                                       </div>
                                     ) : filesLoadError ? (
                                       <div className="space-y-1">
-                                        <p className="text-[11px] text-muted-foreground">
+                                        <p className="text-2xs text-muted-foreground">
                                           {t("filesTitle")}
                                         </p>
                                         <p className="text-xs text-destructive">
@@ -2472,7 +2464,7 @@ export function GitLogTab() {
                                       />
                                     ) : (
                                       <div className="space-y-1">
-                                        <p className="text-[11px] text-muted-foreground">
+                                        <p className="text-2xs text-muted-foreground">
                                           {t("filesTitle")}
                                         </p>
                                         <p className="text-xs text-muted-foreground">
@@ -2481,7 +2473,7 @@ export function GitLogTab() {
                                       </div>
                                     )}
                                     <div className="pt-3 space-y-1">
-                                      <p className="text-[11px] text-muted-foreground">
+                                      <p className="text-2xs text-muted-foreground">
                                         {t("branchesTitle")}
                                       </p>
                                       {isBranchLoading ? (
@@ -2498,7 +2490,7 @@ export function GitLogTab() {
                                           {commitBranches.map((branch) => (
                                             <span
                                               key={`${commitKey}-${branch}`}
-                                              className="rounded-md border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground"
+                                              className="rounded-md border border-border px-1.5 py-0.5 text-3xs text-muted-foreground"
                                               title={branch}
                                             >
                                               {branch}
@@ -2642,14 +2634,9 @@ export function GitLogTab() {
             placeholder={t("dialogs.branchNamePlaceholder")}
             value={newBranchName}
             onChange={(event) => setNewBranchName(event.target.value)}
+            {...ime.props}
             onKeyDown={(event) => {
-              if (
-                event.nativeEvent.isComposing ||
-                event.key === "Process" ||
-                event.key !== "Enter"
-              ) {
-                return
-              }
+              if (ime.isComposing(event) || event.key !== "Enter") return
               void handleCreateBranchFromCommit()
             }}
             autoFocus
@@ -2773,6 +2760,9 @@ export function GitLogTab() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {gitActions.dialogs}
+      {remoteManageDialog}
     </div>
   )
 }

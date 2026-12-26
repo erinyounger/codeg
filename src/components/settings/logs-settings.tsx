@@ -53,7 +53,7 @@ import type {
   SpanInfo,
   TargetDirective,
 } from "@/lib/types"
-import { applyLogBatch } from "./log-buffer"
+import { applyLogBatch, PendingLogBatch } from "./log-buffer"
 
 // Capture levels offered in the level dropdown (controls what the backend
 // records). `off` disables capture entirely.
@@ -206,7 +206,10 @@ const LogRow = memo(function LogRow({
 
   return (
     <div className="border-b border-border/40 hover:bg-muted/40">
-      <div className="flex gap-2 px-2 py-1">
+      {/* Narrower than `sm` (a phone) the time, level and target are one
+          line over the message, which keeps the full width under them;
+          beside them it would be a column a few characters wide. */}
+      <div className="flex gap-2 px-2 py-1 max-sm:flex-wrap max-sm:gap-y-0">
         {hasDetail ? (
           <button
             type="button"
@@ -235,18 +238,18 @@ const LogRow = memo(function LogRow({
           {record.level}
         </span>
         <span
-          className="shrink-0 truncate text-muted-foreground/80"
+          className="shrink-0 truncate text-muted-foreground/80 max-sm:min-w-0 max-sm:flex-1"
           style={{ maxWidth: "12rem" }}
           title={record.target}
         >
           {record.target}
         </span>
-        <span className="whitespace-pre-wrap break-all text-foreground/90">
+        <span className="whitespace-pre-wrap break-all text-foreground/90 max-sm:basis-full max-sm:pl-5">
           {record.message}
         </span>
       </div>
       {expanded && hasDetail && (
-        <div className="space-y-1 px-2 pb-2 pl-7 text-[10px] text-muted-foreground">
+        <div className="space-y-1 px-2 pb-2 pl-7 text-3xs text-muted-foreground">
           {record.spans.length > 0 && (
             <div className="break-all">
               <span className="text-muted-foreground/60">spans: </span>
@@ -299,10 +302,6 @@ export function LogsSettings() {
   // A search that merely filters every row out leaves `records` intact, so it
   // does NOT re-arm and a scrolled-up reader keeps their place.
   const didInitialScrollRef = useRef(false)
-  // Live-tail ingestion buffer, flushed once per animation frame.
-  const pendingRef = useRef<LogRecord[]>([])
-  const rafRef = useRef<number | null>(null)
-
   // Authoritative {level, targets}, updated synchronously by every save handler
   // so a queued write always reads the freshest combined state — a level save
   // and a target save can't clobber each other's field (the API persists the
@@ -385,6 +384,7 @@ export function LogsSettings() {
   }, [desktop])
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- initial settings and log fetch
     loadInitial().catch((err) => {
       console.error("[LogsSettings] initial load failed:", err)
     })
@@ -411,26 +411,26 @@ export function LogsSettings() {
 
   // Live tail: coalesce incoming records via requestAnimationFrame so a burst of
   // events becomes one state update instead of one setState per record. The
-  // monotonic-seq de-dup and the display cap are applied once per flush in
-  // applyLogBatch.
+  // pending records are capped even when the next frame is delayed.
   useEffect(() => {
     if (!liveTail) return
     let disposed = false
     let unlisten: (() => void) | undefined
+    let frame: number | null = null
+    const pending = new PendingLogBatch(DISPLAY_LIMIT)
 
     const flush = () => {
-      rafRef.current = null
-      const batch = pendingRef.current
+      frame = null
+      const batch = pending.drain()
       if (batch.length === 0) return
-      pendingRef.current = []
       setRecords((prev) => applyLogBatch(prev, batch, DISPLAY_LIMIT))
     }
 
     void (async () => {
       const dispose = await subscribeLogAppended((record) => {
-        pendingRef.current.push(record)
-        if (rafRef.current == null) {
-          rafRef.current = requestAnimationFrame(flush)
+        if (disposed || !pending.append(record)) return
+        if (frame == null) {
+          frame = requestAnimationFrame(flush)
         }
       })
       if (disposed) dispose()
@@ -440,11 +440,8 @@ export function LogsSettings() {
     return () => {
       disposed = true
       unlisten?.()
-      if (rafRef.current != null) {
-        cancelAnimationFrame(rafRef.current)
-        rafRef.current = null
-      }
-      pendingRef.current = []
+      if (frame != null) cancelAnimationFrame(frame)
+      pending.clear()
     }
   }, [liveTail])
 
@@ -705,9 +702,7 @@ export function LogsSettings() {
             )}
           </div>
           {envLocked && (
-            <p className="text-[11px] text-amber-500">
-              {t("captureEnvLocked")}
-            </p>
+            <p className="text-2xs text-amber-500">{t("captureEnvLocked")}</p>
           )}
 
           {/* Per-module overrides */}
@@ -715,7 +710,7 @@ export function LogsSettings() {
             <div className="flex items-center justify-between gap-2">
               <div className="space-y-0.5">
                 <h3 className="text-xs font-semibold">{t("targetsTitle")}</h3>
-                <p className="text-[11px] leading-4 text-muted-foreground">
+                <p className="text-2xs leading-4 text-muted-foreground">
                   {t("targetsDescription")}
                 </p>
               </div>
@@ -735,7 +730,10 @@ export function LogsSettings() {
                   const trimmed = row.target.trim()
                   const invalid = trimmed !== "" && !TARGET_RE.test(trimmed)
                   return (
-                    <div key={i} className="flex items-center gap-2">
+                    <div
+                      key={i}
+                      className="flex items-center gap-2 max-sm:flex-wrap"
+                    >
                       <Input
                         value={row.target}
                         onChange={(e) =>
@@ -745,7 +743,7 @@ export function LogsSettings() {
                         placeholder="codeg_lib::acp"
                         list="codeg-log-targets"
                         disabled={envLocked}
-                        className={`h-8 flex-1 text-xs ${
+                        className={`h-8 flex-1 text-xs max-sm:basis-full ${
                           invalid ? "border-red-500/60" : ""
                         }`}
                       />
@@ -756,7 +754,7 @@ export function LogsSettings() {
                         }
                         disabled={envLocked}
                       >
-                        <SelectTrigger className="h-8 w-28 text-xs">
+                        <SelectTrigger className="h-8 w-28 text-xs max-sm:flex-1">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -872,7 +870,7 @@ export function LogsSettings() {
                 ))}
               </SelectContent>
             </Select>
-            <span className="text-[11px] text-muted-foreground">
+            <span className="text-2xs text-muted-foreground">
               {t("shownCount", {
                 shown: visible.length,
                 total: records.length,
@@ -880,7 +878,9 @@ export function LogsSettings() {
             </span>
           </div>
 
-          <div className="h-[480px] rounded-md border bg-background/50 font-mono text-[11px] leading-5">
+          {/* A phone has no 30rem to spare under the filters: most of its
+              screen, still leaving the page around it reachable. */}
+          <div className="h-[30rem] rounded-md border bg-background/50 font-mono text-2xs leading-5 max-sm:h-[60dvh]">
             {visible.length === 0 ? (
               <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
                 {t("empty")}
@@ -918,7 +918,7 @@ export function LogsSettings() {
               </p>
             </div>
             {logFiles.length === 0 ? (
-              <p className="text-[11px] text-muted-foreground">
+              <p className="text-2xs text-muted-foreground">
                 {t("filesEmpty")}
               </p>
             ) : (
@@ -932,7 +932,7 @@ export function LogsSettings() {
                       {file.name}
                     </span>
                     <div className="flex shrink-0 items-center gap-3">
-                      <span className="text-[11px] text-muted-foreground">
+                      <span className="text-2xs text-muted-foreground">
                         {formatBytes(file.size_bytes)}
                       </span>
                       <Button

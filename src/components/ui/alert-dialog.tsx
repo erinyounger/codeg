@@ -5,6 +5,8 @@ import { AlertDialog as AlertDialogPrimitive } from "radix-ui"
 
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
+import { acquireNativeSurfaceOcclusionFor } from "@/lib/browser/native-surface-occlusion"
+import { attachRef } from "@/lib/attach-ref"
 
 function AlertDialog({
   ...props
@@ -47,15 +49,30 @@ function AlertDialogOverlay({
 function AlertDialogContent({
   className,
   size = "default",
+  ref,
   ...props
 }: React.ComponentProps<typeof AlertDialogPrimitive.Content> & {
   size?: "default" | "sm"
 }) {
+  // Occlusion lease for the built-in browser, held while the content's DOM
+  // exists (see dialog.tsx).
+  const contentRef = React.useCallback(
+    (node: HTMLDivElement | null) => {
+      const detach = attachRef(ref, node)
+      const release = acquireNativeSurfaceOcclusionFor("alert-dialog", true)
+      return () => {
+        release()
+        detach()
+      }
+    },
+    [ref]
+  )
   return (
     <AlertDialogPortal>
       <AlertDialogOverlay />
       <div className="pointer-events-none fixed inset-0 z-50 grid place-items-center p-4">
         <AlertDialogPrimitive.Content
+          ref={contentRef}
           data-slot="alert-dialog-content"
           data-size={size}
           className={cn(
@@ -109,7 +126,7 @@ function AlertDialogMedia({
     <div
       data-slot="alert-dialog-media"
       className={cn(
-        "bg-muted mb-2 inline-flex size-16 items-center justify-center rounded-full sm:group-data-[size=default]/alert-dialog-content:row-span-2 *:[svg:not([class*='size-'])]:size-8",
+        "bg-muted mb-2 inline-flex size-16 items-center justify-center rounded-[calc(var(--radius)*3.2)] sm:group-data-[size=default]/alert-dialog-content:row-span-2 *:[svg:not([class*='size-'])]:size-8",
         className
       )}
       {...props}

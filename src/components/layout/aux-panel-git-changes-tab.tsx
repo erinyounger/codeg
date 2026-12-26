@@ -5,45 +5,80 @@ import {
   useCallback,
   useDeferredValue,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react"
-import { ChevronsDownUp, ChevronsUpDown, GitBranch } from "lucide-react"
+import {
+  Archive,
+  ArchiveRestore,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  CloudDownload,
+  CloudSync,
+  CloudUpload,
+  Folder,
+  FolderPen,
+  GitBranch,
+  GitCommitHorizontal,
+  Loader2,
+  MoreHorizontal,
+  PlusCircle,
+  RefreshCw,
+  Settings2,
+  Undo2,
+  X,
+} from "lucide-react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
-import {
-  CommitFileAdditions,
-  CommitFileChanges,
-  CommitFileDeletions,
-  CommitFileIcon,
-  CommitFileInfo,
-  CommitFilePath,
-  CommitFileStatus,
-} from "@/components/ai-elements/commit"
 import {
   FileTree,
   FileTreeFile,
   FileTreeFolder,
+  fileTreeRowIndentStyle,
+  useFileTreeDepth,
 } from "@/components/ai-elements/file-tree"
+import { CommitFileTreeRowContent } from "@/components/layout/commit-file-tree-row"
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
+import { Textarea } from "@/components/ui/textarea"
 import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useTabStore } from "@/contexts/tab-context"
 import { useWorkspaceActions } from "@/contexts/workspace-context"
+import { useAuxTabShown } from "@/hooks/use-aux-tab-active"
 import { useWorkspaceStateStore } from "@/hooks/use-workspace-state-store"
+import { useGitQuickActions } from "@/hooks/use-git-quick-actions"
+import { useImeGuard } from "@/hooks/use-ime-guard"
+import {
+  sameFiles,
+  useCommitMessageGeneration,
+} from "@/hooks/use-commit-message-generation"
+import { AuxPanelEmptyState } from "@/components/layout/aux-panel-empty-state"
 import { AuxPanelNoFolderEmpty } from "@/components/layout/aux-panel-no-folder-empty"
+import { CommitMessageGenerateButton } from "@/components/layout/commit-message-generate-button"
+import { CommitMessageSettingsDialog } from "@/components/layout/commit-message-settings-dialog"
+import { CommitUntrackedFilesDialog } from "@/components/layout/commit-untracked-files-dialog"
+import { GIT_TOOLBAR_ICON_BUTTON_CLASS } from "@/components/layout/git-toolbar-controls"
 import { WorkspaceDegradedBanner } from "@/components/layout/workspace-degraded-banner"
 import {
   deleteFileTreeEntry,
   gitAddFiles,
+  gitCommit,
   gitRollbackFile,
   gitStatus,
   openCommitWindow,
@@ -427,16 +462,27 @@ function ChangeTreeOverflowRow({
   label: string
   onReveal: () => void
 }) {
+  // Indented to its sibling rows' depth (rows indent themselves; the folder's
+  // children wrapper adds no inset), so its text starts in their leading
+  // column — under a folder's chevron or a file's icon.
+  const depth = useFileTreeDepth()
   return (
     <button
       type="button"
       onClick={onReveal}
-      className="flex w-full min-w-full items-center gap-1 rounded px-2 py-1 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
+      className="flex w-full min-w-full items-center gap-1 rounded py-1 pr-2 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
+      style={fileTreeRowIndentStyle(depth)}
     >
-      <span className="size-4 shrink-0" />
       <span className="truncate">{label}</span>
     </button>
   )
+}
+
+// The first few paths, for a tooltip or a toast.
+function listPaths(paths: string[], max: number, separator: string): string {
+  const shown = paths.slice(0, max)
+  if (paths.length > max) shown.push("…")
+  return shown.join(separator)
 }
 
 function isUntrackedStatus(status: string): boolean {
@@ -458,9 +504,14 @@ function canOpenFile(status: string): boolean {
 }
 
 export function GitChangesTab() {
+  const ime = useImeGuard()
   const t = useTranslations("Folder.gitChangesTab")
   const tCommon = useTranslations("Folder.common")
   const tFileTree = useTranslations("Folder.fileTreeTab")
+  // The toolbar's git operations reuse the branch selector's wording verbatim —
+  // same actions, so the same labels.
+  const tBranch = useTranslations("Folder.branchDropdown")
+  const tGenerate = useTranslations("CommitMessageGeneration")
   // Defer the folder so a cross-folder conversation-tab switch commits first and
   // this tab's heavy rebuild (buildChangeFileTree + auto-expand + up to
   // MAX_VISIBLE_ROWS ContextMenu rows) runs in a non-blocking transition a frame
@@ -511,6 +562,8 @@ export function GitChangesTab() {
   const [directoryGitError, setDirectoryGitError] = useState<string | null>(
     null
   )
+  const [commitMessage, setCommitMessage] = useState("")
+  const [committing, setCommitting] = useState(false)
 
   const hasHydratedTrackedPaths = useRef(false)
   const hasHydratedUntrackedPaths = useRef(false)
@@ -530,6 +583,12 @@ export function GitChangesTab() {
     return activeTab.id
   }, [activeTabId, tabs])
   const canAttachToSession = Boolean(activeSessionTabId && folder?.path)
+  // Who writes a generated commit message when its settings name no agent:
+  // the agent of the session in front of the user.
+  const activeAgentType = useMemo(() => {
+    const activeTab = tabs.find((tab) => tab.id === activeTabId)
+    return activeTab?.kind === "conversation" ? activeTab.agentType : null
+  }, [activeTabId, tabs])
 
   const changes = useMemo<WorkingTreeChange[]>(() => {
     return [...workspaceState.git]
@@ -550,6 +609,16 @@ export function GitChangesTab() {
   )
   const error =
     workspaceState.health === "degraded" ? workspaceState.error : null
+
+  // Coming on screen runs the actions menu's refresh: the body stays mounted
+  // behind other tabs, and changes the watcher misses would otherwise wait for
+  // a manual refresh. Not while the store's stream is still starting — that
+  // start loads a fresh snapshot itself.
+  useAuxTabShown("changes", () => {
+    void workspaceState.requestResync("git_action:tab_shown", {
+      ifStarted: true,
+    })
+  })
 
   const trackedChanges = useMemo(
     () => changes.filter((change) => !isUntrackedStatus(change.status)),
@@ -731,6 +800,201 @@ export function GitChangesTab() {
       })
     })
   }, [folder, t])
+
+  // Pull / fetch / push / stash for the toolbar's "more" menu, sharing the
+  // branch selector's task tracking, credential retry and conflict dialog.
+  // A pull or stash rewrites the working tree, so resync the change list
+  // directly instead of waiting on the file watcher (and, in server mode, on a
+  // `folder://git-branch-changed` that is never delivered — it goes out over
+  // the Tauri bridge only).
+  const gitActions = useGitQuickActions({
+    folderId: folder?.id ?? null,
+    folderPath: folder?.path ?? null,
+    onCompleted: () => {
+      void workspaceState.requestResync("git_action:quick_action")
+    },
+  })
+
+  // Quick commit takes every TRACKED change, plus the untracked files the user
+  // kept checked when the ✨ asked — an untracked file is never staged without
+  // being shown, so an unignored build directory can't ride along unseen.
+  const trackedPaths = useMemo(
+    () => trackedChanges.map((change) => change.path),
+    [trackedChanges]
+  )
+  const untrackedPaths = useMemo(
+    () => untrackedChanges.map((change) => change.path),
+    [untrackedChanges]
+  )
+  // The untracked files on offer while the ✨'s dialog is open.
+  const [untrackedOffer, setUntrackedOffer] = useState<string[] | null>(null)
+  // Checked there: they wait to be committed with the message.
+  const [includedUntracked, setIncludedUntracked] = useState<string[]>([])
+  // Left unchecked there: they start unchecked the next time it asks.
+  const [excludedUntracked, setExcludedUntracked] = useState<
+    ReadonlySet<string>
+  >(() => new Set())
+  const commitPaths = useMemo(() => {
+    if (includedUntracked.length === 0) return trackedPaths
+    // One deleted since drops out; one staged since is a tracked change now.
+    const untracked = new Set(untrackedPaths)
+    return [
+      ...trackedPaths,
+      ...includedUntracked.filter((path) => untracked.has(path)),
+    ]
+  }, [includedUntracked, trackedPaths, untrackedPaths])
+  const includedUntrackedCount = commitPaths.length - trackedPaths.length
+  // The latest list, for a commit that follows a generation on its own.
+  const commitPathsRef = useRef(commitPaths)
+  commitPathsRef.current = commitPaths
+  const generation = useCommitMessageGeneration({
+    path: folder?.path ?? null,
+    folderId: folder?.id ?? null,
+  })
+  const {
+    generate: generateCommitMessage,
+    stop: stopGeneration,
+    generating,
+  } = generation
+  const canQuickCommit =
+    commitMessage.trim().length > 0 &&
+    commitPaths.length > 0 &&
+    !committing &&
+    !generating
+  // The same files Enter would commit, so the message describes the commit.
+  const generateDisabledReason = committing
+    ? tGenerate("busyCommitting")
+    : trackedPaths.length === 0 && untrackedPaths.length === 0
+      ? tGenerate("noChanges")
+      : null
+
+  // The box grows with its message. `field-sizing: content` does it where the
+  // engine has it; elsewhere (older WebKitGTK) it is measured here.
+  // Nothing to commit: the body is the empty-state page and the toolbar loses
+  // its message box (see the render below).
+  const hasChanges = trackedChanges.length > 0 || untrackedChanges.length > 0
+  const commitBoxRef = useRef<HTMLTextAreaElement>(null)
+  useLayoutEffect(() => {
+    const box = commitBoxRef.current
+    if (!box) return
+    if (typeof CSS !== "undefined" && CSS.supports?.("field-sizing", "content"))
+      return
+    box.style.height = "auto"
+    box.style.height = `${box.scrollHeight}px`
+    // `hasChanges`: the box is mounted afresh when changes come back, holding
+    // whatever message was typed before the tree went clean.
+  }, [commitMessage, hasChanges])
+
+  const commitFiles = useCallback(
+    async (rawMessage: string, files: string[]) => {
+      const message = rawMessage.trim()
+      if (!folder || !message || files.length === 0) return
+
+      setCommitting(true)
+      try {
+        const result = await gitCommit(folder.path, message, files, folder.id)
+        setCommitMessage("")
+        // The next commit is asked about its untracked files afresh.
+        setIncludedUntracked([])
+        setExcludedUntracked(new Set())
+        // `git_commit_core` also broadcasts `folder://git-commit-succeeded`,
+        // and every mounted BranchDropdown (one per conversation tile) toasts
+        // on it. Keying all of them to the same folder-scoped id makes sonner
+        // UPDATE one toast instead of stacking N — while still guaranteeing
+        // feedback here when no tile is mounted at all (e.g. the Automations
+        // route).
+        toast.success(tBranch("toasts.commitCodeCompleted"), {
+          id: `git-commit-succeeded:${folder.id}`,
+          description: tBranch("toasts.committedFiles", {
+            count: result.committed_files,
+          }),
+        })
+        await workspaceState.requestResync("git_action:commit")
+      } catch (error) {
+        toast.error(t("toasts.commitFailed"), {
+          description: toErrorMessage(error),
+        })
+      } finally {
+        setCommitting(false)
+      }
+    },
+    [folder, t, tBranch, workspaceState]
+  )
+  const handleQuickCommit = useCallback(async () => {
+    if (committing) return
+    await commitFiles(commitMessage, commitPaths)
+  }, [commitFiles, commitMessage, commitPaths, committing])
+
+  const generateFor = useCallback(
+    async (files: string[]) => {
+      const generated = await generateCommitMessage({
+        files,
+        draft: commitMessage,
+        fallbackAgent: activeAgentType,
+      })
+      if (generated === null) return
+      setCommitMessage(generated.message)
+      if (!generated.autoCommit) return
+      // Only ever the files the message was written for: if the changes moved
+      // meanwhile, the message waits in the box for the user to check.
+      if (!sameFiles(files, commitPathsRef.current)) {
+        toast.info(tGenerate("toasts.autoCommitSkipped"))
+        return
+      }
+      await commitFiles(generated.message, files)
+    },
+    [
+      activeAgentType,
+      commitFiles,
+      commitMessage,
+      generateCommitMessage,
+      tGenerate,
+    ]
+  )
+  const handleGenerate = useCallback(() => {
+    // Untracked files are offered first: the message describes, and the
+    // commit takes, only the ones kept checked.
+    if (untrackedPaths.length > 0) {
+      setUntrackedOffer(untrackedPaths)
+      return
+    }
+    void generateFor(trackedPaths)
+  }, [generateFor, trackedPaths, untrackedPaths])
+  const handleUntrackedPicked = useCallback(
+    (picked: string[]) => {
+      const offered = untrackedOffer ?? []
+      const offeredSet = new Set(offered)
+      const pickedSet = new Set(picked)
+      setExcludedUntracked((prev) => {
+        // Still left out when off the list this time (ignored for a while).
+        const next = new Set([...prev].filter((path) => !offeredSet.has(path)))
+        for (const path of offered) if (!pickedSet.has(path)) next.add(path)
+        return next
+      })
+      setUntrackedOffer(null)
+      // Left unchecked but staged since (by an agent, say): the commit takes
+      // everything staged, so it goes along all the same — and is said to.
+      const tracked = new Set(trackedPaths)
+      const stagedMeanwhile = offered.filter(
+        (path) => !pickedSet.has(path) && tracked.has(path)
+      )
+      if (stagedMeanwhile.length > 0) {
+        toast.info(tGenerate("untracked.stagedMeanwhile"), {
+          description: listPaths(stagedMeanwhile, 5, ", "),
+        })
+      }
+      // Not one deleted while the dialog was open: `git add` would fail on it.
+      const untracked = new Set(untrackedPaths)
+      const included = picked.filter((path) => untracked.has(path))
+      setIncludedUntracked(included)
+      void generateFor([...trackedPaths, ...included])
+    },
+    [generateFor, tGenerate, trackedPaths, untrackedOffer, untrackedPaths]
+  )
+  const handleDropIncludedUntracked = useCallback(() => {
+    setExcludedUntracked((prev) => new Set([...prev, ...includedUntracked]))
+    setIncludedUntracked([])
+  }, [includedUntracked])
   const handleAttachToSession = useCallback(
     (relativePath: string) => {
       if (!activeSessionTabId || !folder?.path) return
@@ -990,13 +1254,24 @@ export function GitChangesTab() {
   // Close in-panel dialogs the instant the ACTIVE folder changes (keyed on the
   // live id, not the deferred `folder?.path`) so a dialog opened under the
   // previous folder can't act (delete / rollback / batch) against the new one
-  // after the deferred render settles and the dialog re-mounts.
+  // after the deferred render settles and the dialog re-mounts. The draft commit
+  // message is dropped for the same reason: it describes the PREVIOUS folder's
+  // changes and must not be committable against the new one — and so are the
+  // untracked files picked to go with it.
   useEffect(() => {
     loadGenRef.current++
     setRollbackTarget(null)
     setDeleteTarget(null)
+    setCommitMessage("")
+    setUntrackedOffer(null)
+    setIncludedUntracked([])
+    setExcludedUntracked(new Set())
+    // A message being written describes the previous folder too. The hook
+    // stops it once the deferred folder catches up; stopping here as well
+    // leaves no frame in which its answer could land in the cleared box.
+    stopGeneration()
     resetDirectoryGitActionDialog()
-  }, [activeFolder?.id, resetDirectoryGitActionDialog])
+  }, [activeFolder?.id, resetDirectoryGitActionDialog, stopGeneration])
 
   const renderTrackedNode = useCallback(
     function renderNode(node: ChangeTreeNode): ReactElement {
@@ -1093,20 +1368,14 @@ export function GitChangesTab() {
               path={node.path}
               title={file.path}
             >
-              <>
-                <span className="size-4 shrink-0" />
-                <CommitFileInfo className="flex-1 min-w-0 gap-1.5">
-                  <CommitFileStatus status={mapStatus(file.status)}>
-                    {file.status}
-                  </CommitFileStatus>
-                  <CommitFileIcon />
-                  <CommitFilePath title={file.path}>{node.name}</CommitFilePath>
-                </CommitFileInfo>
-                <CommitFileChanges>
-                  <CommitFileAdditions count={file.additions} />
-                  <CommitFileDeletions count={file.deletions} />
-                </CommitFileChanges>
-              </>
+              <CommitFileTreeRowContent
+                path={file.path}
+                name={node.name}
+                status={file.status}
+                statusKind={mapStatus(file.status)}
+                additions={file.additions}
+                deletions={file.deletions}
+              />
             </FileTreeFile>
           </ContextMenuTrigger>
           <ContextMenuContent>
@@ -1275,13 +1544,8 @@ export function GitChangesTab() {
               path={node.path}
               title={file.path}
             >
-              <>
-                <span className="size-4 shrink-0" />
-                <CommitFileInfo className="flex-1 min-w-0 gap-1.5">
-                  <CommitFileIcon />
-                  <CommitFilePath title={file.path}>{node.name}</CommitFilePath>
-                </CommitFileInfo>
-              </>
+              {/* Every row here is untracked, so no status column. */}
+              <CommitFileTreeRowContent path={file.path} name={node.name} />
             </FileTreeFile>
           </ContextMenuTrigger>
           <ContextMenuContent>
@@ -1382,36 +1646,257 @@ export function GitChangesTab() {
     )
   }
 
+  // The git operations menu, at the end of the commit toolbar. Not on a
+  // non-repo folder, as the toolbar isn't.
+  const moreMenu = (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          variant="ghost"
+          size="icon"
+          className={GIT_TOOLBAR_ICON_BUTTON_CLASS}
+          title={t("actions.moreActions")}
+          aria-label={t("actions.moreActions")}
+        >
+          <MoreHorizontal className="size-3.5" />
+        </Button>
+      </DropdownMenuTrigger>
+      {/* Blocked like the branch selector's operation list: incoming |
+          outgoing | stash | working tree | refresh. */}
+      <DropdownMenuContent align="end" className="w-56">
+        <DropdownMenuItem
+          disabled={gitActions.running}
+          onSelect={gitActions.pull}
+        >
+          <CloudDownload />
+          {tBranch("pullCode")}
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          disabled={gitActions.running}
+          onSelect={gitActions.fetchAll}
+        >
+          <CloudSync />
+          {tBranch("fetchRemoteBranches")}
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onSelect={handleOpenCommitWindow}>
+          <GitCommitHorizontal />
+          {tBranch("openCommitWindow")}
+        </DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => generation.setSettingsOpen(true)}>
+          <Settings2 />
+          {tGenerate("settingsMenuItem")}
+        </DropdownMenuItem>
+        {/* Wrapped, not passed bare: onSelect hands the handler an Event,
+            which openPushWindow would read as the branch to push. */}
+        <DropdownMenuItem onSelect={() => gitActions.openPushWindow()}>
+          <CloudUpload />
+          {tBranch("pushCode")}
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onSelect={gitActions.openStashDialog}>
+          <Archive />
+          {tBranch("stashChanges")}
+        </DropdownMenuItem>
+        <DropdownMenuItem onSelect={gitActions.openUnstashWindow}>
+          <ArchiveRestore />
+          {tBranch("stashPop")}
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        {/* Both fan out to the existing file-picker dialog, so neither is
+            a blind bulk write. */}
+        <DropdownMenuItem
+          disabled={untrackedChanges.length === 0}
+          onSelect={() => {
+            void handleAddToVcs({
+              kind: "dir",
+              path: "",
+              name: folderName,
+            })
+          }}
+        >
+          <PlusCircle />
+          {t("actions.addAllToVcs")}
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          variant="destructive"
+          disabled={trackedChanges.length === 0}
+          onSelect={() => {
+            handleRequestRollback({
+              kind: "dir",
+              path: "",
+              name: folderName,
+            })
+          }}
+        >
+          <Undo2 />
+          {t("actions.rollbackAll")}
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem
+          onSelect={() => {
+            void workspaceState.requestResync("git_action:manual_refresh")
+          }}
+        >
+          <RefreshCw />
+          {t("actions.refresh")}
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+
   return (
     <div className="flex flex-col h-full min-h-0">
+      {/* Toolbar: type a message and commit right here with Enter, or reach the
+          same git operations the branch selector offers. A message box, the ✨
+          that writes the message, and one round "more" circle — no commit
+          button: Enter is the submit (the placeholder says so) and the menu's
+          "commit code" row opens the full commit window, so a dedicated button
+          would only repeat what both already do. The circles match the commits
+          tab's header, so the two tabs read as one panel. Hidden on a non-repo
+          folder — there is nothing to commit to (the body shows the "not a
+          repo" hint). Its single-line height is the other tabs' and the
+          conversation header's `h-10`, border included: `min-h-10` counts the
+          1px border-b, so the bottom padding gives that pixel back — with a
+          plain `py-1` the 2rem box plus padding filled the whole 2.5rem and the
+          border pushed the bar 1px taller than its neighbours. */}
+      {/* A clean tree has nothing to commit, so the message box goes and the
+          band is the automations tab's: which folder, and the git operations
+          that still apply (pull, push, unstash, refresh). */}
+      {workspaceState.isGitRepo && !hasChanges && (
+        <div className="flex h-10 shrink-0 items-center gap-1 border-b border-border/50 pl-3 pr-2">
+          <Folder
+            className="size-3.5 shrink-0 text-muted-foreground"
+            aria-hidden
+          />
+          <span
+            className="min-w-0 flex-1 truncate text-xs text-muted-foreground"
+            title={folder.path}
+          >
+            {folderName}
+          </span>
+          {moreMenu}
+        </div>
+      )}
+      {workspaceState.isGitRepo && hasChanges && (
+        <div className="flex min-h-10 shrink-0 flex-wrap items-start gap-1 border-b border-border/50 px-2 pt-1 pb-[calc(0.25rem-1px)]">
+          {/* Multi-line, because a message is: Enter commits, Shift+Enter
+              starts a new line, and the box grows to about six lines before it
+              scrolls. Read-only while a message is being written into it. */}
+          <Textarea
+            ref={commitBoxRef}
+            rows={1}
+            value={commitMessage}
+            onChange={(event) => setCommitMessage(event.target.value)}
+            {...ime.props}
+            onKeyDown={(event) => {
+              // Never submit mid-IME-composition: a CJK candidate is confirmed
+              // with Enter, which must not also fire the commit.
+              if (ime.isComposing(event)) return
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault()
+                if (canQuickCommit) void handleQuickCommit()
+              }
+            }}
+            readOnly={generating}
+            disabled={committing}
+            placeholder={
+              generating
+                ? tGenerate("generating", {
+                    seconds: generation.elapsedSeconds,
+                  })
+                : t("quickCommit.placeholder")
+            }
+            aria-label={t("quickCommit.placeholder")}
+            className="field-scrollbar field-fade-y max-h-28 min-h-8 min-w-0 flex-1 rounded-none border-0 bg-transparent px-1.5 py-2 text-xs shadow-none focus-visible:ring-0 md:text-xs dark:bg-transparent"
+          />
+          {/* With no button to grey out, this is the only sign a commit is in
+              flight besides the disabled field — so it stays. */}
+          {committing && (
+            <Loader2 className="mt-2.5 size-3.5 shrink-0 animate-spin text-muted-foreground" />
+          )}
+          <CommitMessageGenerateButton
+            generating={generating}
+            elapsedSeconds={generation.elapsedSeconds}
+            disabledReason={generateDisabledReason}
+            onGenerate={handleGenerate}
+            onStop={stopGeneration}
+            className={GIT_TOOLBAR_ICON_BUTTON_CLASS}
+          />
+          {moreMenu}
+          {/* Enter commits more than the tracked changes once untracked files
+              were picked for the message, so that is said here — on a line of
+              its own under the box, where the panel's whole width fits it. */}
+          {includedUntrackedCount > 0 && (
+            <div className="-mt-1 flex min-w-0 basis-full items-center gap-1 px-1.5 pb-1 text-2xs text-muted-foreground">
+              <span
+                className="truncate"
+                title={listPaths(
+                  commitPaths.slice(trackedPaths.length),
+                  20,
+                  "\n"
+                )}
+              >
+                {tGenerate("untracked.included", {
+                  count: includedUntrackedCount,
+                })}
+              </span>
+              <button
+                type="button"
+                className="shrink-0 rounded-sm p-0.5 hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
+                onClick={handleDropIncludedUntracked}
+                disabled={committing || generating}
+                title={tGenerate("untracked.drop")}
+                aria-label={tGenerate("untracked.drop")}
+              >
+                <X className="size-3" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      <CommitMessageSettingsDialog
+        open={generation.settingsOpen}
+        onOpenChange={generation.setSettingsOpen}
+        folderId={folder ? (folder.parent_id ?? folder.id) : null}
+      />
+      <CommitUntrackedFilesDialog
+        files={untrackedOffer}
+        excluded={excludedUntracked}
+        hasTrackedChanges={trackedPaths.length > 0}
+        onConfirm={handleUntrackedPicked}
+        onCancel={() => setUntrackedOffer(null)}
+      />
       {workspaceState.degraded && (
         <WorkspaceDegradedBanner onRetry={workspaceState.restart} />
       )}
-      <ScrollArea className="flex-1 min-h-0" x="scroll">
-        {trackedChanges.length === 0 && untrackedChanges.length === 0 ? (
-          !workspaceState.isGitRepo ? (
-            <div className="flex flex-col items-center justify-center h-full gap-1 p-6 text-center">
-              <GitBranch
-                className="size-5 text-muted-foreground/60"
-                aria-hidden
-              />
-              <p className="text-sm font-medium">{t("notAGitRepoTitle")}</p>
-              <p className="text-xs text-muted-foreground">
-                {t("notAGitRepoHint")}
-              </p>
-            </div>
-          ) : (
-            <div className="flex items-center justify-center h-full p-4">
-              <p className="text-xs text-muted-foreground text-center">
-                {t("noChanges")}
-              </p>
-            </div>
-          )
+      {!hasChanges ? (
+        !workspaceState.isGitRepo ? (
+          <AuxPanelEmptyState
+            icon={GitBranch}
+            title={t("notAGitRepoTitle")}
+            hint={t("notAGitRepoHint")}
+          />
         ) : (
+          <AuxPanelEmptyState
+            icon={FolderPen}
+            title={t("noChanges")}
+            hint={t("noChangesHint")}
+          />
+        )
+      ) : (
+        <ScrollArea className="flex-1 min-h-0" x="scroll">
           <div className="space-y-2 pb-2">
             {trackedChanges.length > 0 && (
               <section className="space-y-1">
-                <div className="flex items-center justify-between px-2 py-1 text-[11px] text-muted-foreground">
+                {/* px-3.5 lines this row up with the toolbar above rather than
+                    with the panel edge: the label lands on the 14px guide the
+                    commit field's placeholder sits on (8px bar padding + the
+                    field's own 6px), and the 14px chevron — inset 3px inside its
+                    20px button — ends 17px from the right, exactly where the
+                    toolbar's "more" glyph ends (8px + the 9px inset of a 14px
+                    glyph in a 32px circle). */}
+                <div className="flex items-center justify-between px-3.5 py-1 text-2xs text-muted-foreground">
                   <span>
                     {t("trackedChanges", { count: trackedChanges.length })}
                   </span>
@@ -1528,7 +2013,8 @@ export function GitChangesTab() {
 
             {untrackedChanges.length > 0 && (
               <section className="space-y-1">
-                <div className="flex items-center justify-between px-2 py-1 text-[11px] text-muted-foreground">
+                {/* px-3.5 for the same alignment as the tracked header above. */}
+                <div className="flex items-center justify-between px-3.5 py-1 text-2xs text-muted-foreground">
                   <span>
                     {t("untrackedFiles", { count: untrackedChanges.length })}
                   </span>
@@ -1650,8 +2136,8 @@ export function GitChangesTab() {
               </section>
             )}
           </div>
-        )}
-      </ScrollArea>
+        </ScrollArea>
+      )}
 
       <Dialog
         open={Boolean(directoryGitActionType && directoryGitActionTarget)}
@@ -1733,7 +2219,7 @@ export function GitChangesTab() {
                         <span
                           className={
                             selected
-                              ? "flex h-4 w-4 shrink-0 items-center justify-center rounded border border-primary bg-primary text-[10px] text-primary-foreground"
+                              ? "flex h-4 w-4 shrink-0 items-center justify-center rounded border border-primary bg-primary text-3xs text-primary-foreground"
                               : "flex h-4 w-4 shrink-0 items-center justify-center rounded border border-input"
                           }
                           aria-hidden
@@ -1874,6 +2360,8 @@ export function GitChangesTab() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {gitActions.dialogs}
     </div>
   )
 }

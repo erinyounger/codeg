@@ -1,14 +1,31 @@
-import { WS_READY_CHANNEL } from "./constants"
+import { BINARY_ARGS_HEADER, WS_READY_CHANNEL } from "./constants"
 import type { AttachTransportHost } from "./web-event-stream"
 import { WebEventStream } from "./web-event-stream"
-import type {
-  CallOptions,
-  EventStream,
-  Transport,
-  UnsubscribeFn,
+import type { AppCommandError } from "../types"
+import {
+  AUTH_TOKEN_REJECTED_DETAIL,
+  type CallOptions,
+  type EventStream,
+  type Transport,
+  type UnsubscribeFn,
 } from "./types"
 import { buildCodegWebSocketProtocols } from "./ws-auth"
-import { getCodegToken } from "./web-auth"
+import { parseJsonOrThrow } from "../json-parse-error"
+import { connectRelayShell, isRelayEmbedded } from "../relay/embedded"
+import { reopenNativeRoute, subscribeNativeEvents } from "../native-shell"
+import { isNativeShell } from "./detect"
+import { startUpHold, startUpSettled } from "./start-up-lane"
+import { shellHttp, shellHttpLink, wantsShellHttp } from "../relay/shell-http"
+import { ShellWebSocket } from "../relay/shell-websocket"
+import {
+  codegAuthHeaders,
+  getCodegToken,
+  hasCodegCredentials,
+  pendingDeviceTokenExchange,
+  probeProxyAuthentication,
+  unauthorizedSource,
+  type UnauthorizedSource,
+} from "./web-auth"
 
 // 60s covers the worst-case ACP probe path: some agents (Gemini in
 // particular) burn 8–10s on the Initialize handshake before session/new
@@ -17,6 +34,12 @@ import { getCodegToken } from "./web-auth"
 // least that high — otherwise the UI aborts with "Request timed out"
 // while the backend is still holding a live probe process.
 const WEB_CALL_TIMEOUT_MS = 60_000
+// Every call says how long it is allowed. The relay Shell's service worker
+// waits that long (plus a margin) for the Host's answer instead of its own
+// 60 s default, so a long call is ended by this transport's timeout and not
+// cut off underneath it. Other servers ignore the header; the Host's relay
+// bridge passes `x-codeg-*` headers through.
+export const CALL_TIMEOUT_HEADER = "x-codeg-timeout-ms"
 // Upper bound on how long `subscribe()` will wait for the server `__ready__`
 // frame. Generous enough to cover slow local servers and remote round-trips
 // (typical: <100ms local, <1s WAN), but bounded so an older server (no
@@ -31,6 +54,9 @@ const READY_TIMEOUT_MS = 5_000
 // not as a reason to discard the token and bounce to /login.
 const WS_BACKOFF_INITIAL_MS = 1_000
 const WS_BACKOFF_MAX_MS = 32_000
+// While somebody is looking at the page the link is back soon after the
+// server is: a probe is one small request.
+const WS_BACKOFF_WATCHED_MAX_MS = 8_000
 // Upper bound on the `/api/health` probe that classifies a dropped WS. The
 // browser's native WebSocket can't read the HTTP status of a rejected
 // handshake (onclose only reports code 1006), so we can't tell "token
@@ -40,12 +66,95 @@ const WS_BACKOFF_MAX_MS = 32_000
 // unreachable (keep retrying). Bounded so a SYN black-hole (dead server still
 // completing the TCP handshake) can't hang the "Reconnect now" button.
 const HEALTH_PROBE_TIMEOUT_MS = 8_000
+// The app's loopback proxy says why it could not pass a request on to the
+// computer (`codeg-mobile-core`'s `proxy/forward.rs`), on a 502 of its own.
+const NATIVE_ERROR_HEADER = "x-codeg-native-error"
+// And that the request never left the phone. Without it the computer may
+// have done what it was asked, only its answer was lost.
+const NATIVE_UNSENT_HEADER = "x-codeg-native-unsent"
+// Of those, the ones trying again does not help: the computer no longer
+// takes this phone.
+const NATIVE_REFUSALS: ReadonlySet<string> = new Set([
+  "revoked",
+  "unauthorized",
+])
+// A link that went quiet without closing (the phone left its Wi-Fi, the
+// computer went to sleep) is noticed by asking: the server answers a `ping`
+// frame at once. Asked this often while the page is visible, and right away
+// when something suggests it (back in the foreground, the network changed).
+const HEARTBEAT_INTERVAL_MS = 20_000
+const HEARTBEAT_WAIT_MS = 8_000
+const SUSPECT_WAIT_MS = 2_500
+// A timer later than this ran while the page was suspended: what it waited
+// for may only now be coming in.
+const TIMER_SLACK_MS = 2_000
+// An attempt this young is left alone by what asks for a new one by itself
+// (several such signs come at once when an app is brought back).
+const FRESH_ATTEMPT_MS = 1_500
+// `WebSocket.OPEN`, without reaching for the global: the socket may be one the
+// relay Shell carries, and the value is fixed by the standard.
+const WS_OPEN = 1
+
+/**
+ * The part of a WebSocket this transport uses. A browser `WebSocket` is one;
+ * so is the relay Shell's `ShellWebSocket`, which stands in for it when the
+ * app runs inside the Shell.
+ */
+export interface TransportWebSocket {
+  readonly readyState: number
+  onopen: ((event: Event) => void) | null
+  onmessage: ((event: MessageEvent) => void) | null
+  onclose: ((event: CloseEvent) => void) | null
+  onerror: ((event: Event) => void) | null
+  send(data: string): void
+  close(code?: number, reason?: string): void
+}
+
+export type WebSocketFactory = (
+  url: string,
+  protocols: string[]
+) => TransportWebSocket
+
+/** A browser WebSocket, or the Shell's inside a relay Shell. */
+export const defaultWebSocketFactory: WebSocketFactory = (url, protocols) =>
+  isRelayEmbedded()
+    ? new ShellWebSocket(url, protocols)
+    : new WebSocket(url, protocols)
 
 // Connection health of the web transport, surfaced to React via
 // `subscribeConnection`/`getConnectionSnapshot` so a single global dialog can
 // reflect it. Distinct from the per-ACP-agent `ConnectionStatus` — this is
 // the browser↔server transport link, not an agent session.
-export type WebConnState = "connected" | "reconnecting" | "unauthorized"
+// "proxyUnauthorized" is a 401 that did not come from Codeg: the session of a
+// proxy in front of it expired while the Codeg token is still good.
+export type WebConnState =
+  | "connected"
+  | "reconnecting"
+  | "unauthorized"
+  | "proxyUnauthorized"
+
+/** What there is to say about the link, for what shows it. */
+export interface WebLink {
+  state: WebConnState
+  /** The link has been ready since the page loaded: what is on screen came
+   *  over it. False on a page that started from what it had kept. */
+  everReady: boolean
+  /** The first socket is being opened. */
+  opening: boolean
+  /** An attempt is under way right now (rather than waited for). */
+  trying: boolean
+  /** Why the last attempt failed, where the mobile app said
+   *  (`host_offline`, `unreachable`, `revoked`…). */
+  reason: string | null
+}
+
+export const INITIAL_WEB_LINK: WebLink = Object.freeze({
+  state: "connected",
+  everReady: false,
+  opening: false,
+  trying: false,
+  reason: null,
+})
 
 interface WebEvent {
   channel: string
@@ -55,7 +164,8 @@ interface WebEvent {
 const getToken = getCodegToken
 
 export class WebTransport implements Transport {
-  private ws: WebSocket | null = null
+  private ws: TransportWebSocket | null = null
+  private readonly createWebSocket: WebSocketFactory
   private handlers = new Map<string, Set<(payload: unknown) => void>>()
   private baseUrl: string
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -69,6 +179,7 @@ export class WebTransport implements Transport {
   // may have desynced during the disconnect window.
   private hasReadiedOnce = false
   private reconnectCallbacks = new Set<() => void>()
+  private readyCallbacks = new Set<() => void>()
   // Latched in `destroy()`. The async `onclose` fired by `ws.close()` inside
   // `destroy()`/`teardownWs()` would otherwise flip the state machine to
   // "reconnecting" and schedule a fresh backoff on a transport the caller
@@ -85,11 +196,21 @@ export class WebTransport implements Transport {
   // never flashes the dialog; the first real transition comes from `onclose`
   // (→ reconnecting) or a 401 (→ unauthorized). `connListeners` are React
   // `useSyncExternalStore` subscribers notified on every state change.
-  private connState: WebConnState = "connected"
+  private link: WebLink = INITIAL_WEB_LINK
   private connListeners = new Set<() => void>()
-  // De-dupes concurrent `/api/health` probes (auto-retry tick vs. a manual
-  // "Reconnect now" click) so a button mash can't fan out a burst of fetches.
-  private healthProbeInFlight = false
+  // When the attempt under way began (`Date.now()`).
+  private attemptAt = 0
+  // The next attempt first asks the mobile app to look for the computer
+  // again (its tunnel may be a dead one, its route may no longer be there).
+  private lookAgain = false
+  // The first attempts failed: what was asked meanwhile may have been lost.
+  private startFailed = false
+  // Those waiting for the first `__ready__` (see `call`).
+  private firstReadyWaiters = new Set<() => void>()
+  // Frames received, and the timers asking whether the link is alive.
+  private framesSeen = 0
+  private heartbeat: ReturnType<typeof setInterval> | null = null
+  private aliveTimer: ReturnType<typeof setTimeout> | null = null
   // Invalidates an in-flight probe whose result must be ignored because the
   // machine moved on while it was awaiting (a definitive 401 → unauthorized,
   // or teardown). `probeEpoch` is captured when a probe starts and re-checked
@@ -97,9 +218,28 @@ export class WebTransport implements Transport {
   // a late 200 can't reopen the socket behind the session-expired dialog.
   private probeEpoch = 0
   private probeController: AbortController | null = null
+  // Asking the server whether a proxy in front of it admits this browser
+  // without a token (see `discoverProxyAuth`): the request in flight, the retry
+  // while the server cannot be reached, how many tries that took, and whether
+  // the server already said no.
+  private proxyDiscovery: Promise<void> | null = null
+  private proxyDiscoveryTimer: ReturnType<typeof setTimeout> | null = null
+  private proxyDiscoveryAttempts = 0
+  private proxyDiscoveryRefused = false
+  // Inside the relay Shell: whether this transport listens for the Shell's
+  // "tunnel ready" (asked once, again after a failed handshake), and how to
+  // stop listening.
+  private shellTunnelListening = false
+  private shellTunnelOff: (() => void) | null = null
+  // Inside the Codeg mobile app: how to stop listening to its events.
+  private nativeEventsOff: (() => void) | null = null
 
-  constructor(baseUrl: string) {
+  constructor(
+    baseUrl: string,
+    createWebSocket: WebSocketFactory = defaultWebSocketFactory
+  ) {
     this.baseUrl = baseUrl
+    this.createWebSocket = createWebSocket
     this.resetReady()
   }
 
@@ -120,6 +260,11 @@ export class WebTransport implements Transport {
   // reconnect would still race the broadcaster's `receiver_count == 0`
   // guard. Awaiting this directly before such HTTP calls closes that gap.
   async waitForReady(): Promise<void> {
+    // The socket opens only once a device token exchange settles
+    // (`connectWs`), which can take longer than the bound itself: the clock
+    // starts after it.
+    const exchange = pendingDeviceTokenExchange()
+    if (exchange) await exchange
     let timeoutId: ReturnType<typeof setTimeout> | undefined
     const timeoutPromise = new Promise<"timeout">((resolve) => {
       timeoutId = setTimeout(() => resolve("timeout"), READY_TIMEOUT_MS)
@@ -137,12 +282,150 @@ export class WebTransport implements Transport {
     }
   }
 
-  async call<T>(
+  call<T>(
     command: string,
     args?: Record<string, unknown>,
     options?: CallOptions
   ): Promise<T> {
-    const token = getToken()
+    return this.exchange(command, args, undefined, options)
+  }
+
+  callBinary<T>(
+    command: string,
+    args: Record<string, unknown>,
+    body: Uint8Array,
+    options?: CallOptions
+  ): Promise<T> {
+    return this.exchange(command, args, body, options)
+  }
+
+  /** One call. `binary`: the body, with the arguments in a header; without
+   *  it the arguments are the (JSON) body. */
+  private async exchange<T>(
+    command: string,
+    args: Record<string, unknown> | undefined,
+    binary: Uint8Array | undefined,
+    options: CallOptions | undefined
+  ): Promise<T> {
+    // Cancelled before it was sent: nothing is sent.
+    const cancel = options?.signal
+    if (cancel?.aborted) {
+      throw cancel.reason ?? new DOMException("Aborted", "AbortError")
+    }
+    // A token typed to confirm this one call, else the browser's own.
+    const override = options?.authToken
+    // While the phone UI starts, what its list needs goes first.
+    const hold = startUpHold(command)
+    if (hold) await hold
+    let res: Response
+    try {
+      res = await this.request(command, args, binary, options)
+    } finally {
+      startUpSettled(command)
+    }
+    const refusal =
+      res.status === 502 ? res.headers.get(NATIVE_ERROR_HEADER) : null
+    if (refusal !== null && NATIVE_REFUSALS.has(refusal)) {
+      this.markUnauthorized("codeg", refusal)
+      throw new Error("Unauthorized")
+    }
+    if (res.status === 401 && override !== undefined) {
+      // The typed token was refused, not this browser's sign-in: say so to
+      // the caller and leave the session alone.
+      const error: AppCommandError = {
+        code: "authentication_failed",
+        message: "The access token was not accepted",
+        detail: AUTH_TOKEN_REJECTED_DETAIL,
+      }
+      throw error
+    }
+    if (res.status === 401) {
+      // Definitive auth failure. Surface the unified unauthorized dialog
+      // rather than an abrupt redirect — a hard `location.href` here would
+      // fight a reconnect dialog that may already be on screen. The user
+      // re-authenticates from the dialog's "Go to login" action, or reloads
+      // when the 401 came from a proxy in front of Codeg.
+      this.markUnauthorized(
+        unauthorizedSource(res.headers.get("www-authenticate"))
+      )
+      throw new Error("Unauthorized")
+    }
+    if (!res.ok) {
+      const error = await res.json().catch(() => ({
+        code: "network_error",
+        message: `HTTP ${res.status}`,
+      }))
+      throw error
+    }
+    // Read the body as text and parse it here rather than calling
+    // `res.json()`. Identical on the happy path, but a truncated or malformed
+    // body otherwise throws a bare engine message — `Unterminated string in
+    // JSON at position 80865` — that names neither the endpoint nor anything
+    // else a user could report. Exactly that error was reported against the
+    // Agents settings page (#736) and could not be traced to a source.
+    const text = await res.text()
+    return parseJsonOrThrow<T>(text, `API ${command}`)
+  }
+
+  /**
+   * Sends a call. A page of the mobile app can be up before its computer is
+   * reached (the app keeps the page): what it asks as it starts waits for
+   * the link then, instead of failing and leaving the page half loaded.
+   * Only until the first `__ready__`, and only for a request the app says
+   * it did not send: one that may have got to the computer is not repeated.
+   */
+  private async request(
+    command: string,
+    args: Record<string, unknown> | undefined,
+    binary: Uint8Array | undefined,
+    options: CallOptions | undefined
+  ): Promise<Response> {
+    for (;;) {
+      const early = isNativeShell() && !this.link.everReady && !this.destroyed
+      const res = await this.send(command, args, binary, options)
+      const unsent =
+        res.status === 502 && res.headers.get(NATIVE_UNSENT_HEADER) !== null
+      if (!early || !unsent) return res
+      const reason = res.headers.get(NATIVE_ERROR_HEADER)
+      if (reason !== null && NATIVE_REFUSALS.has(reason)) return res
+      await this.firstReady(options?.signal)
+    }
+  }
+
+  /** Resolves with the first `__ready__` (at once when it was), or when the
+   *  transport is let go of; rejects when `signal` is aborted. */
+  private firstReady(signal: AbortSignal | undefined): Promise<void> {
+    if (this.link.everReady || this.destroyed) return Promise.resolve()
+    if (!this.ws && !this.reconnectTimer && !this.probeController) {
+      this.connectWs()
+    }
+    return new Promise((resolve, reject) => {
+      const done = () => {
+        this.firstReadyWaiters.delete(done)
+        signal?.removeEventListener("abort", onAbort)
+        resolve()
+      }
+      const onAbort = () => {
+        this.firstReadyWaiters.delete(done)
+        reject(signal?.reason ?? new DOMException("Aborted", "AbortError"))
+      }
+      this.firstReadyWaiters.add(done)
+      signal?.addEventListener("abort", onAbort, { once: true })
+    })
+  }
+
+  private async send(
+    command: string,
+    args: Record<string, unknown> | undefined,
+    binary: Uint8Array | undefined,
+    options: CallOptions | undefined
+  ): Promise<Response> {
+    const cancel = options?.signal
+    // Cancelled while it waited its turn.
+    if (cancel?.aborted) {
+      throw cancel.reason ?? new DOMException("Aborted", "AbortError")
+    }
+    const token = options?.authToken ?? getToken()
     const controller = new AbortController()
     // Per-call override beats the transport-wide default. Used for
     // commands whose backend handler has its own long deadline that
@@ -154,41 +437,50 @@ export class WebTransport implements Transport {
       () => controller.abort(),
       effectiveTimeoutMs
     )
-    let res: Response
+    // The caller's cancel aborts the same request.
+    const onCancel = () => controller.abort()
+    cancel?.addEventListener("abort", onCancel, { once: true })
+    const headers: Record<string, string> = {
+      "Content-Type": binary ? "application/octet-stream" : "application/json",
+      ...codegAuthHeaders(token),
+      [CALL_TIMEOUT_HEADER]: String(effectiveTimeoutMs),
+    }
+    const json = JSON.stringify(args ?? {})
+    if (binary) headers[BINARY_ARGS_HEADER] = encodeURIComponent(json)
     try {
-      res = await fetch(`${this.baseUrl}/api/${command}`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify(args ?? {}),
-        signal: controller.signal,
-      })
+      // Inside the relay Shell a call that may outlast what a browser lets
+      // its service worker hold goes over the Shell's port, if the Shell
+      // can carry it (`shell-http.ts`; JSON only).
+      const shell =
+        !binary && wantsShellHttp(effectiveTimeoutMs)
+          ? await shellHttpLink()
+          : null
+      return shell
+        ? await shellHttp(shell, {
+            method: "POST",
+            path: `/api/${command}`,
+            headers: Object.entries(headers),
+            body: json,
+            signal: controller.signal,
+          })
+        : await fetch(`${this.baseUrl}/api/${command}`, {
+            method: "POST",
+            headers,
+            body: binary ? (binary as BodyInit) : json,
+            signal: controller.signal,
+          })
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
+        if (cancel?.aborted) {
+          throw cancel.reason ?? new DOMException("Aborted", "AbortError")
+        }
         throw new Error("Request timed out")
       }
       throw err
     } finally {
       window.clearTimeout(timeout)
+      cancel?.removeEventListener("abort", onCancel)
     }
-    if (res.status === 401) {
-      // Definitive auth failure. Surface the unified unauthorized dialog
-      // rather than an abrupt redirect — a hard `location.href` here would
-      // fight a reconnect dialog that may already be on screen. The user
-      // re-authenticates from the dialog's "Go to login" action.
-      this.markUnauthorized()
-      throw new Error("Unauthorized")
-    }
-    if (!res.ok) {
-      const error = await res.json().catch(() => ({
-        code: "network_error",
-        message: `HTTP ${res.status}`,
-      }))
-      throw error
-    }
-    return res.json()
   }
 
   async subscribe<T>(
@@ -201,9 +493,11 @@ export class WebTransport implements Transport {
     const wrappedHandler = handler as (payload: unknown) => void
     this.handlers.get(event)!.add(wrappedHandler)
 
-    // If WS is not connected but we now have a token, connect
-    if (!this.ws && getToken()) {
-      this.connectWs()
+    // If WS is not connected but we now have credentials, connect. With none,
+    // ask the server whether a proxy in front of it admits this browser.
+    if (!this.ws) {
+      if (hasCodegCredentials()) this.connectWs()
+      else await this.discoverProxyAuth()
     }
 
     // Gate on the server-side broadcaster receiver actually being subscribed.
@@ -213,7 +507,7 @@ export class WebTransport implements Transport {
     // ACP `Connected` event after a fast Initialize) are silently dropped
     // because the broadcaster skips `send` when receiver_count == 0, leaving
     // the UI permanently stuck on "正在连接".
-    if (getToken()) {
+    if (hasCodegCredentials()) {
       await this.waitForReady()
     }
 
@@ -233,11 +527,24 @@ export class WebTransport implements Transport {
     }
   }
 
+  onReady(callback: () => void): UnsubscribeFn {
+    this.readyCallbacks.add(callback)
+    return () => {
+      this.readyCallbacks.delete(callback)
+    }
+  }
+
   // ── Connection-health surface (consumed by the reconnect dialog) ─────────
 
-  /** Current transport health. Drives the global reconnect dialog. */
+  /** Current transport health. */
   getConnectionSnapshot(): WebConnState {
-    return this.connState
+    return this.link.state
+  }
+
+  /** The same with what there is to say about it (the global notice). The
+   *  same object until something in it changes. */
+  getLinkSnapshot(): WebLink {
+    return this.link
   }
 
   /** Subscribe to health changes (React `useSyncExternalStore`). */
@@ -259,19 +566,89 @@ export class WebTransport implements Transport {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
     }
+    // One already under way may be waiting on what is gone (a request on a
+    // network the phone has left): it is dropped for a new one.
+    this.invalidateProbe()
     this.teardownWs()
     this.wsFailCount = 0
     this.setConnState("reconnecting")
     void this.probeHealth()
   }
 
+  /** The person asked to try again. */
+  retryNow(): void {
+    this.lookAgain = true
+    this.reconnectNow()
+  }
+
+  /**
+   * Something suggests the link may have gone, or may be back (the page is
+   * visible again, the network changed): an open one is asked whether it is
+   * alive, one waiting for its next attempt makes it now.
+   */
+  nudge(): void {
+    if (this.destroyed) return
+    const { state } = this.link
+    if (state === "unauthorized" || state === "proxyUnauthorized") return
+    if (this.ws && this.ws.readyState === WS_OPEN) {
+      this.checkAlive(SUSPECT_WAIT_MS)
+      return
+    }
+    if (state !== "reconnecting" && !this.ws) return
+    if (this.link.trying && Date.now() - this.attemptAt < FRESH_ATTEMPT_MS) {
+      return
+    }
+    this.reconnectNow()
+  }
+
+  /** Asks the server for a sign of life; without any frame for `waitMs` the
+   *  socket is given up and a new one made. */
+  private checkAlive(waitMs: number): void {
+    if (this.aliveTimer) return
+    const ws = this.ws
+    if (!ws || !this.sendWsFrame({ type: "ping" })) return
+    const seen = this.framesSeen
+    const asked = Date.now()
+    this.aliveTimer = setTimeout(() => {
+      this.aliveTimer = null
+      if (this.ws !== ws || this.framesSeen !== seen) return
+      if (Date.now() - asked > waitMs + TIMER_SLACK_MS) {
+        this.checkAlive(waitMs)
+        return
+      }
+      this.resetReady()
+      this.lookAgain = true
+      this.reconnectNow()
+    }, waitMs)
+  }
+
+  private startHeartbeat(): void {
+    if (this.heartbeat) return
+    this.heartbeat = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        this.checkAlive(HEARTBEAT_WAIT_MS)
+      }
+    }, HEARTBEAT_INTERVAL_MS)
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeat) clearInterval(this.heartbeat)
+    if (this.aliveTimer) clearTimeout(this.aliveTimer)
+    this.heartbeat = null
+    this.aliveTimer = null
+  }
+
   /**
    * Enter the unauthorized state: a definitive 401 was observed (token
-   * rejected). Stop reconnecting and let the dialog prompt re-login. Does NOT
-   * clear the token — that happens when the user acts on "Go to login" — so a
-   * spuriously-cached 401 can't silently wipe a still-valid session.
+   * rejected, or a proxy's session expired). Stop reconnecting and let the
+   * dialog prompt re-login. Does NOT clear the token — that happens when the
+   * user acts on "Go to login" — so a spuriously-cached 401 can't silently
+   * wipe a still-valid session.
    */
-  markUnauthorized(): void {
+  markUnauthorized(
+    source: UnauthorizedSource = "codeg",
+    reason: string | null = null
+  ): void {
     if (this.destroyed) return
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
@@ -281,7 +658,12 @@ export class WebTransport implements Transport {
     // the socket or re-arm the backoff behind the session-expired dialog.
     this.invalidateProbe()
     this.teardownWs()
-    this.setConnState("unauthorized")
+    this.updateLink({
+      state: source === "proxy" ? "proxyUnauthorized" : "unauthorized",
+      opening: false,
+      trying: false,
+      reason,
+    })
   }
 
   // Bump the epoch (so a pending probe's post-await guard bails) and abort its
@@ -292,9 +674,22 @@ export class WebTransport implements Transport {
     this.probeController = null
   }
 
-  private setConnState(next: WebConnState) {
-    if (this.connState === next) return
-    this.connState = next
+  private setConnState(state: WebConnState) {
+    this.updateLink({ state })
+  }
+
+  private updateLink(patch: Partial<WebLink>) {
+    const next = { ...this.link, ...patch }
+    if (
+      next.state === this.link.state &&
+      next.everReady === this.link.everReady &&
+      next.opening === this.link.opening &&
+      next.trying === this.link.trying &&
+      next.reason === this.link.reason
+    ) {
+      return
+    }
+    this.link = next
     for (const cb of this.connListeners) {
       try {
         cb()
@@ -317,18 +712,62 @@ export class WebTransport implements Transport {
         },
       }
       this.eventStreamInstance = new WebEventStream(host)
-      // If a token is present but the WS hasn't been opened yet (no legacy
+      // If credentials are present but the WS hasn't been opened yet (no legacy
       // subscribe has run), trigger the connect now so attach frames sent
-      // by the consumer have a place to land.
-      if (!this.ws && getToken()) {
-        this.connectWs()
+      // by the consumer have a place to land. With none, ask the server
+      // whether a proxy in front of it admits this browser.
+      if (!this.ws) {
+        if (hasCodegCredentials()) this.connectWs()
+        else void this.discoverProxyAuth()
       }
     }
     return this.eventStreamInstance
   }
 
+  // Signed in through a proxy, a browser that opens the workspace directly (a
+  // bookmark, a restored tab, or the root page could not reach the server)
+  // holds neither a token nor the proxy mark, and its HTTP calls succeed
+  // without either, so nothing else would ever open the event socket. Only the
+  // server can tell, so it is asked when a consumer needs the socket. A refusal
+  // ends the matter without touching the connection state: the token flow
+  // surfaces its own 401s, and on the login page there is nothing to reconnect.
+  // An unreachable server is asked again on the reconnect backoff, quietly for
+  // the same reason.
+  private discoverProxyAuth(): Promise<void> {
+    if (
+      this.destroyed ||
+      this.proxyDiscoveryRefused ||
+      this.proxyDiscoveryTimer
+    ) {
+      return this.proxyDiscovery ?? Promise.resolve()
+    }
+    this.proxyDiscovery ??= probeProxyAuthentication().then((result) => {
+      this.proxyDiscovery = null
+      if (this.destroyed) return
+      if (result === "proxy") {
+        if (!this.ws) this.connectWs()
+        return
+      }
+      if (result === "unauthorized") {
+        this.proxyDiscoveryRefused = true
+        return
+      }
+      const shift = Math.min(this.proxyDiscoveryAttempts++, 8)
+      this.proxyDiscoveryTimer = setTimeout(
+        () => {
+          this.proxyDiscoveryTimer = null
+          if (this.ws) return
+          if (hasCodegCredentials()) this.connectWs()
+          else void this.discoverProxyAuth()
+        },
+        Math.min(WS_BACKOFF_INITIAL_MS << shift, WS_BACKOFF_MAX_MS)
+      )
+    })
+    return this.proxyDiscovery
+  }
+
   private sendWsFrame(frame: object): boolean {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false
+    if (!this.ws || this.ws.readyState !== WS_OPEN) return false
     try {
       this.ws.send(JSON.stringify(frame))
       return true
@@ -338,20 +777,76 @@ export class WebTransport implements Transport {
     }
   }
 
-  // Returns false when there's no token to connect with (caller decides how to
+  // Inside the relay Shell, the Shell says when its tunnel is back. The socket
+  // it carried was closed when the tunnel dropped and is waiting out its
+  // backoff (up to WS_BACKOFF_MAX_MS); there is no reason to wait any more.
+  private listenForShellTunnel(): void {
+    if (this.shellTunnelListening || this.destroyed || !isRelayEmbedded()) {
+      return
+    }
+    this.shellTunnelListening = true
+    connectRelayShell().then(
+      (link) => {
+        if (this.destroyed) return
+        this.shellTunnelOff = link.onTunnelReady(() =>
+          this.onShellTunnelReady()
+        )
+      },
+      () => {
+        // Asked again on the next connect.
+        this.shellTunnelListening = false
+      }
+    )
+  }
+
+  private onShellTunnelReady(): void {
+    // Only a link that is down and between attempts: an open or opening
+    // socket needs nothing, and a session-expired dialog stays.
+    if (this.destroyed || this.ws || this.link.state !== "reconnecting") return
+    this.reconnectNow()
+  }
+
+  // Inside the Codeg mobile app, the app says when it is back in the
+  // foreground (its sockets may have gone meanwhile) and when its way to the
+  // computer is there again. The reconnect's `__ready__` refetches what was
+  // missed (`onReconnect`).
+  private listenForNativeShell(): void {
+    if (this.nativeEventsOff || this.destroyed || !isNativeShell()) return
+    this.nativeEventsOff = subscribeNativeEvents(() => this.nudge())
+  }
+
+  // Returns false when there are no credentials to connect with (caller decides how to
   // surface that — probeHealth treats it as unauthorized rather than a silent
   // dead-end). Returns true once a socket has been created.
   private connectWs(): boolean {
+    if (!hasCodegCredentials()) return false
+    // A browser still holding the shared access token exchanges it for its own
+    // device token first (`web-auth.ts`): the server ties each socket to the
+    // device that opened it.
+    const exchange = pendingDeviceTokenExchange()
+    if (exchange) {
+      void exchange.then(() => {
+        if (!this.destroyed && !this.ws) this.connectWs()
+      })
+      return true
+    }
+    // Empty when a proxy signed this browser in: the socket then carries only
+    // the event protocol, and the proxy's assertion rides on the upgrade.
     const token = getToken()
-    if (!token) return false
 
     // Drop any lingering socket before opening a new one. teardownWs detaches
     // handlers first, so the old socket's async onclose can't fire after we've
     // moved on and corrupt the state machine / schedule a duplicate backoff.
     this.teardownWs()
+    this.listenForShellTunnel()
+    this.listenForNativeShell()
 
+    // Inside the relay Shell only the path and query reach the Host; the
+    // origin is the relay's.
     const wsUrl = this.baseUrl.replace(/^http/, "ws") + "/ws/events"
-    this.ws = new WebSocket(wsUrl, buildCodegWebSocketProtocols(token))
+    this.ws = this.createWebSocket(wsUrl, buildCodegWebSocketProtocols(token))
+    this.attemptAt = Date.now()
+    this.updateLink({ opening: !this.link.everReady, trying: true })
 
     this.ws.onopen = () => {
       this.wsOpen = true
@@ -377,6 +872,7 @@ export class WebTransport implements Transport {
     }
 
     this.ws.onmessage = (msg) => {
+      this.framesSeen++
       try {
         const parsed = JSON.parse(msg.data) as unknown
         // Attach-protocol frames carry a `type` discriminator; legacy
@@ -398,8 +894,28 @@ export class WebTransport implements Transport {
           // (not in onopen) so a socket that opens then drops before `__ready__`
           // keeps growing its backoff instead of restarting from 1s.
           this.wsFailCount = 0
-          this.setConnState("connected")
-          if (this.hasReadiedOnce) {
+          this.lookAgain = false
+          this.updateLink({
+            state: "connected",
+            everReady: true,
+            opening: false,
+            trying: false,
+            reason: null,
+          })
+          this.startHeartbeat()
+          for (const waiter of [...this.firstReadyWaiters]) waiter()
+          for (const cb of this.readyCallbacks) {
+            try {
+              cb()
+            } catch (err) {
+              console.error("[WebTransport] ready callback threw:", err)
+            }
+          }
+          // A first `__ready__` after attempts that failed is one too: what
+          // the page asked as it started may have failed with them.
+          const missed = this.hasReadiedOnce || this.startFailed
+          this.hasReadiedOnce = true
+          if (missed) {
             // Reconnect path: server-side receiver_count was 0 during the
             // disconnect window, so any event fired in that gap was dropped.
             // Notify consumers to recover state (e.g. refetch snapshots).
@@ -411,8 +927,6 @@ export class WebTransport implements Transport {
                 console.error("[WebTransport] reconnect callback threw:", err)
               }
             }
-          } else {
-            this.hasReadiedOnce = true
           }
           return
         }
@@ -430,6 +944,7 @@ export class WebTransport implements Transport {
     this.ws.onclose = () => {
       this.ws = null
       this.wsOpen = false
+      this.stopHeartbeat()
       // New subscribers (and any concurrent subscribe() calls in flight)
       // must wait for the next connection's `__ready__` before resolving.
       this.resetReady()
@@ -439,6 +954,7 @@ export class WebTransport implements Transport {
       // recovery. We never log out here — only a definitive 401 from the
       // health probe can do that (see probeHealth).
       if (this.destroyed) return
+      if (!this.hasReadiedOnce) this.startFailed = true
       this.setConnState("reconnecting")
       this.scheduleReconnect()
     }
@@ -452,15 +968,21 @@ export class WebTransport implements Transport {
 
   // Schedule the next reconnect attempt with exponential backoff. Each failed
   // cycle (a drop, or a probe that found the server unreachable) grows the
-  // delay 1s → 2s → 4s → … → 32s; we keep retrying forever. The timer fires a
+  // delay 1s → 2s → 4s → 8s (→ … → 32s on a page nobody sees, which is asked
+  // again when it is shown); we keep retrying forever. The timer fires a
   // health probe (not a bare connectWs) so every attempt re-classifies the
   // failure — crucially catching a token that expired while we were offline.
   private scheduleReconnect() {
     if (this.destroyed) return
+    this.updateLink({ trying: false })
     this.wsFailCount++
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
     const shift = Math.min(this.wsFailCount - 1, 8)
-    const delay = Math.min(WS_BACKOFF_INITIAL_MS << shift, WS_BACKOFF_MAX_MS)
+    const longest =
+      document.visibilityState === "hidden"
+        ? WS_BACKOFF_MAX_MS
+        : WS_BACKOFF_WATCHED_MAX_MS
+    const delay = Math.min(WS_BACKOFF_INITIAL_MS << shift, longest)
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
       void this.probeHealth()
@@ -468,31 +990,37 @@ export class WebTransport implements Transport {
   }
 
   // Authenticated liveness probe that classifies a dropped link into one of
-  // three outcomes (see HEALTH_PROBE_TIMEOUT_MS). De-duped via
-  // `healthProbeInFlight`; self-bounded by an AbortController so a dead-but-
-  // listening server can't hang it.
+  // three outcomes (see HEALTH_PROBE_TIMEOUT_MS). One at a time (a new one
+  // drops the last first, `reconnectNow`); self-bounded by an AbortController
+  // so a dead-but-listening server can't hang it.
   private async probeHealth(): Promise<void> {
-    if (this.destroyed || this.healthProbeInFlight) return
+    if (this.destroyed || this.probeController) return
     const token = getToken()
-    if (!token) {
-      // No token to validate — treat as unauthorized rather than spin.
+    if (!hasCodegCredentials()) {
+      // No credentials to validate — treat as unauthorized rather than spin.
       this.markUnauthorized()
       return
     }
-    this.healthProbeInFlight = true
     const epoch = this.probeEpoch
     const controller = new AbortController()
     this.probeController = controller
+    this.attemptAt = Date.now()
+    this.updateLink({ trying: true })
     const timeout = setTimeout(
       () => controller.abort(),
       HEALTH_PROBE_TIMEOUT_MS
     )
     try {
+      if (this.lookAgain) {
+        this.lookAgain = false
+        await reopenNativeRoute(controller.signal)
+        if (this.destroyed || epoch !== this.probeEpoch) return
+      }
       const res = await fetch(`${this.baseUrl}/api/health`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+          ...codegAuthHeaders(token),
         },
         body: "{}",
         signal: controller.signal,
@@ -501,30 +1029,42 @@ export class WebTransport implements Transport {
       // a stale completion must not reopen the socket or re-arm the backoff.
       if (this.destroyed || epoch !== this.probeEpoch) return
       if (res.status === 401) {
-        // Server is up and rejected the token → session genuinely expired.
-        this.markUnauthorized()
+        // Server (or the proxy in front of it) rejected the request → the
+        // session genuinely expired.
+        this.markUnauthorized(
+          unauthorizedSource(res.headers.get("www-authenticate"))
+        )
         return
       }
       if (res.ok) {
         // Server up + token valid → rebuild the WS. onopen and the `__ready__`
-        // frame will flip the dialog back to "connected". If the token vanished
+        // frame will flip the dialog back to "connected". If the credentials vanished
         // between probe start and now (e.g. logout in another tab), connectWs
         // reports false → surface unauthorized rather than a stuck "reconnecting".
         if (!this.connectWs()) this.markUnauthorized()
         return
       }
-      // Reachable but unhealthy (5xx, proxy error). Server's coming up or
-      // degraded; keep retrying without logging the user out.
+      const reason = res.headers.get(NATIVE_ERROR_HEADER)
+      if (reason !== null && NATIVE_REFUSALS.has(reason)) {
+        this.markUnauthorized("codeg", reason)
+        return
+      }
+      // Reachable but unhealthy (5xx, proxy error), or the mobile app could
+      // not reach the computer. Server's coming up or degraded; keep
+      // retrying without logging the user out.
+      this.updateLink({ reason })
+      this.lookAgain = true
       this.scheduleReconnect()
     } catch {
       if (this.destroyed || epoch !== this.probeEpoch) return
       // Network error / probe timeout → unreachable. Stay "reconnecting" and
       // keep backing off. Never give up, never discard the token.
+      this.updateLink({ reason: null })
+      this.lookAgain = true
       this.scheduleReconnect()
     } finally {
       clearTimeout(timeout)
       if (this.probeController === controller) this.probeController = null
-      this.healthProbeInFlight = false
     }
   }
 
@@ -533,6 +1073,7 @@ export class WebTransport implements Transport {
   // Shared by connectWs (pre-rebuild), reconnectNow, markUnauthorized, and
   // destroy. Idempotent — a no-op when there's no live socket.
   private teardownWs() {
+    this.stopHeartbeat()
     if (this.ws) {
       this.ws.onopen = null
       this.ws.onmessage = null
@@ -555,9 +1096,17 @@ export class WebTransport implements Transport {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
     }
+    if (this.proxyDiscoveryTimer) {
+      clearTimeout(this.proxyDiscoveryTimer)
+      this.proxyDiscoveryTimer = null
+    }
     // Abort any in-flight health probe; the `destroyed` guard already blocks
     // its post-await branches, but this frees the request promptly.
     this.invalidateProbe()
+    this.shellTunnelOff?.()
+    this.shellTunnelOff = null
+    this.nativeEventsOff?.()
+    this.nativeEventsOff = null
     // Detach handlers + close via the shared teardown so the browser's async
     // onclose can't resurrect the state machine on an instance the caller
     // already discarded. The `destroyed` guard covers any handler already
@@ -565,10 +1114,12 @@ export class WebTransport implements Transport {
     this.teardownWs()
     this.handlers.clear()
     this.reconnectCallbacks.clear()
+    this.readyCallbacks.clear()
     this.wsReadyCallbacks.clear()
     this.connListeners.clear()
     this.eventStreamInstance?.destroy()
     this.eventStreamInstance = null
+    for (const waiter of [...this.firstReadyWaiters]) waiter()
     // Settle any in-flight `subscribe()` awaiters so their promises don't
     // leak alongside the destroyed transport. Safe to call multiple times —
     // resolving an already-settled Promise is a no-op.

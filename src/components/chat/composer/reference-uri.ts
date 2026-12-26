@@ -1,3 +1,5 @@
+import type { JSONContent } from "@tiptap/core"
+
 import { ALL_AGENT_TYPES, type AgentType } from "@/lib/types"
 import { randomUUID } from "@/lib/utils"
 
@@ -8,6 +10,12 @@ import type { ReferenceAttrs } from "./types"
 // (ai-elements/markdown-link.tsx). Mirrors the schemes the adapters emit
 // (suggestion/adapters.ts) and the node's allow-list (nodes/reference-node.ts).
 const AGENT_URI = /^codeg:\/\/agent\/(.+)$/i
+// Assistant ids are positive integers, never zero-padded — the shape the
+// backend's routing scan (`agent_mentions.rs`) accepts, and the adapter writes.
+const ASSISTANT_URI = /^codeg:\/\/assistant\/([1-9]\d{0,9})$/i
+// A personal assistant by its uid — the shape the backend's routing scan
+// (`agent_mentions.rs` `bot_reference_regex`) accepts.
+const BOT_URI = /^codeg:\/\/bot\/([0-9a-z_-]{1,64})$/
 const SESSION_URI = /^codeg:\/\/session\/(.+)$/i
 const COMMIT_URI = /^codeg:\/\/commit\/.*@(.+)$/i
 // command / skill / expert tokens, surfaced as badges in transcript user messages
@@ -25,14 +33,46 @@ const SKILL_URI = /^codeg:\/\/skill\/(.+)$/i
 // the transcript renders it as an inert file badge rather than a blocked link.
 const EMBEDDED_URI_PREFIX = "codeg://embedded/"
 
-/** Mint a fresh inert display uri for a path-less embedded attachment badge. */
-export function buildEmbeddedReferenceUri(): string {
-  return `${EMBEDDED_URI_PREFIX}${randomUUID()}`
+/**
+ * Mint a fresh inert display uri for a path-less embedded attachment badge.
+ *
+ * Given `ref` — the uri of the block the badge stands in for, when the sent
+ * message should still say where it came from (a page the built-in browser
+ * handed over) — the display uri carries it: {@link embeddedReferenceUriFor}
+ * of it, with this badge's own id as the fragment, so two badges for one page
+ * stay two. Otherwise the path is just that id.
+ */
+export function buildEmbeddedReferenceUri(ref?: string): string {
+  const id = randomUUID()
+  return ref
+    ? `${embeddedReferenceUriFor(ref)}#${id}`
+    : `${EMBEDDED_URI_PREFIX}${id}`
 }
 
 /** Whether `uri` is an embedded-attachment display uri (see {@link buildEmbeddedReferenceUri}). */
 export function isEmbeddedReferenceUri(uri: string): boolean {
   return uri.toLowerCase().startsWith(EMBEDDED_URI_PREFIX)
+}
+
+/** The display uri for an embedded attachment by its ref alone — what a
+ *  transcript rebuilds for a block it finds in an agent's record, and the
+ *  part a composer badge minted with that ref shares with it. */
+export function embeddedReferenceUriFor(ref: string): string {
+  return `${EMBEDDED_URI_PREFIX}${encodeURIComponent(ref)}`
+}
+
+/** The ref an embedded display uri carries, or null when it carries none: the
+ *  path of a badge minted without one is a bare random id, never a uri. */
+export function refOfEmbeddedReferenceUri(uri: string): string | null {
+  if (!isEmbeddedReferenceUri(uri)) return null
+  const path = uri.slice(EMBEDDED_URI_PREFIX.length).split("#", 1)[0]
+  let ref: string
+  try {
+    ref = decodeURIComponent(path)
+  } catch {
+    return null
+  }
+  return /^[a-z][a-z0-9+.-]*:/i.test(ref) ? ref : null
 }
 
 /**
@@ -71,6 +111,36 @@ export function parseCodegReferenceUri(
       label: (label || type).replace(/^@/, "") || type,
       uri,
       meta: { agentType: type as AgentType },
+    }
+  }
+
+  const bot = uri.match(BOT_URI)
+  if (bot) {
+    const uid = bot[1]
+    return {
+      refType: "assistant",
+      id: uid,
+      // The link text is `@name`, as for an agent: strip a single leading `@`.
+      // The label is the name the sender saw; the badge draws the current
+      // face and name from the roster by uid.
+      label: (label || uid).replace(/^@/, "") || uid,
+      uri,
+      meta: { botUid: uid },
+    }
+  }
+
+  const assistant = uri.match(ASSISTANT_URI)
+  if (assistant) {
+    const id = assistant[1]
+    return {
+      refType: "assistant",
+      id,
+      // The link text is `@name`, as for an agent: strip a single leading `@`.
+      // The label is the name the sender saw; the badge draws the current
+      // avatar from the store by id.
+      label: (label || `#${id}`).replace(/^@/, "") || `#${id}`,
+      uri,
+      meta: { assistantId: Number(id) },
     }
   }
 
@@ -163,4 +233,27 @@ function fileBaseName(uri: string): string {
   } catch {
     return last
   }
+}
+
+/** Drop embedded-attachment reference badges from a draft document before it is
+ *  persisted: their bytes live only in the in-memory `embeddedPayloadsRef` map
+ *  (never serialized into the draft), so a restored badge would send nothing.
+ *  Identified purely by the unambiguous `codeg://embedded/…` display uri (no map
+ *  needed) — a real `file://` attachment is never matched. Stripping at save
+ *  keeps the live badge visible this session but matches the pre-existing
+ *  behavior where out-of-band pasted bytes don't survive a draft round-trip. */
+export function stripEmbeddedReferences(doc: JSONContent): JSONContent {
+  if (!doc.content) return doc
+  const content: JSONContent[] = []
+  for (const child of doc.content) {
+    if (
+      child.type === "reference" &&
+      typeof child.attrs?.uri === "string" &&
+      isEmbeddedReferenceUri(child.attrs.uri)
+    ) {
+      continue
+    }
+    content.push(stripEmbeddedReferences(child))
+  }
+  return { ...doc, content }
 }

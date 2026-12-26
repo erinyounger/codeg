@@ -2,25 +2,57 @@ use std::sync::Arc;
 
 use axum::{extract::Extension, Json};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::app_error::AppCommandError;
 use crate::app_state::AppState;
+use crate::web::auth::{AuthKind, SHARED_TOKEN_REQUIRED_DETAIL};
+use crate::web::ws::{direct_clients, DirectClients};
 use crate::web::{
     do_get_web_server_status, do_probe_web_service_port, do_stop_web_server,
-    load_web_service_config, update_web_service_config_core, WebServerInfo, WebServiceConfig,
-    WebServicePortProbe,
+    load_web_service_config, remember_web_service_running, update_web_service_config_core,
+    WebServerInfo, WebServiceConfig, WebServicePortProbe,
 };
+
+/// Whether the caller came in with a direct-access device token. Such a
+/// browser never learns the shared access token, nor changes it: the token
+/// only adds devices, and one that could read it would keep a way in after
+/// its own removal. Missing (a route without `require_auth`): not a device.
+fn is_device(auth: &Option<Extension<AuthKind>>) -> bool {
+    auth.as_ref()
+        .is_some_and(|Extension(kind)| kind.is_device())
+}
+
+/// `value` as JSON, without its `token` field when `hide_token`.
+fn answer<T: Serialize>(value: &T, hide_token: bool) -> Result<Json<Value>, AppCommandError> {
+    let mut value = serde_json::to_value(value).map_err(|err| {
+        AppCommandError::task_execution_failed("Could not encode the answer")
+            .with_detail(err.to_string())
+    })?;
+    if hide_token {
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("token");
+        }
+    }
+    Ok(Json(value))
+}
 
 pub async fn get_web_server_status(
     Extension(state): Extension<Arc<AppState>>,
-) -> Result<Json<Option<WebServerInfo>>, AppCommandError> {
-    Ok(Json(do_get_web_server_status(&state.web_server_state)))
+    auth: Option<Extension<AuthKind>>,
+) -> Result<Json<Value>, AppCommandError> {
+    answer(
+        &do_get_web_server_status(&state.web_server_state),
+        is_device(&auth),
+    )
 }
 
 pub async fn get_web_service_config(
     Extension(state): Extension<Arc<AppState>>,
-) -> Result<Json<WebServiceConfig>, AppCommandError> {
-    load_web_service_config(&state.db.conn).await.map(Json)
+    auth: Option<Extension<AuthKind>>,
+) -> Result<Json<Value>, AppCommandError> {
+    let config = load_web_service_config(&state.db.conn).await?;
+    answer(&config, is_device(&auth))
 }
 
 #[derive(Deserialize)]
@@ -31,11 +63,34 @@ pub struct UpdateWebServiceConfigParams {
 
 pub async fn update_web_service_config(
     Extension(state): Extension<Arc<AppState>>,
+    auth: Option<Extension<AuthKind>>,
     Json(params): Json<UpdateWebServiceConfigParams>,
-) -> Result<Json<WebServiceConfig>, AppCommandError> {
-    update_web_service_config_core(&state.db.conn, params.config)
-        .await
-        .map(Json)
+) -> Result<Json<Value>, AppCommandError> {
+    let device = is_device(&auth);
+    let mut config = params.config;
+    if device {
+        // A device saves the other settings with no token (it never had
+        // one): the saved token stays. Any other token is a change.
+        let saved = load_web_service_config(&state.db.conn).await?.token;
+        let requested = config
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string);
+        match requested {
+            None => config.token = saved,
+            Some(token) if saved.as_deref() == Some(token.as_str()) => {}
+            Some(_) => {
+                return Err(AppCommandError::permission_denied(
+                    "The access token can only be changed with the access token itself",
+                )
+                .with_detail(SHARED_TOKEN_REQUIRED_DETAIL));
+            }
+        }
+    }
+    let saved = update_web_service_config_core(&state.db.conn, config).await?;
+    answer(&saved, device)
 }
 
 #[derive(Deserialize)]
@@ -48,14 +103,15 @@ pub struct StartWebServerParams {
 
 pub async fn start_web_server(
     Extension(state): Extension<Arc<AppState>>,
+    auth: Option<Extension<AuthKind>>,
     Json(_params): Json<StartWebServerParams>,
-) -> Result<Json<WebServerInfo>, AppCommandError> {
+) -> Result<Json<Value>, AppCommandError> {
     // In web mode, the server is already running (this handler itself is served by it).
     // This endpoint is mainly useful in Tauri mode. Return current status as a noop.
     let ws = &state.web_server_state;
     if ws.running.load(std::sync::atomic::Ordering::Relaxed) {
         if let Some(info) = do_get_web_server_status(ws) {
-            return Ok(Json(info));
+            return answer::<WebServerInfo>(&info, is_device(&auth));
         }
     }
     Err(AppCommandError::new(
@@ -77,8 +133,18 @@ pub async fn stop_web_server(
             "Cannot stop web server from within web mode",
         ));
     }
+    // The person turned direct access off (from a browser of the desktop's
+    // own service): it stays off at the next launch. Recorded first, since
+    // stopping may take this very request's connection with it.
+    remember_web_service_running(&state.db.conn, false).await;
     do_stop_web_server(&state.web_server_state).await;
     Ok(Json(()))
+}
+
+/// Browsers connected through direct access right now; see
+/// `web::ws::direct_clients`.
+pub async fn web_service_online_clients() -> Json<DirectClients> {
+    Json(direct_clients())
 }
 
 #[derive(Deserialize)]
@@ -141,11 +207,12 @@ fn server_self_update_supported() -> bool {
 
 #[cfg(not(feature = "tauri-runtime"))]
 fn server_self_update_supported() -> bool {
-    // Windows server self-update is intentionally disabled: swapping a running
-    // .exe and the standalone re-exec port rebind have not been validated on a
-    // real Windows host. Only Linux/macOS are supported for now. (The desktop
-    // Windows app is unaffected — it updates via tauri-plugin-updater.)
-    !cfg!(target_os = "windows") && crate::update::install::asset_basename().is_some()
+    // Windows takes the spawn re-exec: the swap renames the running .exe
+    // aside (Windows permits renaming an in-use image), and the replacement
+    // process waits for this pid before rebinding the port, so neither the
+    // swap nor the rebind races. (The desktop Windows app is unaffected — it
+    // updates via tauri-plugin-updater.)
+    crate::update::install::asset_basename().is_some()
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -156,6 +223,21 @@ fn server_rollback_available() -> bool {
 #[cfg(not(feature = "tauri-runtime"))]
 fn server_rollback_available() -> bool {
     crate::update::install::rollback_available()
+}
+
+#[cfg(feature = "tauri-runtime")]
+fn server_self_update_blocker() -> Option<AppCommandError> {
+    None
+}
+
+#[cfg(not(feature = "tauri-runtime"))]
+fn server_self_update_blocker() -> Option<AppCommandError> {
+    // Only meaningful where an in-place update could run at all; elsewhere
+    // `self_update_supported` is already false and says it all.
+    if !server_self_update_supported() {
+        return None;
+    }
+    crate::update::install::self_update_blocker()
 }
 
 pub async fn check_app_update() -> Result<Json<AppUpdateCheckResult>, AppCommandError> {
@@ -207,15 +289,24 @@ pub struct ServerUpdateStatus {
     /// This server speaks the detached `app_update_state` protocol. See
     /// [`AppUpdateCheckResult::live_progress`].
     pub live_progress: bool,
+    /// Why an in-place update cannot run here even though the platform
+    /// supports one — today an install location this process cannot write
+    /// (when the write is refused outright, a rollback can't run either). The
+    /// very error the update would fail with, so the UI can offer the manual
+    /// route and say why before anyone clicks. Only here, not on
+    /// [`check_app_update`]: one source keeps an older answer from overwriting
+    /// a newer one. Absent when nothing is in the way, and on older servers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_update_blocker: Option<AppCommandError>,
 }
 
 /// Local-only counterpart to [`check_app_update`]: reports what this process
-/// can do (self-update capability, rollback availability) WITHOUT contacting
-/// the release source. The manual rollback affordance must stay reachable even
-/// when the update manifest is unreachable (proxy, outage, air-gap), since
-/// `rollback_app` is an entirely local operation — gating it behind the
-/// network-dependent update check would hide it exactly when recovery is most
-/// needed.
+/// can do (self-update capability, rollback availability, and whatever stands
+/// in the way of either) WITHOUT contacting the release source. The manual
+/// rollback affordance must stay reachable even when the update manifest is
+/// unreachable (proxy, outage, air-gap), since `rollback_app` is an entirely
+/// local operation — gating it behind the network-dependent update check would
+/// hide it exactly when recovery is most needed.
 pub async fn app_update_status() -> Json<ServerUpdateStatus> {
     use crate::update::runtime;
     Json(ServerUpdateStatus {
@@ -226,5 +317,57 @@ pub async fn app_update_status() -> Json<ServerUpdateStatus> {
         restart_delay_ms: runtime::restart_delay_ms(),
         rollback_available: server_rollback_available(),
         live_progress: true,
+        self_update_blocker: server_self_update_blocker(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_carries_the_blocker_in_the_shape_the_ui_reads() {
+        // `selfUpdateBlocker` and the snake_case error fields inside it are what
+        // `getServerUpdateStatus` consumers parse; a rename here would silently
+        // bring back the doomed "Upgrade" button.
+        let blocker = AppCommandError::permission_denied(
+            "Update target is not writable: /usr/local/bin",
+        )
+        .with_i18n(
+            "SystemSettings.updateErrors.permissionDenied",
+            std::collections::BTreeMap::from([(
+                "path".to_string(),
+                "/usr/local/bin".to_string(),
+            )]),
+        );
+        let status = ServerUpdateStatus {
+            current_version: "0.32.0".to_string(),
+            self_update_supported: true,
+            capability: crate::update::runtime::UpdateCapability::Supervised,
+            runtime: "standalone".to_string(),
+            restart_delay_ms: 2000,
+            rollback_available: false,
+            live_progress: true,
+            self_update_blocker: Some(blocker),
+        };
+
+        let wire = serde_json::to_value(&status).unwrap();
+        let blocker = &wire["selfUpdateBlocker"];
+        assert_eq!(blocker["code"], "permission_denied");
+        assert_eq!(
+            blocker["i18n_key"],
+            "SystemSettings.updateErrors.permissionDenied"
+        );
+        assert_eq!(blocker["i18n_params"]["path"], "/usr/local/bin");
+
+        // Nothing in the way: the field is absent, as on older servers.
+        let clear = ServerUpdateStatus {
+            self_update_blocker: None,
+            ..status
+        };
+        assert!(serde_json::to_value(&clear)
+            .unwrap()
+            .get("selfUpdateBlocker")
+            .is_none());
+    }
 }

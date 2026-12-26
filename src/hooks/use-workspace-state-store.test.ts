@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from "vitest"
 import { getWorkspaceStateStore } from "@/hooks/use-workspace-state-store"
 import * as api from "@/lib/api"
 
@@ -18,9 +26,9 @@ vi.mock("@/lib/platform", () => ({
 }))
 
 const mockedApi = api as unknown as {
-  startWorkspaceStateStream: ReturnType<typeof vi.fn>
-  stopWorkspaceStateStream: ReturnType<typeof vi.fn>
-  getWorkspaceSnapshot: ReturnType<typeof vi.fn>
+  startWorkspaceStateStream: Mock
+  stopWorkspaceStateStream: Mock
+  getWorkspaceSnapshot: Mock
 }
 
 function fullSnapshot(rootPath: string, seq = 0) {
@@ -224,6 +232,36 @@ describe("workspace state store full/paths token machine", () => {
 
     store.release(fullToken)
     store.release(pathsToken)
+    await vi.advanceTimersByTimeAsync(700)
+  })
+})
+
+describe("workspace state store requestResync ifStarted", () => {
+  it("skips while the stream is starting, resyncs once started — even at seq 0", async () => {
+    let finishStart: (value: unknown) => void = () => {}
+    mockedApi.startWorkspaceStateStream.mockImplementationOnce(
+      () => new Promise((resolve) => (finishStart = resolve))
+    )
+    const store = getWorkspaceStateStore("/resync/if-started")
+    const token = store.acquire("full")
+    await drain()
+
+    // Start in flight: the resync is dropped; the start loads a snapshot.
+    await store.requestResync("tab_shown", { ifStarted: true })
+    expect(mockedApi.getWorkspaceSnapshot).not.toHaveBeenCalled()
+
+    finishStart(fullSnapshot("/resync/if-started"))
+    await drain()
+    const afterStart = mockedApi.getWorkspaceSnapshot.mock.calls.length
+    expect(store.getSnapshot().seq).toBe(0)
+
+    // Started, still at the stream's first seq: the resync goes through.
+    await store.requestResync("tab_shown", { ifStarted: true })
+    expect(mockedApi.getWorkspaceSnapshot.mock.calls.length).toBe(
+      afterStart + 1
+    )
+
+    store.release(token)
     await vi.advanceTimersByTimeAsync(700)
   })
 })

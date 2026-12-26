@@ -5,6 +5,7 @@ import {
   type AcpAgentInfo,
   type DbConversationSummary,
   type GitLogEntry,
+  type RosterEntry,
 } from "@/lib/types"
 import { getAgentLabel } from "@/lib/custom-agents"
 
@@ -35,11 +36,32 @@ export function fileToSuggestion(
 }
 
 /**
+ * A whole folder (a workspace's project) → a folder reference by its absolute
+ * path: sent as a `file://` link, as a directory picked from the file tree is.
+ */
+export function folderToSuggestion(folder: {
+  name: string
+  path: string
+}): SuggestionItem {
+  return {
+    reference: {
+      refType: "file",
+      id: folder.path,
+      label: folder.name,
+      uri: buildFileUri(folder.path),
+      meta: { fileKind: "dir" },
+    },
+    detail: folder.path,
+    keywords: folder.path,
+  }
+}
+
+/**
  * ACP agent → agent reference. Carries a `codeg://agent/<agent_type>` uri as a
  * routing anchor: it serializes inline as `[@label](codeg://agent/…)` and
- * renders as a badge in the transcript. The uri is opaque to the agent (the
- * readable `@label` carries the meaning); resolving it to real routing is a
- * future, separate concern.
+ * renders as a badge in the transcript. The readable link IS the routing
+ * anchor: the backend derives the delegation reminder from it at send time, so
+ * nothing has to travel out-of-band alongside the prompt.
  */
 export function agentToSuggestion(agent: AcpAgentInfo): SuggestionItem {
   return {
@@ -52,6 +74,40 @@ export function agentToSuggestion(agent: AcpAgentInfo): SuggestionItem {
     },
     detail: agent.description || null,
     keywords: agent.agent_type,
+  }
+}
+
+/**
+ * Personal assistant → assistant reference, routed like an agent: it
+ * serializes inline as `[@name](codeg://bot/<uid>)`, from which the backend
+ * derives the delegation reminder at send time. The second line is its
+ * persona's head (`detail`, as the roster reads it), or the agent its work
+ * runs on when it has none written; that agent's name and slug are
+ * searchable too.
+ */
+export function assistantToSuggestion(
+  entry: RosterEntry & { uid: string },
+  detail?: string | null,
+  /** What the primary is called while it has no name of its own (the
+   *  localized "Personal assistant"). */
+  primaryName = "Personal assistant"
+): SuggestionItem {
+  const agentType = entry.work_agent_type ?? null
+  const agentLabel = agentType ? getAgentLabel(agentType) : ""
+  return {
+    reference: {
+      refType: "assistant",
+      id: entry.uid,
+      // As its pill and its page name it: one with no name of its own by its
+      // role (the primary) or its number — never a blank `[@](…)` link.
+      label:
+        entry.name.trim() ||
+        (entry.kind === "primary" ? primaryName : `#${entry.id}`),
+      uri: `codeg://bot/${entry.uid}`,
+      meta: { botUid: entry.uid },
+    },
+    detail: detail || agentLabel || null,
+    keywords: agentType ? `${agentLabel} ${agentType}` : "",
   }
 }
 

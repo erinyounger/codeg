@@ -6,19 +6,41 @@ import enMessages from "@/i18n/messages/en.json"
 
 const mocks = vi.hoisted(() => ({
   isLocalDesktop: vi.fn(() => true),
+  openLocalFile: vi.fn(async () => {}),
   revealItemInDir: vi.fn(async () => {}),
+  getHomeDirectory: vi.fn(async () => "/home/me"),
   copyTextFromMenu: vi.fn(async () => true),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
   ancestorContextMenu: vi.fn(),
   ancestorPointerDown: vi.fn(),
   folderPath: "/repo" as string | undefined,
+  isWorkspaceFileApiAvailable: vi.fn(() => true),
+  downloadWorkspaceFile:
+    vi.fn<
+      (
+        root: string,
+        path: string,
+        name: string
+      ) => Promise<{ status: string; savedPath?: string }>
+    >(),
 }))
 
 vi.mock("@/lib/platform", () => ({
   isLocalDesktop: mocks.isLocalDesktop,
+  openLocalFile: mocks.openLocalFile,
   revealItemInDir: mocks.revealItemInDir,
 }))
+
+vi.mock("@/lib/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/api")>()
+  return {
+    ...actual,
+    getHomeDirectory: mocks.getHomeDirectory,
+    isWorkspaceFileApiAvailable: mocks.isWorkspaceFileApiAvailable,
+    downloadWorkspaceFile: mocks.downloadWorkspaceFile,
+  }
+})
 
 vi.mock("sonner", () => ({
   toast: { success: mocks.toastSuccess, error: mocks.toastError },
@@ -41,8 +63,17 @@ import {
   resolveFileReferenceTarget,
   systemFileManagerLabelKey,
 } from "./file-reference-actions"
+import { resetHomeDirCacheForTests } from "@/lib/file-open-target"
+import { MarkdownImageProvider } from "@/components/ai-elements/markdown-local-image"
 
-function renderActions(target: string) {
+function renderActions(target: string, transcriptRoot?: string) {
+  const actions = (
+    <FileReferenceActions target={target}>
+      <button type="button" data-testid="badge">
+        app.ts
+      </button>
+    </FileReferenceActions>
+  )
   return render(
     // The outer handler stands in for the conversation panel's own context menu
     // (copy text / export / …), which wraps the whole transcript.
@@ -51,11 +82,13 @@ function renderActions(target: string) {
         onContextMenu={mocks.ancestorContextMenu}
         onPointerDown={mocks.ancestorPointerDown}
       >
-        <FileReferenceActions target={target}>
-          <button type="button" data-testid="badge">
-            app.ts
-          </button>
-        </FileReferenceActions>
+        {transcriptRoot ? (
+          <MarkdownImageProvider rootPath={transcriptRoot}>
+            {actions}
+          </MarkdownImageProvider>
+        ) : (
+          actions
+        )}
       </div>
     </NextIntlClientProvider>
   )
@@ -104,6 +137,24 @@ describe("resolveFileReferenceTarget", () => {
     })
   })
 
+  it("resolves dot segments the way the opener does before placing the file", () => {
+    // `../site/a.md` opens `/site/a.md`: outside the folder, so no relative
+    // form (and no download) even though `/repo/../site/a.md` starts with it.
+    expect(resolveFileReferenceTarget("../site/a.md", "/repo")).toEqual({
+      absolute: "/site/a.md",
+      relative: null,
+    })
+    expect(resolveFileReferenceTarget("./src/../a.md", "/repo")).toEqual({
+      absolute: "/repo/a.md",
+      relative: "a.md",
+    })
+    // …and places it against the folder resolved the same way.
+    expect(resolveFileReferenceTarget("./a.md", "/repo/../site")).toEqual({
+      absolute: "/site/a.md",
+      relative: "a.md",
+    })
+  })
+
   it("keeps a ~ path in tilde form (home only resolves through the backend)", () => {
     expect(resolveFileReferenceTarget("~/notes/todo.md", "/repo")).toEqual({
       absolute: "~/notes/todo.md",
@@ -139,7 +190,12 @@ describe("systemFileManagerLabelKey", () => {
 describe("FileReferenceActions", () => {
   beforeEach(() => {
     mocks.isLocalDesktop.mockReturnValue(true)
+    mocks.openLocalFile.mockReset()
+    mocks.openLocalFile.mockResolvedValue(undefined)
     mocks.revealItemInDir.mockResolvedValue(undefined)
+    mocks.getHomeDirectory.mockReset()
+    mocks.getHomeDirectory.mockResolvedValue("/home/me")
+    resetHomeDirCacheForTests()
     mocks.copyTextFromMenu.mockResolvedValue(true)
     mocks.copyTextFromMenu.mockClear()
     mocks.revealItemInDir.mockClear()
@@ -148,6 +204,9 @@ describe("FileReferenceActions", () => {
     mocks.ancestorContextMenu.mockClear()
     mocks.ancestorPointerDown.mockClear()
     mocks.folderPath = "/repo"
+    mocks.isWorkspaceFileApiAvailable.mockReturnValue(true)
+    mocks.downloadWorkspaceFile.mockReset()
+    mocks.downloadWorkspaceFile.mockResolvedValue({ status: "started" })
   })
 
   it("passes the badge through untouched when the target has no local path", () => {
@@ -194,6 +253,59 @@ describe("FileReferenceActions", () => {
     expect(mocks.ancestorContextMenu).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ["file:///repo/src/app.ts#L10-25", "/repo/src/app.ts"],
+    ["./src/../notes/方案.md:12", "/repo/notes/方案.md"],
+    ["/F:/github/codeg/docs/方案.md#L10", "F:/github/codeg/docs/方案.md"],
+    ["file:///elsewhere/a.pdf", "/elsewhere/a.pdf"],
+  ])("opens %s with the default application", async (target, absolute) => {
+    renderActions(target)
+    openMenu()
+
+    fireEvent.click(item("Open with default app"))
+    await waitFor(() => {
+      expect(mocks.openLocalFile).toHaveBeenCalledWith(absolute)
+    })
+    expect(mocks.revealItemInDir).not.toHaveBeenCalled()
+  })
+
+  it("expands the home directory before opening with the default app", async () => {
+    renderActions("~/notes/方案.md:12")
+    openMenu()
+
+    fireEvent.click(item("Open with default app"))
+    await waitFor(() => {
+      expect(mocks.openLocalFile).toHaveBeenCalledWith("/home/me/notes/方案.md")
+    })
+  })
+
+  it("reports a default-application failure", async () => {
+    mocks.openLocalFile.mockRejectedValue(
+      new Error("No associated application")
+    )
+    renderActions("file:///repo/src/app.ts")
+    openMenu()
+
+    fireEvent.click(item("Open with default app"))
+    await waitFor(() => {
+      expect(mocks.toastError).toHaveBeenCalledWith(
+        "Failed to open local file",
+        { description: "No associated application" }
+      )
+    })
+  })
+
+  it("disables system opening when a relative path cannot be resolved", () => {
+    mocks.folderPath = undefined
+    renderActions("./src/app.ts")
+    openMenu()
+
+    expect(item("Open with default app")).toHaveAttribute("data-disabled")
+    expect(screen.getByRole("menuitem", { name: /^Open in/ })).toHaveAttribute(
+      "data-disabled"
+    )
+  })
+
   it("reveals the absolute path in the file manager", async () => {
     renderActions("file:///repo/src/app.ts#L10-25")
     openMenu()
@@ -202,6 +314,7 @@ describe("FileReferenceActions", () => {
     await waitFor(() => {
       expect(mocks.revealItemInDir).toHaveBeenCalledWith("/repo/src/app.ts")
     })
+    expect(mocks.openLocalFile).not.toHaveBeenCalled()
   })
 
   it("copies the relative and the absolute path", async () => {
@@ -241,12 +354,156 @@ describe("FileReferenceActions", () => {
     expect(item("Copy absolute path")).not.toHaveAttribute("data-disabled")
   })
 
-  it("hides the reveal row when the file manager is unreachable (web / remote)", () => {
+  /** In web / remote-desktop mode both system rows would be dead: the file is
+   * on a host this window cannot reach. */
+  it("hides the system rows when the file is on another host (web / remote)", () => {
     mocks.isLocalDesktop.mockReturnValue(false)
     renderActions("file:///repo/src/app.ts")
     openMenu()
 
     expect(screen.queryByRole("menuitem", { name: /^Open in/ })).toBeNull()
+    expect(
+      screen.queryByRole("menuitem", { name: "Open with default app" })
+    ).toBeNull()
+    expect(item("Copy absolute path")).toBeInTheDocument()
+  })
+
+  /** In web / remote-desktop mode the file sits on a host the browser can't
+   * reach, so the download ticket is the only way to get the bytes out. */
+  it("downloads through the workspace ticket, rooted at the active folder", async () => {
+    renderActions("file:///repo/src/app.ts#L10-25")
+    openMenu()
+
+    fireEvent.click(item("Download file"))
+    await waitFor(() => {
+      expect(mocks.downloadWorkspaceFile).toHaveBeenCalledWith(
+        "/repo",
+        "src/app.ts",
+        "app.ts"
+      )
+    })
+    // The browser's own download manager reports progress; a toast on top of
+    // it would be noise.
+    expect(mocks.toastSuccess).not.toHaveBeenCalled()
+  })
+
+  it("downloads from the folder the way the opener resolves it", async () => {
+    // A click on `./a.md` under `/repo/../site` opens `/site/a.md`; the
+    // download has to fetch that same file, so it is rooted the same way.
+    mocks.folderPath = "/repo/../site"
+    renderActions("./a.md")
+    openMenu()
+
+    fireEvent.click(item("Download file"))
+    await waitFor(() => {
+      expect(mocks.downloadWorkspaceFile).toHaveBeenCalledWith(
+        "/site",
+        "a.md",
+        "a.md"
+      )
+    })
+    expect(mocks.downloadWorkspaceFile).toHaveBeenCalledTimes(1)
+  })
+
+  it("resolves a relative path against the transcript's root, as a click opens it", async () => {
+    // An assistant's reply names files in its working directory, not in the
+    // folder active in the workspace (`/repo`).
+    renderActions("./notes/a.md", "/home/me/assistant")
+    openMenu()
+
+    fireEvent.click(item("Copy absolute path"))
+    await waitFor(() => {
+      expect(mocks.copyTextFromMenu).toHaveBeenCalledWith(
+        "/home/me/assistant/notes/a.md"
+      )
+    })
+
+    openMenu()
+    fireEvent.click(item("Download file"))
+    await waitFor(() => {
+      expect(mocks.downloadWorkspaceFile).toHaveBeenCalledWith(
+        "/home/me/assistant",
+        "notes/a.md",
+        "a.md"
+      )
+    })
+  })
+
+  it("keeps an absolute link into the active folder downloadable under another transcript root", async () => {
+    renderActions("file:///repo/src/app.ts", "/home/me/assistant")
+    openMenu()
+
+    fireEvent.click(item("Download file"))
+    await waitFor(() => {
+      expect(mocks.downloadWorkspaceFile).toHaveBeenCalledWith(
+        "/repo",
+        "src/app.ts",
+        "app.ts"
+      )
+    })
+  })
+
+  it("offers no relative path or download for a `../` file outside the folder", () => {
+    renderActions("../site/a.md")
+    openMenu()
+
+    expect(item("Copy relative path")).toHaveAttribute("data-disabled")
+    expect(item("Download file")).toHaveAttribute("data-disabled")
+    expect(item("Copy absolute path")).not.toHaveAttribute("data-disabled")
+  })
+
+  /** The remote-desktop path writes through a save dialog, so where the file
+   * landed is the one outcome the user cannot see for themselves. */
+  it("names the saved path when the download went through a save dialog", async () => {
+    mocks.downloadWorkspaceFile.mockResolvedValue({
+      status: "done",
+      savedPath: "/Users/me/Downloads/app.ts",
+    })
+    renderActions("file:///repo/src/app.ts")
+    openMenu()
+
+    fireEvent.click(item("Download file"))
+    await waitFor(() => {
+      expect(mocks.toastSuccess).toHaveBeenCalledWith(
+        "Downloaded app.ts",
+        expect.objectContaining({ description: "/Users/me/Downloads/app.ts" })
+      )
+    })
+  })
+
+  it("toasts when the download is refused", async () => {
+    mocks.downloadWorkspaceFile.mockRejectedValue(new Error("File not found"))
+    renderActions("file:///repo/src/app.ts")
+    openMenu()
+
+    fireEvent.click(item("Download file"))
+    await waitFor(() => {
+      expect(mocks.toastError).toHaveBeenCalledWith(
+        "Failed to download app.ts",
+        expect.objectContaining({
+          description: expect.stringMatching(/not found/),
+        })
+      )
+    })
+  })
+
+  /** The ticket is issued against the workspace root, so a file outside it has
+   * nothing to download from — same boundary as the relative-path copy. */
+  it("disables the download for a file outside the active folder", () => {
+    renderActions("file:///elsewhere/a.ts")
+    openMenu()
+
+    expect(item("Download file")).toHaveAttribute("data-disabled")
+  })
+
+  /** A local desktop window opens the file straight off its own disk; routing
+   * that through a download server would be the wrong tool. */
+  it("hides the download row on a local desktop window", () => {
+    mocks.isWorkspaceFileApiAvailable.mockReturnValue(false)
+    renderActions("file:///repo/src/app.ts")
+    openMenu()
+
+    expect(screen.queryByRole("menuitem", { name: "Download file" })).toBeNull()
     expect(item("Copy absolute path")).toBeInTheDocument()
   })
 })
